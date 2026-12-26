@@ -91,6 +91,43 @@ fn task_jit_state_drop_reclaims_instances_and_budget_releases_native_bytes() {
     assert_eq!(budget.lock().unwrap().native_bytes, 0);
 }
 
+#[test]
+fn jit_budget_respects_global_pooling_cap_and_releases_on_drop() {
+    // Verify pooling headroom reservation math across tight, medium, large, and OnDemand.
+    assert_eq!(
+        crate::wasm_os::vm::jit_instance_cap_for_pool(None),
+        usize::MAX
+    );
+    assert_eq!(
+        crate::wasm_os::vm::jit_instance_cap_for_pool(Some(128)),
+        64
+    );
+    assert_eq!(
+        crate::wasm_os::vm::jit_instance_cap_for_pool(Some(256)),
+        128
+    );
+    assert_eq!(
+        crate::wasm_os::vm::jit_instance_cap_for_pool(Some(1024)),
+        768
+    );
+    assert_eq!(
+        crate::wasm_os::vm::jit_instance_cap_for_pool(Some(16_384)),
+        14_336
+    );
+
+    let base = GLOBAL_JIT_LIVE_INSTANCES.load(Ordering::Acquire);
+    let budget = Arc::new(Mutex::new(JitBudget::with_global_instance_cap(base + 3)));
+    {
+        let mut task_jit = TaskJitState::with_budget(Arc::clone(&budget));
+        assert_eq!(budget.lock().unwrap().take_instances_up_to(5), 3);
+        assert!(!budget.lock().unwrap().take_instance());
+        assert!(!budget.lock().unwrap().accepts(64));
+        task_jit.live_instances = 3;
+    }
+    assert_eq!(budget.lock().unwrap().instances, 0);
+    assert!(budget.lock().unwrap().accepts(64));
+}
+
 fn build_const_jit_wasm(ret_val: i32, trap: bool) -> Vec<u8> {
     use wasm_encoder::{
         CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction,
