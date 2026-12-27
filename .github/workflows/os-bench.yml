@@ -1,0 +1,269 @@
+name: OS E2E Benchmark
+
+on:
+  pull_request:
+    paths:
+      - "crates/nanocell-os/**"
+      - ".github/workflows/os-bench.yml"
+      - "scripts/os-bench-report.mjs"
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Baseline git ref to compare against"
+        required: false
+        default: "main"
+      rounds:
+        description: "Benchmark rounds per workload"
+        required: false
+        default: "3"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: os-bench-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
+  CARGO_PROFILE_RELEASE_STRIP: "none"
+  RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+
+jobs:
+  os-e2e-bench:
+    name: OS E2E Benchmark (Base vs PR vs Native)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout PR head (with history for base worktree)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Resolve baseline ref and SHAs
+        id: refs
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_REF="${{ github.event_name == 'pull_request' && github.base_ref || inputs.base_ref || 'main' }}"
+          ROUNDS="${{ inputs.rounds || '3' }}"
+          git fetch --no-tags --depth=1 origin "${BASE_REF}"
+          BASE_SHA="$(git rev-parse "origin/${BASE_REF}")"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          echo "base_ref=${BASE_REF}" >> "$GITHUB_OUTPUT"
+          echo "base_sha=${BASE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "rounds=${ROUNDS}" >> "$GITHUB_OUTPUT"
+          echo "Comparing base ${BASE_REF} (${BASE_SHA}) vs head (${HEAD_SHA}) with rounds=${ROUNDS}"
+
+      - name: Install build tools (lld, gcc)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lld gcc
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: os-bench-linux-release-lld
+          cache-on-failure: true
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Prepare baseline git worktree
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/bench/bundles /tmp/bench/results
+          git worktree add --detach /tmp/bench/base-wt "${{ steps.refs.outputs.base_sha }}"
+
+      - name: Resolve pinned unkernel-headless.wasm versions
+        id: bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          extract_field() {
+            local file="$1"
+            local sym="$2"
+            node -e '
+              const fs = require("node:fs");
+              const text = fs.readFileSync(process.argv[1], "utf8");
+              const sym = process.argv[2];
+              const m = text.match(new RegExp(`pub const ${sym}:\\s*&str\\s*=\\s*"([^"]+)"`, "m"));
+              if (m) process.stdout.write(m[1]);
+            ' "$file" "$sym"
+          }
+          HEAD_ART="crates/nanocell-os/src/wasm_os/artifacts/mod.rs"
+          BASE_ART="/tmp/bench/base-wt/crates/nanocell-os/src/wasm_os/artifacts/mod.rs"
+          [ -f "$BASE_ART" ] || BASE_ART="/tmp/bench/base-wt/crates/nanocell-os/src/wasm_os/artifacts.rs"
+
+          HEAD_VER="$(extract_field "$HEAD_ART" DEFAULT_UNKERNEL_VERSION)"
+          HEAD_SHA256="$(extract_field "$HEAD_ART" DEFAULT_HEADLESS_BUNDLE_SHA256)"
+          BASE_VER="$(extract_field "$BASE_ART" DEFAULT_UNKERNEL_VERSION)"
+          BASE_SHA256="$(extract_field "$BASE_ART" DEFAULT_HEADLESS_BUNDLE_SHA256)"
+          [ -n "$BASE_VER" ] || BASE_VER="$HEAD_VER"
+          [ -n "$BASE_SHA256" ] || BASE_SHA256="$HEAD_SHA256"
+
+          echo "head_ver=${HEAD_VER}" >> "$GITHUB_OUTPUT"
+          echo "head_sha256=${HEAD_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "base_ver=${BASE_VER}" >> "$GITHUB_OUTPUT"
+          echo "base_sha256=${BASE_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "Bundles: base=${BASE_VER} head=${HEAD_VER}"
+
+      - name: Cache unkernel-headless.wasm bundles
+        uses: actions/cache@v4
+        with:
+          path: /tmp/bench/bundles
+          key: os-bench-unkernel-${{ steps.bundles.outputs.base_ver }}-${{ steps.bundles.outputs.head_ver }}
+          restore-keys: |
+            os-bench-unkernel-
+
+      - name: Download pinned unkernel-headless.wasm bundle(s)
+        shell: bash
+        run: |
+          set -euo pipefail
+          fetch_bundle() {
+            local ver="$1"
+            local sha="$2"
+            local out="/tmp/bench/bundles/unkernel-headless-${ver}.wasm"
+            if [ -f "$out" ]; then
+              if [ -z "$sha" ] || echo "${sha}  ${out}" | sha256sum -c --status; then
+                echo "Cached bundle valid: $out"
+                return 0
+              fi
+              rm -f "$out"
+            fi
+            for url in \
+              "https://github.com/nanocell-labs/unkernel/releases/download/v${ver}/unkernel-headless.wasm" \
+              "https://cdn.jsdelivr.net/npm/@nanocell/unkernel@${ver}/dist/unkernel-headless.wasm" \
+              "https://unpkg.com/@nanocell/unkernel@${ver}/dist/unkernel-headless.wasm"; do
+              echo "Downloading ${url}..."
+              if curl -fsSL --retry 3 --retry-delay 2 -o "${out}.tmp" "$url"; then
+                if [ -z "$sha" ] || echo "${sha}  ${out}.tmp" | sha256sum -c --status; then
+                  mv "${out}.tmp" "$out"
+                  return 0
+                fi
+                echo "SHA-256 mismatch from ${url}, trying next mirror..."
+                rm -f "${out}.tmp"
+              fi
+            done
+            echo "ERROR: Failed to download verified unkernel-headless.wasm (${ver})" >&2
+            return 1
+          }
+          fetch_bundle "${{ steps.bundles.outputs.head_ver }}" "${{ steps.bundles.outputs.head_sha256 }}"
+          if [ "${{ steps.bundles.outputs.base_ver }}" != "${{ steps.bundles.outputs.head_ver }}" ]; then
+            fetch_bundle "${{ steps.bundles.outputs.base_ver }}" "${{ steps.bundles.outputs.base_sha256 }}"
+          fi
+
+      - name: Build os_e2e_bench (PR head & baseline sharing Cargo target)
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          set -euo pipefail
+          cargo build --release -p nanocell-os --example os_e2e_bench
+          cp "${CARGO_TARGET_DIR}/release/examples/os_e2e_bench" /tmp/bench/os_e2e_bench-head
+
+          if (cd /tmp/bench/base-wt && cargo build --release -p nanocell-os --example os_e2e_bench); then
+            cp "${CARGO_TARGET_DIR}/release/examples/os_e2e_bench" /tmp/bench/os_e2e_bench-base
+          else
+            echo "::warning::Baseline os_e2e_bench build failed; report will omit Baseline column."
+          fi
+
+      - name: Run os_e2e_bench on Baseline (main)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -x /tmp/bench/os_e2e_bench-base ]; then
+            echo "Skipping baseline run (binary unavailable)"
+            exit 0
+          fi
+          rm -rf /tmp/bench/cache-base
+          mkdir -p /tmp/bench/cache-base
+          /tmp/bench/os_e2e_bench-base \
+            --bundle "/tmp/bench/bundles/unkernel-headless-${{ steps.bundles.outputs.base_ver }}.wasm" \
+            --cache-dir /tmp/bench/cache-base \
+            --skip-debian \
+            --rounds "${{ steps.refs.outputs.rounds }}" \
+            --json-out /tmp/bench/results/base.json \
+            --json-only > /dev/null
+
+      - name: Run os_e2e_bench on PR Head
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/bench/cache-head
+          mkdir -p /tmp/bench/cache-head
+          /tmp/bench/os_e2e_bench-head \
+            --bundle "/tmp/bench/bundles/unkernel-headless-${{ steps.bundles.outputs.head_ver }}.wasm" \
+            --cache-dir /tmp/bench/cache-head \
+            --skip-debian \
+            --rounds "${{ steps.refs.outputs.rounds }}" \
+            --json-out /tmp/bench/results/head.json \
+            --json-only > /dev/null
+
+      - name: Run Native Linux reference benchmarks on same runner
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/os-bench-report.mjs \
+            --run-native /tmp/bench/results/native.json \
+            --rounds "${{ steps.refs.outputs.rounds }}"
+
+      - name: Generate 3-column Markdown report & Job Summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/os-bench-report.mjs \
+            --base /tmp/bench/results/base.json \
+            --head /tmp/bench/results/head.json \
+            --native /tmp/bench/results/native.json \
+            --base-ref "${{ steps.refs.outputs.base_ref }}" \
+            --base-sha "${{ steps.refs.outputs.base_sha }}" \
+            --head-sha "${{ steps.refs.outputs.head_sha }}" \
+            --rounds "${{ steps.refs.outputs.rounds }}" \
+            --out /tmp/bench/results/report.md
+          cat /tmp/bench/results/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upsert sticky PR benchmark comment
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          MARKER="<!-- nanocell-os-e2e-bench -->"
+          COMMENT_ID="$(gh api --paginate "/repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100" \
+            --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" | head -n 1 || true)"
+          if [ -n "$COMMENT_ID" ]; then
+            gh api --method PATCH "/repos/${REPO}/issues/comments/${COMMENT_ID}" \
+              -F body=@/tmp/bench/results/report.md > /dev/null
+            echo "Updated sticky benchmark comment #${COMMENT_ID}"
+          else
+            gh api --method POST "/repos/${REPO}/issues/${PR_NUMBER}/comments" \
+              -F body=@/tmp/bench/results/report.md > /dev/null
+            echo "Created new sticky benchmark comment on PR #${PR_NUMBER}"
+          fi
+
+      - name: Upload benchmark JSON & Markdown artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: os-e2e-bench-results
+          path: /tmp/bench/results/
+          retention-days: 14
+          if-no-files-found: ignore
