@@ -134,7 +134,7 @@ pub(super) struct MatchedElfForPc {
 
 pub(super) struct ElfBuildIdState {
     pub(super) aot_registry: RwLock<Option<Arc<BuildIdAotRegistry>>>,
-    pub(super) mappings: RwLock<HashMap<u64, Vec<TrackedElfMapping>>>,
+    pub(super) mappings: RwLock<(HashMap<u64, Vec<TrackedElfMapping>>, usize)>,
     pub(super) has_matched_packs_flag: AtomicBool,
     pub(super) map_events: AtomicU64,
     pub(super) unmap_events: AtomicU64,
@@ -155,7 +155,7 @@ impl ElfBuildIdState {
     pub(super) fn new(aot_registry: Option<Arc<BuildIdAotRegistry>>) -> Self {
         Self {
             aot_registry: RwLock::new(aot_registry),
-            mappings: RwLock::new(HashMap::new()),
+            mappings: RwLock::new((HashMap::new(), 0)),
             has_matched_packs_flag: AtomicBool::new(false),
             map_events: AtomicU64::new(0),
             unmap_events: AtomicU64::new(0),
@@ -221,8 +221,8 @@ impl ElfBuildIdState {
     /// Find an active ELF mapping containing `entry_pc` whose matched [`LoadedAotPack`]
     /// lifts `entry_pc` (and has not been SMC-invalidated).
     pub(super) fn find_matched_mapping_for_pc(&self, entry_pc: u64) -> Option<MatchedElfForPc> {
-        let map = read_or_recover(&self.mappings);
-        for entries in map.values() {
+        let guard = read_or_recover(&self.mappings);
+        for entries in guard.0.values() {
             for m in entries {
                 let Some(ref pack) = m.matched_pack else {
                     continue;
@@ -258,8 +258,8 @@ impl ElfBuildIdState {
         load_bias: u64,
         entry_pc: u64,
     ) -> bool {
-        let map = read_or_recover(&self.mappings);
-        let Some(entries) = map.get(&mm_pgd) else {
+        let guard = read_or_recover(&self.mappings);
+        let Some(entries) = guard.0.get(&mm_pgd) else {
             return false;
         };
         entries.iter().any(|m| {
@@ -315,17 +315,21 @@ impl ElfBuildIdState {
             }
         });
 
-        let mut map = write_or_recover(&self.mappings);
-        let total: usize = map.values().map(Vec::len).sum();
-        if total >= MAX_TRACKED_ELF_MAPPINGS {
-            // Bounded FIFO/arbitrary eviction so adversarial guests cannot exhaust host RAM.
-            if let Some(&evict_key) = map.keys().next() {
-                map.remove(&evict_key);
+        let mut guard = write_or_recover(&self.mappings);
+        let (ref mut map, ref mut total) = *guard;
+        if *total >= MAX_TRACKED_ELF_MAPPINGS {
+            // Bounded eviction so adversarial guests cannot exhaust host RAM.
+            if let Some(&evict_key) = map.keys().next()
+                && let Some(removed) = map.remove(&evict_key)
+            {
+                *total = total.saturating_sub(removed.len());
             }
         }
         let has_pack = matched_pack.is_some();
         let entry = map.entry(ev.mm_pgd).or_default();
+        let before = entry.len();
         entry.retain(|m| !(m.text_start == ev.text_start && m.text_len == ev.text_len));
+        *total = total.saturating_sub(before - entry.len());
         entry.push(TrackedElfMapping {
             build_id_hex,
             load_bias: ev.load_bias,
@@ -334,6 +338,7 @@ impl ElfBuildIdState {
             flags: ev.flags,
             matched_pack,
         });
+        *total += 1;
         if has_pack {
             self.has_matched_packs_flag.store(true, Ordering::Release);
         }
@@ -343,9 +348,12 @@ impl ElfBuildIdState {
         if ev.event_kind == accel::KW_ELF_EV_MM_EXIT {
             self.mm_exit_events.fetch_add(1, Ordering::Relaxed);
             let removed = {
-                let mut map = write_or_recover(&self.mappings);
-                let removed = map.remove(&ev.mm_pgd);
-                Self::refresh_has_matched_packs(&map, &self.has_matched_packs_flag);
+                let mut guard = write_or_recover(&self.mappings);
+                let removed = guard.0.remove(&ev.mm_pgd);
+                if let Some(ref v) = removed {
+                    guard.1 = guard.1.saturating_sub(v.len());
+                }
+                Self::refresh_has_matched_packs(&guard.0, &self.has_matched_packs_flag);
                 removed
             };
             // Drop per-process `Arc<LoadedAotPack>` references before evaluating eviction so
@@ -377,8 +385,10 @@ impl ElfBuildIdState {
         type InvalidatedAotMapping = (Option<String>, Option<Arc<LoadedAotPack>>, u64, u64);
         let mut invalidated: Vec<InvalidatedAotMapping> = Vec::new();
         {
-            let mut map = write_or_recover(&self.mappings);
+            let mut guard = write_or_recover(&self.mappings);
+            let (ref mut map, ref mut total) = *guard;
             if let Some(entries) = map.get_mut(&ev.mm_pgd) {
+                let before = entries.len();
                 entries.retain(|m| {
                     let seg_end = m.text_start.saturating_add(m.text_len);
                     let overlaps = ev.text_len > 0 && ev.text_start < seg_end && req_end > m.text_start;
@@ -397,11 +407,12 @@ impl ElfBuildIdState {
                     }
                     !overlaps
                 });
+                *total = total.saturating_sub(before - entries.len());
                 if entries.is_empty() {
                     map.remove(&ev.mm_pgd);
                 }
             }
-            Self::refresh_has_matched_packs(&map, &self.has_matched_packs_flag);
+            Self::refresh_has_matched_packs(map, &self.has_matched_packs_flag);
         }
         if !invalidated.is_empty() {
             let reg = self.resolve_registry();
@@ -425,20 +436,20 @@ impl ElfBuildIdState {
     }
 
     pub(super) fn clear_on_snapshot_restore(&self) {
-        write_or_recover(&self.mappings).clear();
+        let mut guard = write_or_recover(&self.mappings);
+        guard.0.clear();
+        guard.1 = 0;
         self.has_matched_packs_flag.store(false, Ordering::Release);
     }
 
     pub(super) fn active_mapping_count(&self) -> usize {
-        read_or_recover(&self.mappings).values().map(Vec::len).sum()
+        read_or_recover(&self.mappings).1
     }
 }
 
 pub(super) struct VmDaxInner {
     pub(super) planned: Option<(usize, DaxConfig)>,
     pub(super) manager: Option<Arc<DaxWindowManager>>,
-    pub(super) shared_map: Arc<DaxRoSharedMap>,
-    pub(super) blk_regions: HashMap<u32, Arc<DaxRoSharedRegion>>,
     pub(super) blk_files: HashMap<u32, Arc<File>>,
     pub(super) blk_fd_ids: HashMap<u32, DaxFileId>,
 }
@@ -454,26 +465,9 @@ pub(super) struct VmDaxState {
 }
 
 impl VmDaxState {
-    #[cfg(test)]
     pub(super) fn new(
         memory_bytes: usize,
         planned: Option<(usize, DaxConfig)>,
-        blk_files: HashMap<u32, Arc<File>>,
-    ) -> Self {
-        Self::with_shared_map(
-            memory_bytes,
-            planned,
-            dax_ro::global_dax_ro_shared_map(),
-            HashMap::new(),
-            blk_files,
-        )
-    }
-
-    pub(super) fn with_shared_map(
-        memory_bytes: usize,
-        planned: Option<(usize, DaxConfig)>,
-        shared_map: Arc<DaxRoSharedMap>,
-        blk_regions: HashMap<u32, Arc<DaxRoSharedRegion>>,
         blk_files: HashMap<u32, Arc<File>>,
     ) -> Self {
         Self {
@@ -481,24 +475,10 @@ impl VmDaxState {
             inner: Mutex::new(VmDaxInner {
                 planned,
                 manager: None,
-                shared_map,
-                blk_regions,
                 blk_files,
                 blk_fd_ids: HashMap::new(),
             }),
         }
-    }
-
-    pub(super) fn shared_map(&self) -> Arc<DaxRoSharedMap> {
-        Arc::clone(&lock_or_recover(&self.inner).shared_map)
-    }
-
-    pub(super) fn set_shared_map(&self, shared_map: Arc<DaxRoSharedMap>) {
-        lock_or_recover(&self.inner).shared_map = shared_map;
-    }
-
-    pub(super) fn blk_region(&self, blk_dev: u32) -> Option<Arc<DaxRoSharedRegion>> {
-        lock_or_recover(&self.inner).blk_regions.get(&blk_dev).cloned()
     }
 
     #[inline]

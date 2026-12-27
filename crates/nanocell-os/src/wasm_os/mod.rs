@@ -66,7 +66,6 @@ pub(crate) use crate::wasm_os::vm_pool::global_vm_pool;
 pub(crate) mod vsock;
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
@@ -85,16 +84,13 @@ use crate::wasm_os::artifacts::{
     ArtifactRequest, download_lazy_distro_full_fallback, prepare_artifacts,
 };
 use crate::wasm_os::disk::{
-    BlockDevice, MemCowDisk, ReadOnlyFileDisk, open_dax_readonly_disk, open_lazy_erofs_disk,
-    open_persistent_data_disk,
+    BlockDevice, MemCowDisk, ReadOnlyFileDisk, open_lazy_erofs_disk, open_persistent_data_disk,
 };
 use crate::wasm_os::kwtty::{
     KwttyExecOptions, WARM_SHELL_MAX_SCRIPT_BYTES, WarmShellExecOpts, WarmShellOutcome,
     WarmShellSession, WarmShellSpawnOutcome, exec_subprocess, warm_shell_enabled_from_env,
 };
-use crate::wasm_os::mem_pressure::{
-    MemoryPressureCoordinator, STAGE_HOST_CACHES, global_memory_coordinator,
-};
+use crate::wasm_os::mem_pressure::{STAGE_HOST_CACHES, global_memory_coordinator};
 use crate::wasm_os::sync_util::{
     condvar_wait, condvar_wait_timeout, fill_random_best_effort, lock_or_recover, read_or_recover,
     write_or_recover,
@@ -318,7 +314,6 @@ pub struct WasmOsSandbox {
     default_vfs: SharedVfs,
     default_network_policy: RwLock<Arc<NetworkPolicy>>,
     aot_registry: RwLock<Option<Arc<aot_pack::BuildIdAotRegistry>>>,
-    dax_ro_shared_map: RwLock<Arc<dax_ro::DaxRoSharedMap>>,
     vm_pool: RwLock<Option<Arc<vm_pool::VmForkPool>>>,
     use_global_vm_pool: AtomicBool,
     last_checkout_latency_us: AtomicU64,
@@ -396,7 +391,6 @@ impl WasmOsSandbox {
             default_vfs: params.default_vfs,
             default_network_policy: RwLock::new(params.default_network_policy),
             aot_registry: RwLock::new(None),
-            dax_ro_shared_map: RwLock::new(dax_ro::global_dax_ro_shared_map()),
             vm_pool: RwLock::new(None),
             use_global_vm_pool: AtomicBool::new(vm_pool_enabled_from_env()),
             last_checkout_latency_us: AtomicU64::new(u64::MAX),
@@ -754,27 +748,6 @@ impl WasmOsSandbox {
         self
     }
 
-    /// Attach an explicit shared [`dax_ro::DaxRoSharedMap`] to this sandbox so sibling VMs share
-    /// a single host physical read-only `mmap` copy for `.so` / binary / EROFS images.
-    pub fn with_dax_ro_shared_map(self, shared_map: Arc<dax_ro::DaxRoSharedMap>) -> Self {
-        self.set_dax_ro_shared_map(shared_map);
-        self
-    }
-
-    /// Replace the shared [`dax_ro::DaxRoSharedMap`] on this sandbox (propagates immediately to
-    /// a live booted VM if present).
-    pub fn set_dax_ro_shared_map(&self, shared_map: Arc<dax_ro::DaxRoSharedMap>) {
-        *write_or_recover(&self.dax_ro_shared_map) = Arc::clone(&shared_map);
-        if let Some(vm) = lock_or_recover(&self.live).vm.as_ref() {
-            vm.set_dax_ro_shared_map(shared_map);
-        }
-    }
-
-    /// Return the active cross-VM [`dax_ro::DaxRoSharedMap`] shared by this sandbox.
-    pub fn dax_ro_shared_map(&self) -> Arc<dax_ro::DaxRoSharedMap> {
-        Arc::clone(&read_or_recover(&self.dax_ro_shared_map))
-    }
-
     /// Return the active Wasm 3.0 stack-switching mode for this sandbox's live VM, or the host
     /// default fallback mode before boot.
     pub fn stack_switch_mode(&self) -> StackSwitchMode {
@@ -1060,7 +1033,6 @@ impl WasmOsSandbox {
         }
 
         vm.set_post_command_hook(on_after_host_cmd);
-        vm.set_dax_ro_shared_map(self.dax_ro_shared_map());
         if let Some(reg) = self.aot_pack_registry() {
             vm.set_aot_registry(Some(reg));
         }
@@ -1349,8 +1321,8 @@ impl WasmOsSandbox {
                 })
                 .ok()
                 .map(|tpl| {
-                    let coordinator = MemoryPressureCoordinator::from_env();
-                    let cfg = VmPoolConfig::for_pressure(&coordinator);
+                    let coordinator = global_memory_coordinator();
+                    let cfg = VmPoolConfig::for_pressure(coordinator);
                     vm_pool::global_vm_pool().get_or_create(
                         Arc::new(tpl),
                         cfg,
@@ -1392,7 +1364,7 @@ impl WasmOsSandbox {
             let restore_swap_disk = make_swap_disk()?;
             let mut restore_disks = disks.clone();
             restore_disks.push(Arc::clone(&restore_swap_disk) as Arc<dyn BlockDevice>);
-            let boot_res = VmInstance::boot_with_shared_resources(
+            let boot_res = VmInstance::boot_with_aot_registry(
                 VmBootParams {
                     artifacts: artifacts.clone(),
                     disks: restore_disks,
@@ -1410,7 +1382,6 @@ impl WasmOsSandbox {
                     vcpu_pool: None,
                 },
                 active_aot_registry.clone(),
-                Some(self.dax_ro_shared_map()),
             );
             if let Ok(vm_raw) = boot_res {
                 let vm = Arc::new(vm_raw);
@@ -1453,7 +1424,7 @@ impl WasmOsSandbox {
                 let mut boot_disks = disks;
                 boot_disks.push(Arc::clone(&cold_swap_disk) as Arc<dyn BlockDevice>);
                 let vm = Arc::new(
-                    VmInstance::boot_with_shared_resources(
+                    VmInstance::boot_with_aot_registry(
                         VmBootParams {
                             artifacts,
                             disks: boot_disks,
@@ -1471,7 +1442,6 @@ impl WasmOsSandbox {
                             vcpu_pool: None,
                         },
                         active_aot_registry,
-                        Some(self.dax_ro_shared_map()),
                     )
                     .map_err(|e| {
                         cold_swap_disk.close();
@@ -1496,21 +1466,20 @@ impl WasmOsSandbox {
                         vm.take_snapshot(shell_path.clone(), true, Duration::from_secs(5))
                     {
                         let snap = Arc::new(snap);
-                        // Persist layered read-only distro snapshot (`mutable_data_disk_excluded = true`)
-                        // whenever a read-only distro `.erofs` disk is attached without mutable storage.
-                        if let Some(ref lk) = layered_distro_key {
+                        // Persist either the layered read-only distro snapshot OR the warm-boot
+                        // snapshot (avoid writing two identical full-RAM snapshot files + 2x fsync).
+                        let stored_layered = layered_distro_key.as_ref().is_some_and(|lk| {
                             let meta = snapshot::SnapshotLayerMeta::for_readonly_distro(lk.clone());
-                            let _ = snapshot::write_layered_distro_snapshot(
+                            snapshot::write_layered_distro_snapshot(&self.cache_root, &meta, &snap)
+                                .is_ok()
+                        });
+                        if !stored_layered {
+                            snapshot::store_warm_snapshot(
                                 &self.cache_root,
-                                &meta,
-                                &snap,
+                                snap_key,
+                                Arc::clone(&snap),
                             );
                         }
-                        snapshot::store_warm_snapshot(
-                            &self.cache_root,
-                            snap_key,
-                            Arc::clone(&snap),
-                        );
                         // If `NANOCELL_OS_VM_POOL=1` is enabled, immediately seed `global_vm_pool()`
                         // so subsequent sandboxes hit pre-warmed standby VMs in < 0.5 ms.
                         if let Some(seed_artifacts) = artifacts_for_seed
@@ -1528,8 +1497,8 @@ impl WasmOsSandbox {
                                     enable_network: self.config.network,
                                 })
                         {
-                            let coordinator = MemoryPressureCoordinator::from_env();
-                            let cfg = VmPoolConfig::for_pressure(&coordinator);
+                            let coordinator = global_memory_coordinator();
+                            let cfg = VmPoolConfig::for_pressure(coordinator);
                             let pool = vm_pool::global_vm_pool().get_or_create(
                                 Arc::new(tpl),
                                 cfg,
@@ -1622,19 +1591,7 @@ impl WasmOsSandbox {
             .as_ref()
             .is_some_and(|f| f.load(Ordering::Relaxed))
         {
-            return Ok(OsExecOutput {
-                exit_code: 130,
-                signal: Some(9),
-                stdout_bytes: Vec::new(),
-                stderr_bytes: Vec::new(),
-                stdout_truncated: false,
-                stderr_truncated: false,
-                timed_out: false,
-                aborted: true,
-                duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                network_blocked_count: 0,
-                network_blocked_targets: Vec::new(),
-            });
+            return Ok(cancelled_exec_output(started, false, true, 0, Vec::new()));
         }
 
         let _exec_guard = match self
@@ -1643,34 +1600,10 @@ impl WasmOsSandbox {
         {
             Ok(guard) => guard,
             Err(LockCancel::Aborted) => {
-                return Ok(OsExecOutput {
-                    exit_code: 130,
-                    signal: Some(9),
-                    stdout_bytes: Vec::new(),
-                    stderr_bytes: Vec::new(),
-                    stdout_truncated: false,
-                    stderr_truncated: false,
-                    timed_out: false,
-                    aborted: true,
-                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    network_blocked_count: 0,
-                    network_blocked_targets: Vec::new(),
-                });
+                return Ok(cancelled_exec_output(started, false, true, 0, Vec::new()));
             }
             Err(LockCancel::TimedOut) => {
-                return Ok(OsExecOutput {
-                    exit_code: 124,
-                    signal: Some(9),
-                    stdout_bytes: Vec::new(),
-                    stderr_bytes: Vec::new(),
-                    stdout_truncated: false,
-                    stderr_truncated: false,
-                    timed_out: true,
-                    aborted: false,
-                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    network_blocked_count: 0,
-                    network_blocked_targets: Vec::new(),
-                });
+                return Ok(cancelled_exec_output(started, true, false, 0, Vec::new()));
             }
         };
         let vm = self.ensure_booted_locked()?;
@@ -1849,45 +1782,22 @@ impl WasmOsSandbox {
             req.abort_flag.as_ref(),
         ) && !active_cli_commands.is_empty()
         {
-            if req
+            let aborted = req
                 .abort_flag
                 .as_ref()
-                .is_some_and(|f| f.load(Ordering::Relaxed))
-            {
+                .is_some_and(|f| f.load(Ordering::Relaxed));
+            let timed_out = !aborted && exec_deadline.is_some_and(|dl| Instant::now() >= dl);
+            if aborted || timed_out {
                 atomic_guard.finish(true);
                 lock_or_recover(&self.live).last_observed_vfs_rev = self.current_vfs_rev();
                 let (network_blocked_count, network_blocked_targets) = block_tracker.snapshot();
-                return Ok(OsExecOutput {
-                    exit_code: 130,
-                    signal: Some(9),
-                    stdout_bytes: Vec::new(),
-                    stderr_bytes: Vec::new(),
-                    stdout_truncated: false,
-                    stderr_truncated: false,
-                    timed_out: false,
-                    aborted: true,
-                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                return Ok(cancelled_exec_output(
+                    started,
+                    timed_out,
+                    aborted,
                     network_blocked_count,
                     network_blocked_targets,
-                });
-            }
-            if exec_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                atomic_guard.finish(true);
-                lock_or_recover(&self.live).last_observed_vfs_rev = self.current_vfs_rev();
-                let (network_blocked_count, network_blocked_targets) = block_tracker.snapshot();
-                return Ok(OsExecOutput {
-                    exit_code: 124,
-                    signal: Some(9),
-                    stdout_bytes: Vec::new(),
-                    stderr_bytes: Vec::new(),
-                    stdout_truncated: false,
-                    stderr_truncated: false,
-                    timed_out: true,
-                    aborted: false,
-                    duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                    network_blocked_count,
-                    network_blocked_targets,
-                });
+                ));
             }
             return Err(OsError::runtime(format!(
                 "failed to sync host command shims: {err}"
@@ -1960,19 +1870,13 @@ impl WasmOsSandbox {
             atomic_guard.finish(true);
             lock_or_recover(&self.live).last_observed_vfs_rev = self.current_vfs_rev();
             let (network_blocked_count, network_blocked_targets) = block_tracker.snapshot();
-            OsExecOutput {
-                exit_code: if aborted { 130 } else { 124 },
-                signal: Some(9),
-                stdout_bytes: Vec::new(),
-                stderr_bytes: Vec::new(),
-                stdout_truncated: false,
-                stderr_truncated: false,
+            cancelled_exec_output(
+                started,
                 timed_out,
                 aborted,
-                duration_ms: started.elapsed().as_secs_f64() * 1000.0,
                 network_blocked_count,
                 network_blocked_targets,
-            }
+            )
         };
 
         // Persistent warm shell fast path for eligible `OsCommand::Shell` calls: eliminates
@@ -2431,6 +2335,50 @@ if [ -n \"$SWAPON\" ]; then\n\
   done\n\
 fi\n";
 
+const GUEST_MOUNT_LOOP_SCRIPT: &str = "\
+while [ $# -ge 3 ]; do\n\
+  kind=\"$1\"\n\
+  exp=\"$2\"\n\
+  mp=\"$3\"\n\
+  shift 3\n\
+  if [ \"$kind\" = \"primary\" ]; then\n\
+    /usr/bin/kwbox 9p \"$exp\" \"$mp\" </dev/null || exit 42\n\
+  else\n\
+    if /usr/bin/kwbox 9p \"$exp\" \"$mp\" </dev/null 2>/dev/null; then\n\
+      printf '__NC_EXTRA_OK__=%s\\n' \"$kind\"\n\
+    fi\n\
+  fi\n\
+done\n";
+
+const GUEST_GIT_SHIM_SCRIPT: &str = "if [ -d /usr/local/bin ] && [ ! -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then cat > /usr/local/bin/git && chmod 0755 /usr/local/bin/git; fi\n";
+
+const GUEST_DETECT_SHELL_SCRIPT: &str = "\
+if [ -x /bin/bash ]; then printf '__NC_SHELL__=/bin/bash\\n'\n\
+elif [ -x /usr/bin/bash ]; then printf '__NC_SHELL__=/usr/bin/bash\\n'\n\
+else printf '__NC_SHELL__=/bin/sh\\n'; fi\n";
+
+fn cancelled_exec_output(
+    started: Instant,
+    timed_out: bool,
+    aborted: bool,
+    network_blocked_count: usize,
+    network_blocked_targets: Vec<String>,
+) -> OsExecOutput {
+    OsExecOutput {
+        exit_code: if aborted { 130 } else { 124 },
+        signal: Some(9),
+        stdout_bytes: Vec::new(),
+        stderr_bytes: Vec::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        timed_out,
+        aborted,
+        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+        network_blocked_count,
+        network_blocked_targets,
+    }
+}
+
 fn build_bootstrap_script(
     cpus: u32,
     is_named_distro: bool,
@@ -2443,57 +2391,46 @@ fn build_bootstrap_script(
         );
     }
     if remount_fast_ext4 {
-        // Reduce double write amplification on SQLite-WAL-backed persistent `/data` ext4
-        // overlays without altering on-disk ext4 format (`fsync()` still flushes to SQLite WAL).
         let opts = build_fast_ext4_mount_options(false);
         script.push_str(&format!(
             "if [ -d /data ]; then mount -o {opts} /data 2>/dev/null || true; fi\n"
         ));
     }
     script.push_str(GUEST_SWAP_ACTIVATE_SCRIPT);
-    // Mount all 9P exports (primary + extras) in shallowest-first order passed as
-    // `(kind, export, guest_path)` triplets, redirecting `</dev/null` so stdin stays
-    // untouched for the lazy `git` shim below.
-    script.push_str(
-        "while [ $# -ge 3 ]; do\n\
-           kind=\"$1\"\n\
-           exp=\"$2\"\n\
-           mp=\"$3\"\n\
-           shift 3\n\
-           if [ \"$kind\" = \"primary\" ]; then\n\
-             /usr/bin/kwbox 9p \"$exp\" \"$mp\" </dev/null || exit 42\n\
-           else\n\
-             if /usr/bin/kwbox 9p \"$exp\" \"$mp\" </dev/null 2>/dev/null; then\n\
-               printf '__NC_EXTRA_OK__=%s\\n' \"$kind\"\n\
-             fi\n\
-           fi\n\
-         done\n",
-    );
+    script.push_str(GUEST_MOUNT_LOOP_SCRIPT);
     if is_named_distro {
-        script.push_str(
-            "if [ -d /usr/local/bin ] && [ ! -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then cat > /usr/local/bin/git && chmod 0755 /usr/local/bin/git; fi\n",
-        );
+        script.push_str(GUEST_GIT_SHIM_SCRIPT);
     }
-    script.push_str(
-        "if [ -x /bin/bash ]; then printf '__NC_SHELL__=/bin/bash\\n'\n\
-         elif [ -x /usr/bin/bash ]; then printf '__NC_SHELL__=/usr/bin/bash\\n'\n\
-         else printf '__NC_SHELL__=/bin/sh\\n'; fi\n\
-         true",
-    );
+    script.push_str(GUEST_DETECT_SHELL_SCRIPT);
+    script.push_str("true");
     script
 }
 
-/// Execute the post-boot readiness probe, SMP CPU verification, primary + extra 9P2000.L mounts,
-/// lazy `/usr/local/bin/git` shim installation (for named distros), and `/bin/bash` detection in
-/// a single guest `kwtty` round-trip.
-fn bootstrap_guest_in_one_exec(
+fn parse_detected_shell(stdout: &str) -> String {
+    for line in stdout.lines() {
+        if let Some(shell) = line.strip_prefix("__NC_SHELL__=") {
+            let trimmed = shell.trim();
+            if matches!(trimmed, "/bin/bash" | "/usr/bin/bash") {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "/bin/sh".to_string()
+}
+
+/// Shared single-round-trip guest 9P mount (+ optional readiness/SMP/git-shim/shell probe) runner.
+#[allow(clippy::too_many_arguments)]
+fn run_guest_mount_exec(
     vm: &VmInstance,
-    cpus: u32,
     mount_path: &str,
     vfs_base_prefix: &str,
     extras: &BTreeMap<String, String>,
-    is_named_distro: bool,
-    remount_fast_ext4: bool,
+    arg0: &str,
+    script: String,
+    stdin: Option<Vec<u8>>,
+    timeout_ms: u64,
+    expect_cpus: u32,
+    err_prefix: &str,
 ) -> OsResult<(String, BTreeMap<String, String>)> {
     if !mount_path.starts_with('/') || mount_path == "/" || mount_path.contains('\0') {
         return Err(OsError::invalid_arg(format!(
@@ -2523,12 +2460,10 @@ fn bootstrap_guest_in_one_exec(
     };
 
     let ordered_mounts = order_bootstrap_mounts(mount_path, &primary_export, &prepared_extras);
-    let script = build_bootstrap_script(cpus, is_named_distro, remount_fast_ext4);
-
     let mut args = Vec::with_capacity(3 + ordered_mounts.len() * 3);
     args.push("-c".to_string());
     args.push(script);
-    args.push("nc-boot".to_string());
+    args.push(arg0.to_string());
     for mount in &ordered_mounts {
         if mount.is_primary {
             args.push("primary".to_string());
@@ -2542,31 +2477,23 @@ fn bootstrap_guest_in_one_exec(
     let mut opts = KwttyExecOptions::simple("/bin/sh", args);
     opts.cwd = Some("/".to_string());
     opts.user = Some("root".to_string());
-    opts.stdin = is_named_distro.then(|| GIT_SHIM.as_bytes().to_vec());
-    opts.timeout_ms = Some(60_000);
+    opts.stdin = stdin;
+    opts.timeout_ms = Some(timeout_ms);
 
     let res = match exec_subprocess(vm.vsock(), &opts) {
         Ok(res) => res,
         Err(err) => {
             cleanup_all(vm, &primary_export, &prepared_extras);
-            return Err(OsError::runtime(format!(
-                "guest Linux failed to reach kwtty readiness: {err}"
-            )));
+            return Err(OsError::runtime(format!("{err_prefix}: {err}")));
         }
     };
 
     let out = res.stdout_lossy();
-    let mut detected_shell = "/bin/sh".to_string();
+    let detected_shell = parse_detected_shell(&out);
     let mut online_cpus: Option<String> = None;
     let mut extra_ok_indices = std::collections::HashSet::new();
-
     for line in out.lines() {
-        if let Some(shell) = line.strip_prefix("__NC_SHELL__=") {
-            let trimmed = shell.trim();
-            if matches!(trimmed, "/bin/bash" | "/usr/bin/bash") {
-                detected_shell = trimmed.to_string();
-            }
-        } else if let Some(val) = line.strip_prefix("__NC_CPUS__=") {
+        if let Some(val) = line.strip_prefix("__NC_CPUS__=") {
             online_cpus = Some(val.trim().to_string());
         } else if let Some(idx_str) = line.strip_prefix("__NC_EXTRA_OK__=")
             && let Ok(idx) = idx_str.trim().parse::<usize>()
@@ -2575,13 +2502,13 @@ fn bootstrap_guest_in_one_exec(
         }
     }
 
-    if cpus > 1 {
-        let expected = format!("0-{}", cpus - 1);
+    if expect_cpus > 1 {
+        let expected = format!("0-{}", expect_cpus - 1);
         let got = online_cpus.as_deref().unwrap_or("");
         if got != expected {
             cleanup_all(vm, &primary_export, &prepared_extras);
             return Err(OsError::runtime(format!(
-                "requested {cpus} vCPUs, guest reports online CPUs {got:?}"
+                "requested {expect_cpus} vCPUs, guest reports online CPUs {got:?}"
             )));
         }
     }
@@ -2610,22 +2537,43 @@ fn bootstrap_guest_in_one_exec(
     Ok((detected_shell, mounted_extras))
 }
 
+/// Execute the post-boot readiness probe, SMP CPU verification, primary + extra 9P2000.L mounts,
+/// lazy `/usr/local/bin/git` shim installation (for named distros), and `/bin/bash` detection in
+/// a single guest `kwtty` round-trip.
+fn bootstrap_guest_in_one_exec(
+    vm: &VmInstance,
+    cpus: u32,
+    mount_path: &str,
+    vfs_base_prefix: &str,
+    extras: &BTreeMap<String, String>,
+    is_named_distro: bool,
+    remount_fast_ext4: bool,
+) -> OsResult<(String, BTreeMap<String, String>)> {
+    let script = build_bootstrap_script(cpus, is_named_distro, remount_fast_ext4);
+    run_guest_mount_exec(
+        vm,
+        mount_path,
+        vfs_base_prefix,
+        extras,
+        "nc-boot",
+        script,
+        is_named_distro.then(|| GIT_SHIM.as_bytes().to_vec()),
+        60_000,
+        cpus,
+        "guest Linux failed to reach kwtty readiness",
+    )
+}
+
 /// Probe guest `kwtty` readiness, install lazy `/usr/local/bin/git` shim (for named distros),
 /// and detect `/bin/bash` WITHOUT mounting any user 9P VFS exports so a clean, VFS-independent
 /// warm-boot snapshot can be captured immediately afterward.
 fn probe_base_guest_in_one_exec(vm: &VmInstance, is_named_distro: bool) -> OsResult<String> {
     let mut script = String::with_capacity(256);
     if is_named_distro {
-        script.push_str(
-            "if [ -d /usr/local/bin ] && [ ! -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then cat > /usr/local/bin/git && chmod 0755 /usr/local/bin/git; fi\n",
-        );
+        script.push_str(GUEST_GIT_SHIM_SCRIPT);
     }
-    script.push_str(
-        "if [ -x /bin/bash ]; then printf '__NC_SHELL__=/bin/bash\\n'\n\
-         elif [ -x /usr/bin/bash ]; then printf '__NC_SHELL__=/usr/bin/bash\\n'\n\
-         else printf '__NC_SHELL__=/bin/sh\\n'; fi\n\
-         true",
-    );
+    script.push_str(GUEST_DETECT_SHELL_SCRIPT);
+    script.push_str("true");
     let mut opts = KwttyExecOptions::simple("/bin/sh", ["-c", script.as_str()]);
     opts.cwd = Some("/".to_string());
     opts.user = Some("root".to_string());
@@ -2641,16 +2589,7 @@ fn probe_base_guest_in_one_exec(vm: &VmInstance, is_named_distro: bool) -> OsRes
             res.stderr_lossy().trim()
         )));
     }
-    let mut detected_shell = "/bin/sh".to_string();
-    for line in res.stdout_lossy().lines() {
-        if let Some(shell) = line.strip_prefix("__NC_SHELL__=") {
-            let trimmed = shell.trim();
-            if matches!(trimmed, "/bin/bash" | "/usr/bin/bash") {
-                detected_shell = trimmed.to_string();
-            }
-        }
-    }
-    Ok(detected_shell)
+    Ok(parse_detected_shell(&res.stdout_lossy()))
 }
 
 /// Mount primary + extra 9P2000.L exports in shallowest-first order in a single `kwtty` call
@@ -2661,109 +2600,19 @@ fn mount_guest_exports_in_one_exec(
     vfs_base_prefix: &str,
     extras: &BTreeMap<String, String>,
 ) -> OsResult<BTreeMap<String, String>> {
-    if !mount_path.starts_with('/') || mount_path == "/" || mount_path.contains('\0') {
-        return Err(OsError::invalid_arg(format!(
-            "invalid guest mount path {mount_path:?}"
-        )));
-    }
-    let primary_export = vm
-        .p9()
-        .prepare_export(vfs_base_prefix)
-        .map_err(|e| OsError::runtime(format!("9P export {vfs_base_prefix} failed: {e}")))?;
-
-    let mut prepared_extras: Vec<(String, String, String)> = Vec::new();
-    for (guest_path, vfs_prefix) in extras {
-        if !guest_path.starts_with('/') || guest_path == "/" || guest_path.contains('\0') {
-            continue;
-        }
-        if let Ok(exp_name) = vm.p9().prepare_export(vfs_prefix) {
-            prepared_extras.push((guest_path.clone(), vfs_prefix.clone(), exp_name));
-        }
-    }
-
-    let cleanup_all = |vm: &VmInstance, primary: &str, extras: &[(String, String, String)]| {
-        vm.p9().discard_export(primary);
-        for (_, _, exp) in extras {
-            vm.p9().discard_export(exp);
-        }
-    };
-
-    let ordered_mounts = order_bootstrap_mounts(mount_path, &primary_export, &prepared_extras);
-    let script = format!(
-        "{GUEST_SWAP_ACTIVATE_SCRIPT}\
-         while [ $# -ge 3 ]; do\n\
-           kind=\"$1\"\n\
-           exp=\"$2\"\n\
-           mp=\"$3\"\n\
-           shift 3\n\
-           if [ \"$kind\" = \"primary\" ]; then\n\
-             /usr/bin/kwbox 9p \"$exp\" \"$mp\" </dev/null || exit 42\n\
-           else\n\
-             if /usr/bin/kwbox 9p \"$exp\" \"$mp\" </dev/null 2>/dev/null; then\n\
-               printf '__NC_EXTRA_OK__=%s\\n' \"$kind\"\n\
-             fi\n\
-           fi\n\
-         done\n\
-         true"
-    );
-
-    let mut args = Vec::with_capacity(3 + ordered_mounts.len() * 3);
-    args.push("-c".to_string());
-    args.push(script);
-    args.push("nc-mount".to_string());
-    for mount in &ordered_mounts {
-        if mount.is_primary {
-            args.push("primary".to_string());
-        } else if let Some(idx) = mount.extra_idx {
-            args.push(idx.to_string());
-        }
-        args.push(mount.export_name.clone());
-        args.push(mount.guest_path.clone());
-    }
-
-    let mut opts = KwttyExecOptions::simple("/bin/sh", args);
-    opts.cwd = Some("/".to_string());
-    opts.user = Some("root".to_string());
-    opts.timeout_ms = Some(30_000);
-
-    let res = match exec_subprocess(vm.vsock(), &opts) {
-        Ok(res) => res,
-        Err(err) => {
-            cleanup_all(vm, &primary_export, &prepared_extras);
-            return Err(OsError::runtime(format!(
-                "9P mount {mount_path} failed: {err}"
-            )));
-        }
-    };
-    let out = res.stdout_lossy();
-    let mut extra_ok_indices = std::collections::HashSet::new();
-    for line in out.lines() {
-        if let Some(idx_str) = line.strip_prefix("__NC_EXTRA_OK__=")
-            && let Ok(idx) = idx_str.trim().parse::<usize>()
-        {
-            extra_ok_indices.insert(idx);
-        }
-    }
-    if res.exit_code != Some(0) {
-        cleanup_all(vm, &primary_export, &prepared_extras);
-        let detail = format!("{} {}", res.stderr_lossy().trim(), out.trim());
-        return Err(OsError::runtime(format!(
-            "9P mount {mount_path} failed (exit {:?}): {}",
-            res.exit_code,
-            detail.trim()
-        )));
-    }
-
-    vm.p9().record_guest_mount(mount_path, &primary_export);
-    let mut mounted_extras = BTreeMap::new();
-    for (idx, (guest_path, vfs_prefix, exp_name)) in prepared_extras.into_iter().enumerate() {
-        if extra_ok_indices.contains(&idx) {
-            vm.p9().record_guest_mount(&guest_path, &exp_name);
-            mounted_extras.insert(guest_path, vfs_prefix);
-        } else {
-            vm.p9().discard_export(&exp_name);
-        }
-    }
+    let script = format!("{GUEST_SWAP_ACTIVATE_SCRIPT}{GUEST_MOUNT_LOOP_SCRIPT}true");
+    let (_, mounted_extras) = run_guest_mount_exec(
+        vm,
+        mount_path,
+        vfs_base_prefix,
+        extras,
+        "nc-mount",
+        script,
+        None,
+        30_000,
+        1,
+        &format!("9P mount {mount_path} failed"),
+    )?;
     Ok(mounted_extras)
 }
 
@@ -2902,17 +2751,8 @@ fn apply_staged_argv_plan(
 }
 
 fn open_local_readonly_distro_disk(distro_path: &std::path::Path) -> OsResult<Arc<dyn BlockDevice>> {
-    match open_dax_readonly_disk(distro_path, None) {
-        Ok(dax_disk) => Ok(dax_disk),
-        Err(_) => {
-            let file = File::open(distro_path)
-                .map_err(|e| OsError::runtime(format!("open distro disk: {e}")))?;
-            Ok(Arc::new(
-                ReadOnlyFileDisk::from_file(Arc::new(file))
-                    .map_err(|e| OsError::runtime(format!("open distro disk: {e}")))?,
-            ))
-        }
-    }
+    Ok(ReadOnlyFileDisk::open_shared(distro_path)
+        .map_err(|e| OsError::runtime(format!("open distro disk: {e}")))?)
 }
 
 fn build_artifacts_distro_identity(artifacts: &artifacts::ResolvedArtifacts) -> Option<String> {

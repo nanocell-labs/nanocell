@@ -10,7 +10,7 @@ use std::future::Future;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,8 +28,7 @@ use crate::wasm_os::aot_pack::{self, BuildIdAotRegistry, LoadedAotPack};
 use crate::wasm_os::artifacts::{self, ResolvedArtifacts};
 use crate::wasm_os::cmd_bridge::{CmdBridgeServer, PostCommandHook};
 use crate::wasm_os::dax_ro::{
-    self, DaxConfig, DaxFileId, DaxRoSharedMap, DaxRoSharedRegion, DaxStatsSnapshot,
-    DaxWindowManager,
+    self, DaxConfig, DaxFileId, DaxStatsSnapshot, DaxWindowManager,
 };
 use crate::wasm_os::disk::{BlockDevice, IoRingBlockAdapter, IoRingBlockStats};
 use crate::wasm_os::fs9p::VfsP9Server;
@@ -43,8 +42,8 @@ use crate::wasm_os::jit::{
 use crate::wasm_os::kernel_wait::ATOMIC_WAIT_IMPORT_MODULE;
 use crate::wasm_os::kwtty::{KwttyExecOptions, KwttyExecResult, exec_subprocess};
 use crate::wasm_os::mem_pressure::{
-    HostMemoryProbe, LimitSource, MemProfile, MemoryPressureCoordinator, MemoryProbe,
-    PressureLevel, STAGE_GUEST_RECLAIM, ShedderId, global_memory_coordinator,
+    HostMemoryProbe, LimitSource, MemProfile, MemoryProbe, PressureLevel, STAGE_GUEST_RECLAIM,
+    ShedderId, global_memory_coordinator,
 };
 use crate::wasm_os::net::SlirpNetStack;
 use crate::wasm_os::snapshot::{SNAPSHOT_CHUNK_SIZE, VmSnapshot, capture_sparse_memory};
@@ -52,7 +51,10 @@ use crate::wasm_os::stack_switch::{
     self, MigrationViolation, SingleStoreVcpuInvariant, SmpContinuationMigrationContract,
     StackSwitchMode, UserBoundaryContinuationSlot,
 };
-use crate::wasm_os::sync_util::{fill_random_strict, lock_or_recover, read_or_recover, write_or_recover};
+use crate::wasm_os::sync_util::{
+    atomic_copy_from_guest, atomic_copy_to_guest, atomic_zero_guest, fill_random_strict,
+    lock_or_recover, read_or_recover, shared_mem_as_atomic_u8, write_or_recover,
+};
 use crate::wasm_os::task_sched::{
     FastSwitchDecision, InlineSwitchGlobals, MAX_INLINE_SWITCH_GLOBALS, ResumeMsg,
     TaskStorePool, TaskStorePoolConfig, TlsSwitchGuard, ZstFastReturnFuture, ZstYieldFuture,
@@ -202,8 +204,8 @@ const IRQ_ADAPTIVE_SPIN_NS: u64 = 200_000; // 200 us
 pub(crate) fn global_vcpu_pool() -> &'static Arc<VcpuThreadPool> {
     static POOL: OnceLock<Arc<VcpuThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let coordinator = MemoryPressureCoordinator::from_env();
-        let mut cfg = vm_pool::vcpu_pool_config_for_pressure(&coordinator);
+        let coordinator = global_memory_coordinator();
+        let mut cfg = vm_pool::vcpu_pool_config_for_pressure(coordinator);
         if let Ok(raw) = std::env::var(vcpu_pool::ENV_VCPU_POOL_MAX_IDLE)
             && let Ok(parsed) = raw.trim().parse::<usize>()
         {
@@ -1404,69 +1406,7 @@ impl VmState {
         let Some(slice) = self.memory.data().get(addr..end) else {
             return;
         };
-        let mut off = 0usize;
-        #[cfg(target_has_atomic = "64")]
-        {
-            while off < len && !(slice[off].get() as usize).is_multiple_of(4) {
-                // SAFETY: `slice` is a valid subslice of `SharedMemory::data()` (`UnsafeCell<u8>`).
-                dst[off] = unsafe { AtomicU8::from_ptr(slice[off].get()).load(Ordering::Relaxed) };
-                off += 1;
-            }
-            if len - off >= 4 && !(slice[off].get() as usize).is_multiple_of(8) {
-                let word_ptr = slice[off..off + 4].as_ptr().cast::<u32>().cast_mut();
-                // SAFETY: `word_ptr` is 4-byte aligned and backed by 4 contiguous `UnsafeCell<u8>` slots.
-                let word = unsafe { AtomicU32::from_ptr(word_ptr).load(Ordering::Relaxed) };
-                dst[off..off + 4].copy_from_slice(&word.to_ne_bytes());
-                off += 4;
-            }
-            while len - off >= 32 {
-                let base = slice[off..off + 32].as_ptr().cast::<u64>().cast_mut();
-                // SAFETY: `base` is 8-byte aligned and backed by 32 contiguous `UnsafeCell<u8>` slots.
-                unsafe {
-                    let w0 = AtomicU64::from_ptr(base).load(Ordering::Relaxed);
-                    let w1 = AtomicU64::from_ptr(base.add(1)).load(Ordering::Relaxed);
-                    let w2 = AtomicU64::from_ptr(base.add(2)).load(Ordering::Relaxed);
-                    let w3 = AtomicU64::from_ptr(base.add(3)).load(Ordering::Relaxed);
-                    dst[off..off + 8].copy_from_slice(&w0.to_ne_bytes());
-                    dst[off + 8..off + 16].copy_from_slice(&w1.to_ne_bytes());
-                    dst[off + 16..off + 24].copy_from_slice(&w2.to_ne_bytes());
-                    dst[off + 24..off + 32].copy_from_slice(&w3.to_ne_bytes());
-                }
-                off += 32;
-            }
-            while len - off >= 8 {
-                let word_ptr = slice[off..off + 8].as_ptr().cast::<u64>().cast_mut();
-                // SAFETY: `word_ptr` is 8-byte aligned and backed by 8 contiguous `UnsafeCell<u8>` slots.
-                let word = unsafe { AtomicU64::from_ptr(word_ptr).load(Ordering::Relaxed) };
-                dst[off..off + 8].copy_from_slice(&word.to_ne_bytes());
-                off += 8;
-            }
-            if len - off >= 4 {
-                let word_ptr = slice[off..off + 4].as_ptr().cast::<u32>().cast_mut();
-                // SAFETY: `word_ptr` is 4-byte aligned and backed by 4 contiguous `UnsafeCell<u8>` slots.
-                let word = unsafe { AtomicU32::from_ptr(word_ptr).load(Ordering::Relaxed) };
-                dst[off..off + 4].copy_from_slice(&word.to_ne_bytes());
-                off += 4;
-            }
-        }
-        #[cfg(not(target_has_atomic = "64"))]
-        {
-            while off < len && !(slice[off].get() as usize).is_multiple_of(4) {
-                dst[off] = unsafe { AtomicU8::from_ptr(slice[off].get()).load(Ordering::Relaxed) };
-                off += 1;
-            }
-            while len - off >= 4 {
-                let word_ptr = slice[off..off + 4].as_ptr().cast::<u32>().cast_mut();
-                let word = unsafe { AtomicU32::from_ptr(word_ptr).load(Ordering::Relaxed) };
-                dst[off..off + 4].copy_from_slice(&word.to_ne_bytes());
-                off += 4;
-            }
-        }
-        while off < len {
-            // SAFETY: `off < slice.len()` and `UnsafeCell<u8>` supports relaxed atomic loads.
-            dst[off] = unsafe { AtomicU8::from_ptr(slice[off].get()).load(Ordering::Relaxed) };
-            off += 1;
-        }
+        atomic_copy_from_guest(shared_mem_as_atomic_u8(slice), dst);
     }
 
     fn mem_write(&self, addr: usize, src: &[u8]) {
@@ -1477,94 +1417,7 @@ impl VmState {
         let Some(slice) = self.memory.data().get(addr..end) else {
             return;
         };
-        let mut off = 0usize;
-        #[cfg(target_has_atomic = "64")]
-        {
-            while off < len && !(slice[off].get() as usize).is_multiple_of(4) {
-                // SAFETY: `slice` is a valid subslice of `SharedMemory::data()` (`UnsafeCell<u8>`).
-                unsafe {
-                    AtomicU8::from_ptr(slice[off].get()).store(src[off], Ordering::Relaxed);
-                }
-                off += 1;
-            }
-            if len - off >= 4 && !(slice[off].get() as usize).is_multiple_of(8) {
-                let word = u32::from_ne_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
-                let word_ptr = slice[off..off + 4].as_ptr().cast::<u32>().cast_mut();
-                // SAFETY: `word_ptr` is 4-byte aligned and backed by 4 contiguous `UnsafeCell<u8>` slots.
-                unsafe {
-                    AtomicU32::from_ptr(word_ptr).store(word, Ordering::Relaxed);
-                }
-                off += 4;
-            }
-            while let Some(chunk) = src[off..].first_chunk::<32>() {
-                let w0 = u64::from_ne_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-                ]);
-                let w1 = u64::from_ne_bytes([
-                    chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
-                    chunk[15],
-                ]);
-                let w2 = u64::from_ne_bytes([
-                    chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22],
-                    chunk[23],
-                ]);
-                let w3 = u64::from_ne_bytes([
-                    chunk[24], chunk[25], chunk[26], chunk[27], chunk[28], chunk[29], chunk[30],
-                    chunk[31],
-                ]);
-                let base = slice[off..off + 32].as_ptr().cast::<u64>().cast_mut();
-                // SAFETY: `base` is 8-byte aligned and backed by 32 contiguous `UnsafeCell<u8>` slots.
-                unsafe {
-                    AtomicU64::from_ptr(base).store(w0, Ordering::Relaxed);
-                    AtomicU64::from_ptr(base.add(1)).store(w1, Ordering::Relaxed);
-                    AtomicU64::from_ptr(base.add(2)).store(w2, Ordering::Relaxed);
-                    AtomicU64::from_ptr(base.add(3)).store(w3, Ordering::Relaxed);
-                }
-                off += 32;
-            }
-            while let Some(chunk) = src[off..].first_chunk::<8>() {
-                let word = u64::from_ne_bytes(*chunk);
-                let word_ptr = slice[off..off + 8].as_ptr().cast::<u64>().cast_mut();
-                // SAFETY: `word_ptr` is 8-byte aligned and backed by 8 contiguous `UnsafeCell<u8>` slots.
-                unsafe {
-                    AtomicU64::from_ptr(word_ptr).store(word, Ordering::Relaxed);
-                }
-                off += 8;
-            }
-            if len - off >= 4 {
-                let word = u32::from_ne_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
-                let word_ptr = slice[off..off + 4].as_ptr().cast::<u32>().cast_mut();
-                // SAFETY: `word_ptr` is 4-byte aligned and backed by 4 contiguous `UnsafeCell<u8>` slots.
-                unsafe {
-                    AtomicU32::from_ptr(word_ptr).store(word, Ordering::Relaxed);
-                }
-                off += 4;
-            }
-        }
-        #[cfg(not(target_has_atomic = "64"))]
-        {
-            while off < len && !(slice[off].get() as usize).is_multiple_of(4) {
-                unsafe {
-                    AtomicU8::from_ptr(slice[off].get()).store(src[off], Ordering::Relaxed);
-                }
-                off += 1;
-            }
-            while len - off >= 4 {
-                let word = u32::from_ne_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
-                let word_ptr = slice[off..off + 4].as_ptr().cast::<u32>().cast_mut();
-                unsafe {
-                    AtomicU32::from_ptr(word_ptr).store(word, Ordering::Relaxed);
-                }
-                off += 4;
-            }
-        }
-        while off < len {
-            // SAFETY: `off < slice.len()` and `UnsafeCell<u8>` supports relaxed atomic stores.
-            unsafe {
-                AtomicU8::from_ptr(slice[off].get()).store(src[off], Ordering::Relaxed);
-            }
-            off += 1;
-        }
+        atomic_copy_to_guest(shared_mem_as_atomic_u8(slice), src);
     }
 
     fn mem_zero(&self, addr: usize, len: usize) {
@@ -1577,69 +1430,7 @@ impl VmState {
         let Some(slice) = self.memory.data().get(addr..end) else {
             return;
         };
-        let mut off = 0usize;
-        #[cfg(target_has_atomic = "64")]
-        {
-            while off < len && !(slice[off].get() as usize).is_multiple_of(4) {
-                unsafe {
-                    AtomicU8::from_ptr(slice[off].get()).store(0, Ordering::Relaxed);
-                }
-                off += 1;
-            }
-            if len - off >= 4 && !(slice[off].get() as usize).is_multiple_of(8) {
-                let word_ptr = slice[off..off + 4].as_ptr().cast::<u32>().cast_mut();
-                unsafe {
-                    AtomicU32::from_ptr(word_ptr).store(0, Ordering::Relaxed);
-                }
-                off += 4;
-            }
-            while len - off >= 32 {
-                let base = slice[off..off + 32].as_ptr().cast::<u64>().cast_mut();
-                unsafe {
-                    AtomicU64::from_ptr(base).store(0, Ordering::Relaxed);
-                    AtomicU64::from_ptr(base.add(1)).store(0, Ordering::Relaxed);
-                    AtomicU64::from_ptr(base.add(2)).store(0, Ordering::Relaxed);
-                    AtomicU64::from_ptr(base.add(3)).store(0, Ordering::Relaxed);
-                }
-                off += 32;
-            }
-            while len - off >= 8 {
-                let word_ptr = slice[off..off + 8].as_ptr().cast::<u64>().cast_mut();
-                unsafe {
-                    AtomicU64::from_ptr(word_ptr).store(0, Ordering::Relaxed);
-                }
-                off += 8;
-            }
-            if len - off >= 4 {
-                let word_ptr = slice[off..off + 4].as_ptr().cast::<u32>().cast_mut();
-                unsafe {
-                    AtomicU32::from_ptr(word_ptr).store(0, Ordering::Relaxed);
-                }
-                off += 4;
-            }
-        }
-        #[cfg(not(target_has_atomic = "64"))]
-        {
-            while off < len && !(slice[off].get() as usize).is_multiple_of(4) {
-                unsafe {
-                    AtomicU8::from_ptr(slice[off].get()).store(0, Ordering::Relaxed);
-                }
-                off += 1;
-            }
-            while len - off >= 4 {
-                let word_ptr = slice[off..off + 4].as_ptr().cast::<u32>().cast_mut();
-                unsafe {
-                    AtomicU32::from_ptr(word_ptr).store(0, Ordering::Relaxed);
-                }
-                off += 4;
-            }
-        }
-        while off < len {
-            unsafe {
-                AtomicU8::from_ptr(slice[off].get()).store(0, Ordering::Relaxed);
-            }
-            off += 1;
-        }
+        atomic_zero_guest(shared_mem_as_atomic_u8(slice));
     }
 
     fn read_cstr(&self, addr: usize, max_len: usize) -> String {
@@ -1797,8 +1588,10 @@ impl VmState {
         let _reinit_guard = self
             .up_unguarded_init
             .then(|| read_or_recover(&self.up_reinit_lock));
-        let now_ns = self.boot_instant.elapsed().as_nanos() as u64;
-        self.last_irq_ns.store(now_ns, Ordering::Relaxed);
+        if self.cpus.len() == 1 {
+            let now_ns = self.boot_instant.elapsed().as_nanos() as u64;
+            self.last_irq_ns.store(now_ns, Ordering::Relaxed);
+        }
         let addr = self.irq_addr.load(Ordering::Acquire);
         if let Some(word) = self.atomic_word(addr) {
             word.fetch_or(bits.to_le(), Ordering::SeqCst);
@@ -2691,21 +2484,12 @@ pub(crate) struct VmInstance {
 
 impl VmInstance {
     pub(crate) fn boot(params: VmBootParams) -> Result<Self> {
-        Self::boot_with_shared_resources(params, None, None)
+        Self::boot_with_aot_registry(params, None)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn boot_with_aot_registry(
         params: VmBootParams,
         aot_registry: Option<Arc<BuildIdAotRegistry>>,
-    ) -> Result<Self> {
-        Self::boot_with_shared_resources(params, aot_registry, None)
-    }
-
-    pub(crate) fn boot_with_shared_resources(
-        params: VmBootParams,
-        aot_registry: Option<Arc<BuildIdAotRegistry>>,
-        dax_ro_shared_map: Option<Arc<DaxRoSharedMap>>,
     ) -> Result<Self> {
         if !(1..=MAX_VCPUS).contains(&params.cpus) {
             bail!("cpus {} out of range (1..={MAX_VCPUS})", params.cpus);
@@ -2739,25 +2523,15 @@ impl VmInstance {
             .vcpu_pool
             .unwrap_or_else(|| Arc::clone(global_vcpu_pool()));
         let host_ext_cfg = HostExtConfig::from_env();
-        let dax_shared_map =
-            dax_ro_shared_map.unwrap_or_else(dax_ro::global_dax_ro_shared_map);
 
         let mut dax_blk_files: HashMap<u32, Arc<File>> = HashMap::new();
-        let mut dax_blk_regions: HashMap<u32, Arc<DaxRoSharedRegion>> = HashMap::new();
         if host_ext_cfg.dax_ro_mode != DaxRoMode::Disabled
             && let Some(ref distro_path) = params.artifacts.distro_file_path
             && params.disks.first().is_some_and(|d| d.read_only())
+            && let Ok(handle) = dax_ro::DaxFileHandle::open_shared(distro_path)
+            && !handle.is_empty()
         {
-            if let Ok(region) = dax_shared_map.get_or_map_path(distro_path)
-                && !region.is_empty()
-            {
-                dax_blk_files.insert(0, Arc::clone(region.file()));
-                dax_blk_regions.insert(0, region);
-            } else if let Ok(handle) = dax_ro::DaxFileHandle::open_shared(distro_path)
-                && !handle.is_empty()
-            {
-                dax_blk_files.insert(0, Arc::clone(handle.file()));
-            }
+            dax_blk_files.insert(0, Arc::clone(handle.file()));
         }
         let dax_planned = match host_ext_cfg.dax_ro_mode {
             DaxRoMode::Disabled => None,
@@ -2788,13 +2562,7 @@ impl VmInstance {
             smp_migration_contract: Arc::new(SmpContinuationMigrationContract::new(params.cpus)),
             instance_pre: OnceLock::new(),
             mutable_global_names: OnceLock::new(),
-            dax: VmDaxState::with_shared_map(
-                memory_bytes,
-                dax_planned,
-                dax_shared_map,
-                dax_blk_regions,
-                dax_blk_files,
-            ),
+            dax: VmDaxState::new(memory_bytes, dax_planned, dax_blk_files),
             memory,
             memory_bytes,
             mem0_backing: mem0_backing.clone(),
@@ -3114,23 +2882,6 @@ impl VmInstance {
     #[allow(dead_code)]
     pub(crate) fn aot_registry(&self) -> Option<Arc<BuildIdAotRegistry>> {
         self.state.elf_buildid.resolve_registry()
-    }
-
-    /// Return the shared immutable [`DaxRoSharedMap`] bound to this VM.
-    #[allow(dead_code)]
-    pub(crate) fn dax_ro_shared_map(&self) -> Arc<DaxRoSharedMap> {
-        self.state.dax.shared_map()
-    }
-
-    /// Hot-swap the shared [`DaxRoSharedMap`] used by this VM (used on standby pool checkouts).
-    pub(crate) fn set_dax_ro_shared_map(&self, shared_map: Arc<DaxRoSharedMap>) {
-        self.state.dax.set_shared_map(shared_map);
-    }
-
-    /// Return the shared host read-only [`DaxRoSharedRegion`] bound to `blk_dev`, if any.
-    #[allow(dead_code)]
-    pub(crate) fn dax_ro_region(&self, blk_dev: u32) -> Option<Arc<DaxRoSharedRegion>> {
-        self.state.dax.blk_region(blk_dev)
     }
 
     /// Selected Wasm 3.0 stack-switching execution mode for this VM.
