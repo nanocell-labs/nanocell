@@ -25,38 +25,13 @@ impl TestMem {
 
     fn write_sg(&self, table_addr: usize, segs: &[(u64, u32, u32)]) {
         for (i, &(addr, len, flags)) in segs.iter().enumerate() {
-            let mut raw = [0u8; KWACCEL_SG_SIZE];
-            raw[0..8].copy_from_slice(&addr.to_le_bytes());
-            raw[8..12].copy_from_slice(&len.to_le_bytes());
-            raw[12..16].copy_from_slice(&flags.to_le_bytes());
-            self.write_bytes(table_addr + i * KWACCEL_SG_SIZE, &raw);
+            let sg = KwaccelSg { addr, len, flags };
+            self.write_bytes(table_addr + i * KWACCEL_SG_SIZE, sg.as_bytes());
         }
     }
 
     fn write_desc(&self, desc_addr: usize, d: &KwaccelDesc) {
-        let mut raw = [0u8; KWACCEL_DESC_SIZE];
-        raw[0..4].copy_from_slice(&d.abi_version.to_le_bytes());
-        raw[4..8].copy_from_slice(&d.opcode.to_le_bytes());
-        raw[8..12].copy_from_slice(&d.flags.to_le_bytes());
-        raw[12..16].copy_from_slice(&d.handle.to_le_bytes());
-        raw[16..24].copy_from_slice(&d.in_sg_addr.to_le_bytes());
-        raw[24..28].copy_from_slice(&d.in_sg_count.to_le_bytes());
-        raw[28..32].copy_from_slice(&d.in_len.to_le_bytes());
-        raw[32..40].copy_from_slice(&d.out_sg_addr.to_le_bytes());
-        raw[40..44].copy_from_slice(&d.out_sg_count.to_le_bytes());
-        raw[44..48].copy_from_slice(&d.out_cap.to_le_bytes());
-        raw[48..56].copy_from_slice(&d.key_addr.to_le_bytes());
-        raw[56..60].copy_from_slice(&d.key_len.to_le_bytes());
-        raw[60..64].copy_from_slice(&d.nonce_len.to_le_bytes());
-        raw[64..72].copy_from_slice(&d.nonce_addr.to_le_bytes());
-        raw[72..80].copy_from_slice(&d.aad_addr.to_le_bytes());
-        raw[80..84].copy_from_slice(&d.aad_len.to_le_bytes());
-        raw[84..88].copy_from_slice(&d.tag_len.to_le_bytes());
-        raw[88..96].copy_from_slice(&d.tag_addr.to_le_bytes());
-        raw[96..100].copy_from_slice(&d.out_len.to_le_bytes());
-        raw[100..104].copy_from_slice(&d.param.to_le_bytes());
-        raw[104..112].copy_from_slice(&d.out_caps.to_le_bytes());
-        self.write_bytes(desc_addr, &raw);
+        self.write_bytes(desc_addr, d.as_bytes());
     }
 
     fn read_desc(&self, desc_addr: usize) -> KwaccelDesc {
@@ -83,25 +58,7 @@ fn empty_desc(opcode: u32) -> KwaccelDesc {
     KwaccelDesc {
         abi_version: KWACCEL_ABI_VERSION,
         opcode,
-        flags: 0,
-        handle: 0,
-        in_sg_addr: 0,
-        in_sg_count: 0,
-        in_len: 0,
-        out_sg_addr: 0,
-        out_sg_count: 0,
-        out_cap: 0,
-        key_addr: 0,
-        key_len: 0,
-        nonce_len: 0,
-        nonce_addr: 0,
-        aad_addr: 0,
-        aad_len: 0,
-        tag_len: 0,
-        tag_addr: 0,
-        out_len: 0,
-        param: 0,
-        out_caps: 0,
+        ..Default::default()
     }
 }
 

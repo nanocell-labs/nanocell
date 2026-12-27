@@ -22,12 +22,15 @@ wasm-os = [
     "dep:ring",
     "dep:rusqlite",
     "dep:serde_json",
+    "dep:smallvec",
     "dep:tokio",
     "dep:url",
     "dep:wasm-encoder",
     "dep:wasmparser",
     "dep:wasmtime",
     "dep:x25519-dalek",
+    "dep:zerocopy",
+    "dep:zeroize",
     "dep:zstd",
     "wasmtime/async",
     "wasmtime/gc",
@@ -61,12 +64,15 @@ rayon = { version = "1", optional = true }
 ring = { version = "0.17", optional = true }
 rusqlite = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+smallvec = { version = "1", optional = true }
 tokio = { workspace = true, optional = true }
 url = { version = "2", optional = true }
 wasm-encoder = { version = "0.264", default-features = false, features = ["std", "wasmparser"], optional = true }
 wasmparser = { version = "0.264", optional = true }
 wasmtime = { workspace = true, optional = true }
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"], optional = true }
+zerocopy = { version = "0.8", features = ["derive"], optional = true }
+zeroize = { version = "1", optional = true }
 zstd = { version = "0.13", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
