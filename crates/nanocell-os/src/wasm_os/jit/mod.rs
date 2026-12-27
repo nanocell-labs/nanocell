@@ -8,10 +8,11 @@
 //! - **Tier-0 Fast Baseline** (`tier0_jit_engine()`): `OptLevel::None` + `single_pass` regalloc
 //!   with alias analysis and LICM disabled, precompiled and deserialized directly into the
 //!   ABI-compatible `shared_engine()` (`OptLevel::Speed`) for low-latency first execution.
-//! - **Tier-1 Background Optimizing Recompiler**: a lazy process-wide worker thread
-//!   (`nanocell-os-jit-tier1`) recompiles blocks with full `OptLevel::Speed` backtracking
-//!   regalloc, upgrades the process-wide cache, persists compiled artifacts to the disk JIT
-//!   packfile, and atomically swaps live matching slots via an epoch bump.
+//! - **Tier-1 Background Optimizing Recompiler**: a lazy process-wide pool of background
+//!   worker threads (`nanocell-os-jit-tier1-*`, `(avail / 2).clamp(1, 4)` workers) recompiles
+//!   blocks with full `OptLevel::Speed` backtracking regalloc, upgrades the process-wide cache,
+//!   persists compiled artifacts to the disk JIT packfile, and atomically swaps live matching
+//!   slots via an epoch bump.
 //! - **Persistent Disk JIT Cache**: append-only binary packfile keyed by
 //!   `Engine::precompile_compatibility_hash()` with lazy per-hash deserialization on hit.
 
@@ -145,7 +146,7 @@ const MAX_GLOBAL_JIT_CACHE_ENTRIES: usize = 2048;
 const MAX_GLOBAL_JIT_CACHE_BYTES: usize = 64 << 20;
 const MAX_NEGATIVE_JIT_CACHE_ENTRIES: usize = 256;
 
-const TIER1_QUEUE_CAP: usize = 256;
+const TIER1_QUEUE_CAP: usize = 2048;
 const MAX_WAITERS_PER_HASH: usize = 64;
 
 const DISK_JIT_MAGIC: &[u8; 8] = b"NCJIT01\0";
@@ -576,6 +577,11 @@ fn set_tier1_thread_background_qos() {
 #[cfg(not(target_os = "macos"))]
 fn set_tier1_thread_background_qos() {}
 
+#[inline]
+fn tier1_worker_count(avail: usize) -> usize {
+    (avail / 2).clamp(1, 4)
+}
+
 fn tier1_dispatcher() -> Option<&'static Tier1Dispatcher> {
     TIER1_DISPATCHER
         .get_or_init(|| {
@@ -583,11 +589,10 @@ fn tier1_dispatcher() -> Option<&'static Tier1Dispatcher> {
             let shared_rx = Arc::new(Mutex::new(rx));
             let in_flight: Arc<Mutex<InFlightMap>> = Arc::new(Mutex::new(HashMap::new()));
             let tier1_queue_depth = Arc::new(AtomicU64::new(0));
-            let worker_count = std::thread::available_parallelism()
+            let avail = std::thread::available_parallelism()
                 .map(|n| n.get())
-                .unwrap_or(2)
-                .saturating_sub(2)
-                .clamp(1, 3);
+                .unwrap_or(2);
+            let worker_count = tier1_worker_count(avail);
             let mut spawned_any = false;
             for idx in 0..worker_count {
                 let worker_rx = Arc::clone(&shared_rx);
@@ -672,8 +677,13 @@ fn compile_tier1_and_persist(
     engine: &Engine,
     has_hw_mmu: bool,
 ) -> Result<(Module, JitImportLayout)> {
-    let precompiled = engine.precompile_module(wasm_bytes)?;
-    let canonical_hash = canonical_codegen_wasm_hash(wasm_bytes);
+    let normalized = if has_hw_mmu {
+        validate_and_normalize_jit_wasm(wasm_bytes)?
+    } else {
+        Cow::Borrowed(wasm_bytes)
+    };
+    let precompiled = engine.precompile_module(&normalized)?;
+    let canonical_hash = canonical_codegen_wasm_hash(&normalized);
     let persist_key = canonical_hash.unwrap_or(wasm_hash);
 
     // When a disk cache directory is configured, write `.cwasm` atomically and prefer
@@ -2330,6 +2340,16 @@ impl SharedJitState {
                             ms,
                             CompileSource::MemoryHit(hit.tier),
                         );
+                        if hit.tier == JitTier::Tier0 {
+                            enqueue_tier1_upgrade(
+                                hit.wasm_hash,
+                                wasm_bytes,
+                                engine,
+                                guest_va.is_some(),
+                                slot,
+                                Arc::downgrade(&self.core),
+                            );
+                        }
                         return Ok(());
                     }
                 }
@@ -2948,6 +2968,16 @@ impl SharedJitState {
                             ms,
                             CompileSource::MemoryHit(hit.tier),
                         );
+                        if hit.tier == JitTier::Tier0 {
+                            enqueue_tier1_upgrade(
+                                hit.wasm_hash,
+                                wasm_bytes,
+                                engine,
+                                guest_va.is_some(),
+                                slot,
+                                Arc::downgrade(&self.core),
+                            );
+                        }
                         return Ok(());
                     }
                 }

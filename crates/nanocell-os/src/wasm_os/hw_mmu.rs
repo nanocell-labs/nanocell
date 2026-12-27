@@ -74,16 +74,39 @@ fn align_down_u64(v: u64, align: u64) -> u64 {
     v & !(align - 1)
 }
 
-/// Returns `true` unless the user explicitly disabled `CAP_HW_MMU` via
-/// `NANOCELL_OS_HW_MMU=0|false|off|no`.
+/// Returns whether `CAP_HW_MMU` should be enabled by default for a host with the given
+/// OS page size (`None` on platforms without hardware-MMU support such as Windows).
+///
+/// Only exact 4 KiB hosts (`Some(4096)`, matching Linux's 4 KiB guest page size 1:1)
+/// enable `CAP_HW_MMU` by default. Coarse-page hosts such as macOS Apple Silicon (16 KiB)
+/// or 64 KiB ARM64 Linux suffer sub-page aliasing mismatches, JIT block splitting, and
+/// elevated RSS, so they default to the software D-TLB unless explicitly overridden via
+/// `NANOCELL_OS_HW_MMU=1`.
+#[inline]
+pub(crate) fn default_hw_mmu_enabled_for_page_size(page_size: Option<u32>) -> bool {
+    page_size == Some(4096)
+}
+
+fn hw_mmu_enabled_from_env_and_page_size(raw: Option<&str>, page_size: Option<u32>) -> bool {
+    if let Some(val) = raw {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => return true,
+            "0" | "false" | "off" | "no" => return false,
+            _ => {}
+        }
+    }
+    default_hw_mmu_enabled_for_page_size(page_size)
+}
+
+/// Returns whether `CAP_HW_MMU` is enabled for this process:
+/// - If `NANOCELL_OS_HW_MMU` is explicitly set (`1|true|on|yes` or `0|false|off|no`),
+///   that override is honored unconditionally.
+/// - Otherwise, enabled by default only on 4 KiB-page supported hosts (`detect_page_size()
+///   == Some(4096)`) and disabled on coarse-page hosts (e.g. macOS Apple Silicon 16 KiB)
+///   or unsupported platforms (Windows).
 pub(crate) fn hw_mmu_enabled_by_env() -> bool {
-    let Ok(raw) = std::env::var("NANOCELL_OS_HW_MMU") else {
-        return true;
-    };
-    !matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "0" | "false" | "off" | "no"
-    )
+    let raw = std::env::var("NANOCELL_OS_HW_MMU").ok();
+    hw_mmu_enabled_from_env_and_page_size(raw.as_deref(), os::detect_page_size())
 }
 
 /// Per-VM `memory 0` (`env.memory`) aliasing backing shared by all vCPUs' `HwMmuAperture`s.
@@ -105,9 +128,24 @@ pub(crate) struct Mem0Backing {
 impl Mem0Backing {
     /// Attach to a freshly allocated, idle `SharedMemory` (`vm.memory`) before any vCPU
     /// thread starts. Returns `None` on unsupported OSes (e.g. Windows), when disabled via
-    /// `NANOCELL_OS_HW_MMU=0`, or if OS setup fails (triggering clean SW D-TLB fallback).
+    /// `NANOCELL_OS_HW_MMU=0` or the coarse-page default gate, or if OS setup fails
+    /// (triggering clean SW D-TLB fallback).
     pub(crate) fn attach(memory: &SharedMemory, memory_bytes: usize) -> Option<Arc<Self>> {
         if !hw_mmu_enabled_by_env() || memory_bytes == 0 {
+            return None;
+        }
+        os::attach_mem0(memory, memory_bytes).map(Arc::new)
+    }
+
+    /// Unconditionally attach the OS hardware-MMU backing in unit tests, bypassing the
+    /// coarse-page default gate so macOS Apple Silicon (16 KiB) still tests the full OS
+    /// aliasing backend under `cargo test`.
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn attach_for_test(
+        memory: &SharedMemory,
+        memory_bytes: usize,
+    ) -> Option<Arc<Self>> {
+        if memory_bytes == 0 {
             return None;
         }
         os::attach_mem0(memory, memory_bytes).map(Arc::new)
@@ -1319,7 +1357,7 @@ mod os {
         ) -> i32;
     }
 
-    fn detect_page_size() -> Option<u32> {
+    pub(super) fn detect_page_size() -> Option<u32> {
         // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query.
         let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if ps <= 0 || !(ps as usize).is_power_of_two() {
@@ -1558,7 +1596,7 @@ mod os {
     use super::*;
     use std::ffi::c_void;
 
-    fn detect_page_size() -> Option<u32> {
+    pub(super) fn detect_page_size() -> Option<u32> {
         // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query.
         let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if ps <= 0 || !(ps as usize).is_power_of_two() {
@@ -1824,6 +1862,10 @@ mod os {
                 fl_protect: u32,
             ) -> *mut c_void;
         }
+    }
+
+    pub(super) fn detect_page_size() -> Option<u32> {
+        None
     }
 
     pub(super) fn attach_mem0(_memory: &SharedMemory, _memory_bytes: usize) -> Option<Mem0Backing> {
@@ -2168,7 +2210,7 @@ mod tests {
         let engine = crate::wasm_os::vm::shared_engine().unwrap();
         let mem0_bytes = 256 * 1024usize;
         let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).unwrap();
-        let backing = Mem0Backing::attach(&mem0, mem0_bytes).expect("mem0 backing on Unix");
+        let backing = Mem0Backing::attach_for_test(&mem0, mem0_bytes).expect("mem0 backing on Unix");
         let aperture = HwMmuAperture::new(&engine, Arc::clone(&backing)).expect("4 GiB aperture");
         let gran = u64::from(aperture.granularity());
         assert!(gran >= 4096 && gran.is_power_of_two());
@@ -2261,7 +2303,7 @@ mod tests {
         let engine = crate::wasm_os::vm::shared_engine().unwrap();
         let mem0_bytes = 256 * 1024usize;
         let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).unwrap();
-        let backing = Mem0Backing::attach(&mem0, mem0_bytes).expect("mem0 backing");
+        let backing = Mem0Backing::attach_for_test(&mem0, mem0_bytes).expect("mem0 backing");
         let aperture = HwMmuAperture::new(&engine, Arc::clone(&backing)).expect("4 GiB aperture");
         let gran = u64::from(aperture.granularity());
 
@@ -2335,7 +2377,7 @@ mod tests {
         let engine = crate::wasm_os::vm::shared_engine().unwrap();
         let mem0_bytes = 256 * 1024usize;
         let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).unwrap();
-        let backing = Mem0Backing::attach(&mem0, mem0_bytes).expect("mem0 backing");
+        let backing = Mem0Backing::attach_for_test(&mem0, mem0_bytes).expect("mem0 backing");
         let aperture = HwMmuAperture::new(&engine, Arc::clone(&backing)).expect("4 GiB aperture");
         let gran = u64::from(aperture.granularity());
 
@@ -2416,7 +2458,7 @@ mod tests {
         let engine = crate::wasm_os::vm::shared_engine().unwrap();
         let mem0_bytes = 256 * 1024usize;
         let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).unwrap();
-        let backing = Mem0Backing::attach(&mem0, mem0_bytes).expect("mem0 backing");
+        let backing = Mem0Backing::attach_for_test(&mem0, mem0_bytes).expect("mem0 backing");
         let aperture = HwMmuAperture::new(&engine, Arc::clone(&backing)).expect("4 GiB aperture");
         let gran = u64::from(aperture.granularity());
 
@@ -2488,7 +2530,7 @@ mod tests {
         let engine = crate::wasm_os::vm::shared_engine().unwrap();
         let mem0_bytes = 256 * 1024usize;
         let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).unwrap();
-        let backing = Mem0Backing::attach(&mem0, mem0_bytes).expect("mem0 backing");
+        let backing = Mem0Backing::attach_for_test(&mem0, mem0_bytes).expect("mem0 backing");
         let aperture = HwMmuAperture::new(&engine, Arc::clone(&backing)).expect("4 GiB aperture");
         let gran = u64::from(aperture.granularity());
         let slots_in_mem0 = (mem0_bytes as u64) / gran;
@@ -2579,7 +2621,7 @@ mod tests {
         let engine = crate::wasm_os::vm::shared_engine().unwrap();
         let mem0_bytes = 256 * 1024usize;
         let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).unwrap();
-        let backing = Mem0Backing::attach(&mem0, mem0_bytes).expect("mem0 backing");
+        let backing = Mem0Backing::attach_for_test(&mem0, mem0_bytes).expect("mem0 backing");
         let aperture = HwMmuAperture::new(&engine, Arc::clone(&backing)).expect("4 GiB aperture");
         let gran = u64::from(aperture.granularity());
         let slots = (mem0_bytes as u64) / gran; // 16 slots @ 16 KiB, 64 slots @ 4 KiB
@@ -2653,7 +2695,7 @@ mod tests {
         let engine = crate::wasm_os::vm::shared_engine().unwrap();
         let mem0_bytes = 256 * 1024usize;
         let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).unwrap();
-        let backing = Mem0Backing::attach(&mem0, mem0_bytes).unwrap();
+        let backing = Mem0Backing::attach_for_test(&mem0, mem0_bytes).unwrap();
         let aperture = HwMmuAperture::new(&engine, Arc::clone(&backing)).unwrap();
         let gran = u64::from(aperture.granularity());
 
@@ -2726,7 +2768,7 @@ mod tests {
         let mem0 =
             SharedMemory::new(&engine, MemoryType::shared(TOTAL_PAGES, TOTAL_PAGES).unwrap())
                 .unwrap();
-        let backing = Mem0Backing::attach(&mem0, TOTAL_BYTES).unwrap();
+        let backing = Mem0Backing::attach_for_test(&mem0, TOTAL_BYTES).unwrap();
         let aperture = HwMmuAperture::new(&engine, Arc::clone(&backing)).unwrap();
         let gran = u64::from(aperture.granularity());
         assert!(gran >= 4096 && gran.is_power_of_two());
@@ -2836,7 +2878,7 @@ mod tests {
         let engine = crate::wasm_os::vm::shared_engine().unwrap();
         let mem0_bytes = 512 * 1024usize;
         let mem0 = SharedMemory::new(&engine, MemoryType::shared(8, 8).unwrap()).unwrap();
-        let backing = Mem0Backing::attach(&mem0, mem0_bytes).expect("mem0 backing");
+        let backing = Mem0Backing::attach_for_test(&mem0, mem0_bytes).expect("mem0 backing");
         let aperture = HwMmuAperture::new(&engine, Arc::clone(&backing)).expect("4 GiB aperture");
         let gran = u64::from(aperture.granularity());
 
@@ -2922,7 +2964,7 @@ mod tests {
         let engine = crate::wasm_os::vm::shared_engine().unwrap();
         let mem0_bytes = 2 * 1024 * 1024usize;
         let mem0 = SharedMemory::new(&engine, MemoryType::shared(32, 32).unwrap()).unwrap();
-        let backing = Mem0Backing::attach(&mem0, mem0_bytes).expect("mem0 backing");
+        let backing = Mem0Backing::attach_for_test(&mem0, mem0_bytes).expect("mem0 backing");
         let aperture = HwMmuAperture::new(&engine, Arc::clone(&backing)).expect("4 GiB aperture");
         let gran = u64::from(aperture.granularity());
         let va_base = 0x0200_0000u64;
@@ -2994,5 +3036,78 @@ mod tests {
         assert_eq!(aperture.stats().unmap_syscalls, 1); // 64 -> 1 (-98.44%)!
         assert!(read_va.call(&mut store, va_base as i32).is_err());
         assert_eq!(aperture.mapped_range_count(), 0);
+    }
+
+    #[test]
+    fn default_hw_mmu_gate_respects_page_size_and_explicit_env_overrides() {
+        assert!(default_hw_mmu_enabled_for_page_size(Some(4096)));
+        assert!(!default_hw_mmu_enabled_for_page_size(Some(16_384)));
+        assert!(!default_hw_mmu_enabled_for_page_size(Some(65_536)));
+        assert!(!default_hw_mmu_enabled_for_page_size(None));
+
+        // Unset / empty / unrecognized env values fall back to host page-size gating.
+        for fallback_val in [None, Some(""), Some("   "), Some("auto")] {
+            assert!(hw_mmu_enabled_from_env_and_page_size(
+                fallback_val,
+                Some(4096)
+            ));
+            assert!(!hw_mmu_enabled_from_env_and_page_size(
+                fallback_val,
+                Some(16_384)
+            ));
+            assert!(!hw_mmu_enabled_from_env_and_page_size(
+                fallback_val,
+                Some(65_536)
+            ));
+            assert!(!hw_mmu_enabled_from_env_and_page_size(fallback_val, None));
+        }
+
+        // Explicit truthy override enables unconditionally (even on 16K/64K/None).
+        for on_val in ["1", "true", "TRUE", "on", "yes", " 1 "] {
+            assert!(hw_mmu_enabled_from_env_and_page_size(
+                Some(on_val),
+                Some(4096)
+            ));
+            assert!(hw_mmu_enabled_from_env_and_page_size(
+                Some(on_val),
+                Some(16_384)
+            ));
+            assert!(hw_mmu_enabled_from_env_and_page_size(
+                Some(on_val),
+                Some(65_536)
+            ));
+            assert!(hw_mmu_enabled_from_env_and_page_size(Some(on_val), None));
+        }
+
+        // Explicit falsy override disables unconditionally (even on 4 KiB hosts).
+        for off_val in ["0", "false", "FALSE", "off", "no", " 0 "] {
+            assert!(!hw_mmu_enabled_from_env_and_page_size(
+                Some(off_val),
+                Some(4096)
+            ));
+            assert!(!hw_mmu_enabled_from_env_and_page_size(
+                Some(off_val),
+                Some(16_384)
+            ));
+            assert!(!hw_mmu_enabled_from_env_and_page_size(Some(off_val), None));
+        }
+
+        // Live `hw_mmu_enabled_by_env()` matches the pure decision function for the current host.
+        let env_raw = std::env::var("NANOCELL_OS_HW_MMU").ok();
+        assert_eq!(
+            hw_mmu_enabled_by_env(),
+            hw_mmu_enabled_from_env_and_page_size(env_raw.as_deref(), os::detect_page_size())
+        );
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if env_raw.is_none() && os::detect_page_size().is_some_and(|ps| ps > 4096) {
+            let engine = crate::wasm_os::vm::shared_engine().unwrap();
+            let mem0_bytes = 256 * 1024usize;
+            let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).unwrap();
+            assert!(
+                Mem0Backing::attach(&mem0, mem0_bytes).is_none(),
+                "coarse-page host with unset NANOCELL_OS_HW_MMU must disable HW MMU by default"
+            );
+        }
     }
 }
