@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
 ### BREAKINGCHANGE:
 
 - **BREAKINGCHANGE: 将 `crates/nanocell-ffi` 从 C-ABI v3 升级至 C-ABI v4（`NANOCELL_FFI_ABI_VERSION = 4`，共 70 个导出符号），全面接入纯 Rust OS Sandbox 并对齐核心库能力**：
