@@ -1,5 +1,5 @@
 use super::*;
-use nanocell_engine::strip_host_brackets;
+use nanocell_common::strip_host_brackets;
 
 // ==================== Shared Async HTTP/HTTPS Client (hyper + tokio-rustls) ====================
 
