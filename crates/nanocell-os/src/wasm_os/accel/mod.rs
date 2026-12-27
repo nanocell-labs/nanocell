@@ -25,8 +25,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256, Sha512};
+use smallvec::SmallVec;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+use zeroize::Zeroizing;
 
 use crate::wasm_os::sync_util::lock_or_recover;
+
+const _: () = assert!(cfg!(target_endian = "little"));
 
 mod codec;
 mod crypto;
@@ -190,7 +195,7 @@ const INLINE_SG_CAP: usize = 16;
 
 /// Exact 128-byte wire mirror of `struct kw_elf_notify_event` (`KW_HOST_EXT_ABI.h`).
 #[repr(C)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub(crate) struct KwElfNotifyEvent {
     pub magic: u32,
     pub version: u32,
@@ -210,77 +215,21 @@ pub(crate) struct KwElfNotifyEvent {
 
 impl KwElfNotifyEvent {
     pub(crate) fn decode(raw: &[u8; KW_ELF_NOTIFY_EVENT_SIZE]) -> Result<Self, i32> {
-        let u16_at = |off: usize| u16::from_le_bytes([raw[off], raw[off + 1]]);
-        let u32_at = |off: usize| {
-            u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
-        };
-        let u64_at = |off: usize| {
-            u64::from_le_bytes([
-                raw[off],
-                raw[off + 1],
-                raw[off + 2],
-                raw[off + 3],
-                raw[off + 4],
-                raw[off + 5],
-                raw[off + 6],
-                raw[off + 7],
-            ])
-        };
-
-        let magic = u32_at(0);
-        let version = u32_at(4);
-        let event_kind = u32_at(8);
-        let elf_type = u16_at(12);
-        let build_id_len = raw[14];
-        let flags = raw[15];
-        let reserved = u32_at(60);
-
-        if magic != KW_ELF_NOTIFY_MAGIC
-            || version != KW_ELF_NOTIFY_VERSION
-            || usize::from(build_id_len) > KW_ELF_BUILD_ID_MAX
-            || reserved != 0
+        let ev = Self::read_from_bytes(raw).map_err(|_| -EINVAL)?;
+        if ev.magic != KW_ELF_NOTIFY_MAGIC
+            || ev.version != KW_ELF_NOTIFY_VERSION
+            || usize::from(ev.build_id_len) > KW_ELF_BUILD_ID_MAX
+            || ev._reserved != 0
         {
             return Err(-EINVAL);
         }
-
-        let mut build_id = [0u8; KW_ELF_BUILD_ID_MAX];
-        build_id.copy_from_slice(&raw[64..128]);
-
-        Ok(Self {
-            magic,
-            version,
-            event_kind,
-            elf_type,
-            build_id_len,
-            flags,
-            mm_pgd: u64_at(16),
-            load_bias: u64_at(24),
-            text_start: u64_at(32),
-            text_len: u64_at(40),
-            file_offset: u64_at(48),
-            pid: u32_at(56),
-            _reserved: reserved,
-            build_id,
-        })
+        Ok(ev)
     }
 
     #[cfg(test)]
     pub(crate) fn encode(&self) -> [u8; KW_ELF_NOTIFY_EVENT_SIZE] {
         let mut raw = [0u8; KW_ELF_NOTIFY_EVENT_SIZE];
-        raw[0..4].copy_from_slice(&self.magic.to_le_bytes());
-        raw[4..8].copy_from_slice(&self.version.to_le_bytes());
-        raw[8..12].copy_from_slice(&self.event_kind.to_le_bytes());
-        raw[12..14].copy_from_slice(&self.elf_type.to_le_bytes());
-        raw[14] = self.build_id_len;
-        raw[15] = self.flags;
-        raw[16..24].copy_from_slice(&self.mm_pgd.to_le_bytes());
-        raw[24..32].copy_from_slice(&self.load_bias.to_le_bytes());
-        raw[32..40].copy_from_slice(&self.text_start.to_le_bytes());
-        raw[40..48].copy_from_slice(&self.text_len.to_le_bytes());
-        raw[48..56].copy_from_slice(&self.file_offset.to_le_bytes());
-        raw[56..60].copy_from_slice(&self.pid.to_le_bytes());
-        raw[60..64].copy_from_slice(&self._reserved.to_le_bytes());
-        raw[64..128].copy_from_slice(&self.build_id);
+        raw.copy_from_slice(self.as_bytes());
         raw
     }
 
@@ -301,7 +250,7 @@ impl KwElfNotifyEvent {
 
 /// Exact 32-byte wire mirror of `struct kwdax_info` (`KW_HOST_EXT_ABI.h`).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub(crate) struct KwDaxInfo {
     pub base_addr: u64,
     pub aperture_bytes: u64,
@@ -314,27 +263,13 @@ pub(crate) struct KwDaxInfo {
 impl KwDaxInfo {
     pub(crate) fn encode(&self) -> [u8; KWDAX_INFO_SIZE] {
         let mut raw = [0u8; KWDAX_INFO_SIZE];
-        raw[0..8].copy_from_slice(&self.base_addr.to_le_bytes());
-        raw[8..16].copy_from_slice(&self.aperture_bytes.to_le_bytes());
-        raw[16..20].copy_from_slice(&self.slot_bytes.to_le_bytes());
-        raw[20..24].copy_from_slice(&self.page_size.to_le_bytes());
-        raw[24..28].copy_from_slice(&self.flags.to_le_bytes());
-        raw[28..32].copy_from_slice(&self.reserved.to_le_bytes());
+        raw.copy_from_slice(self.as_bytes());
         raw
     }
 
     #[cfg(test)]
     pub(crate) fn decode(raw: &[u8; KWDAX_INFO_SIZE]) -> Self {
-        let u32_at = |off: usize| u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-        let u64_at = |off: usize| u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
-        Self {
-            base_addr: u64_at(0),
-            aperture_bytes: u64_at(8),
-            slot_bytes: u32_at(16),
-            page_size: u32_at(20),
-            flags: u32_at(24),
-            reserved: u32_at(28),
-        }
+        Self::read_from_bytes(raw).expect("KwDaxInfo is 32 bytes")
     }
 }
 
@@ -440,7 +375,8 @@ pub(crate) trait GuestMem {
     fn mem_write(&self, addr: usize, src: &[u8]);
 }
 
-#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, Immutable, KnownLayout)]
 struct KwaccelDesc {
     abi_version: u32,
     opcode: u32,
@@ -460,75 +396,32 @@ struct KwaccelDesc {
     aad_len: u32,
     tag_len: u32,
     tag_addr: u64,
-    #[allow(dead_code)]
     out_len: u32,
-    #[allow(dead_code)]
     param: i32,
-    #[allow(dead_code)]
     out_caps: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout)]
+struct KwaccelSg {
+    addr: u64,
+    len: u32,
+    flags: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<KwaccelDesc>() == KWACCEL_DESC_SIZE);
+    assert!(std::mem::size_of::<KwaccelSg>() == KWACCEL_SG_SIZE);
+};
+
 impl KwaccelDesc {
-    fn decode(raw: &[u8; KWACCEL_DESC_SIZE]) -> Self {
-        let u32_at = |off: usize| {
-            u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
-        };
-        let i32_at = |off: usize| {
-            i32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
-        };
-        let u64_at = |off: usize| {
-            u64::from_le_bytes([
-                raw[off],
-                raw[off + 1],
-                raw[off + 2],
-                raw[off + 3],
-                raw[off + 4],
-                raw[off + 5],
-                raw[off + 6],
-                raw[off + 7],
-            ])
-        };
-        Self {
-            abi_version: u32_at(0),
-            opcode: u32_at(4),
-            flags: u32_at(8),
-            handle: u32_at(12),
-            in_sg_addr: u64_at(16),
-            in_sg_count: u32_at(24),
-            in_len: u32_at(28),
-            out_sg_addr: u64_at(32),
-            out_sg_count: u32_at(40),
-            out_cap: u32_at(44),
-            key_addr: u64_at(48),
-            key_len: u32_at(56),
-            nonce_len: u32_at(60),
-            nonce_addr: u64_at(64),
-            aad_addr: u64_at(72),
-            aad_len: u32_at(80),
-            tag_len: u32_at(84),
-            tag_addr: u64_at(88),
-            out_len: u32_at(96),
-            param: i32_at(100),
-            out_caps: u64_at(104),
-        }
-    }
-}
-
-#[allow(clippy::large_enum_variant)]
-enum SgList {
-    Inline([Range<usize>; INLINE_SG_CAP], usize),
-    Heap(Vec<Range<usize>>),
-}
-
-impl SgList {
     #[inline]
-    fn as_slice(&self) -> &[Range<usize>] {
-        match self {
-            Self::Inline(arr, len) => &arr[..*len],
-            Self::Heap(v) => v.as_slice(),
-        }
+    fn decode(raw: &[u8; KWACCEL_DESC_SIZE]) -> Self {
+        Self::read_from_bytes(raw).expect("KwaccelDesc is 112 bytes")
     }
 }
+
+type SgList = SmallVec<[Range<usize>; INLINE_SG_CAP]>;
 
 #[inline]
 fn checked_range(mem_len: usize, addr: u64, len: u64) -> Result<Range<usize>, i32> {
@@ -556,64 +449,36 @@ fn read_sg_list<M: GuestMem>(
         return Err(-EINVAL);
     }
     if count == 0 {
-        if expected != 0 {
-            return Err(-EINVAL);
-        }
-        return Ok(SgList::Inline(std::array::from_fn(|_| 0..0), 0));
+        return if expected == 0 {
+            Ok(SgList::new())
+        } else {
+            Err(-EINVAL)
+        };
     }
 
     let table_bytes = count.checked_mul(KWACCEL_SG_SIZE).ok_or(-EINVAL)? as u64;
     let table_range = checked_range(mem.mem_len(), sg_addr, table_bytes)?;
 
-    let mut total: usize = 0;
+    let mut total = 0usize;
     let mut raw = [0u8; KWACCEL_SG_SIZE];
-    if count <= INLINE_SG_CAP {
-        let mut arr: [Range<usize>; INLINE_SG_CAP] = std::array::from_fn(|_| 0..0);
-        for (i, slot) in arr.iter_mut().take(count).enumerate() {
-            mem.mem_read(table_range.start + i * KWACCEL_SG_SIZE, &mut raw);
-            let seg_addr = u64::from_le_bytes([
-                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-            ]);
-            let seg_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-            let seg_flags = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
-            if seg_flags != 0 {
-                return Err(-EINVAL);
-            }
-            let r = checked_range(mem.mem_len(), seg_addr, u64::from(seg_len))?;
-            total = total.checked_add(r.len()).ok_or(-E2BIG)?;
-            if total > KWACCEL_MAX_OP_BYTES {
-                return Err(-E2BIG);
-            }
-            *slot = r;
-        }
-        if total != expected {
-            return Err(-EINVAL);
-        }
-        return Ok(SgList::Inline(arr, count));
-    }
-
-    let mut vec = Vec::with_capacity(count);
+    let mut list = SgList::with_capacity(count);
     for i in 0..count {
         mem.mem_read(table_range.start + i * KWACCEL_SG_SIZE, &mut raw);
-        let seg_addr = u64::from_le_bytes([
-            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-        ]);
-        let seg_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-        let seg_flags = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
-        if seg_flags != 0 {
+        let seg = KwaccelSg::read_from_bytes(&raw).map_err(|_| -EINVAL)?;
+        if seg.flags != 0 {
             return Err(-EINVAL);
         }
-        let r = checked_range(mem.mem_len(), seg_addr, u64::from(seg_len))?;
+        let r = checked_range(mem.mem_len(), seg.addr, u64::from(seg.len))?;
         total = total.checked_add(r.len()).ok_or(-E2BIG)?;
         if total > KWACCEL_MAX_OP_BYTES {
             return Err(-E2BIG);
         }
-        vec.push(r);
+        list.push(r);
     }
     if total != expected {
         return Err(-EINVAL);
     }
-    Ok(SgList::Heap(vec))
+    Ok(list)
 }
 
 fn gather_sg<M: GuestMem>(mem: &M, sg: &SgList, total: usize) -> Vec<u8> {
@@ -834,6 +699,17 @@ impl AccelHost {
         }
     }
 
+    fn alloc_and_write_handle<M: GuestMem>(
+        &self,
+        mem: &M,
+        desc_addr: usize,
+        state: StreamState,
+    ) -> Result<i32, i32> {
+        let handle = self.alloc_handle(state)?;
+        write_u32_field(mem, desc_addr, 12, handle);
+        Ok(0)
+    }
+
     fn dispatch<M: GuestMem, E: HostExtHandler>(
         &self,
         mem: &M,
@@ -853,20 +729,16 @@ impl AccelHost {
                 );
                 Ok(0)
             }
-            KWACCEL_OP_SHA256_ONESHOT => self.op_sha256_oneshot(mem, desc_addr, desc).map(|()| 0),
+            KWACCEL_OP_SHA256_ONESHOT => self.op_hash_oneshot::<_, Sha256>(mem, desc_addr, desc),
             KWACCEL_OP_SHA256_INIT => {
-                let handle = self.alloc_handle(StreamState::Sha256(Box::new(Sha256::new())))?;
-                write_u32_field(mem, desc_addr, 12, handle);
-                Ok(0)
+                self.alloc_and_write_handle(mem, desc_addr, StreamState::Sha256(Box::new(Sha256::new())))
             }
             KWACCEL_OP_SHA256_UPDATE => self.op_hash_update(mem, desc, false).map(|()| 0),
             KWACCEL_OP_SHA256_FINAL => self.op_hash_final(mem, desc_addr, desc, false).map(|()| 0),
 
-            KWACCEL_OP_SHA512_ONESHOT => self.op_sha512_oneshot(mem, desc_addr, desc).map(|()| 0),
+            KWACCEL_OP_SHA512_ONESHOT => self.op_hash_oneshot::<_, Sha512>(mem, desc_addr, desc),
             KWACCEL_OP_SHA512_INIT => {
-                let handle = self.alloc_handle(StreamState::Sha512(Box::new(Sha512::new())))?;
-                write_u32_field(mem, desc_addr, 12, handle);
-                Ok(0)
+                self.alloc_and_write_handle(mem, desc_addr, StreamState::Sha512(Box::new(Sha512::new())))
             }
             KWACCEL_OP_SHA512_UPDATE => self.op_hash_update(mem, desc, true).map(|()| 0),
             KWACCEL_OP_SHA512_FINAL => self.op_hash_final(mem, desc_addr, desc, true).map(|()| 0),
@@ -876,86 +748,86 @@ impl AccelHost {
                 Ok(0)
             }
 
-            KWACCEL_OP_AES_128_GCM_SEAL => self
-                .op_aead(mem, desc_addr, desc, AeadAlg::Aes128Gcm, true)
-                .map(|()| 0),
-            KWACCEL_OP_AES_128_GCM_OPEN => self
-                .op_aead(mem, desc_addr, desc, AeadAlg::Aes128Gcm, false)
-                .map(|()| 0),
-            KWACCEL_OP_AES_256_GCM_SEAL => self
-                .op_aead(mem, desc_addr, desc, AeadAlg::Aes256Gcm, true)
-                .map(|()| 0),
-            KWACCEL_OP_AES_256_GCM_OPEN => self
-                .op_aead(mem, desc_addr, desc, AeadAlg::Aes256Gcm, false)
-                .map(|()| 0),
-            KWACCEL_OP_CHACHA20_POLY1305_SEAL => self
-                .op_aead(mem, desc_addr, desc, AeadAlg::ChaCha20Poly1305, true)
-                .map(|()| 0),
-            KWACCEL_OP_CHACHA20_POLY1305_OPEN => self
-                .op_aead(mem, desc_addr, desc, AeadAlg::ChaCha20Poly1305, false)
-                .map(|()| 0),
+            KWACCEL_OP_AES_128_GCM_SEAL => self.op_aead(mem, desc_addr, desc, AeadAlg::Aes128Gcm, true),
+            KWACCEL_OP_AES_128_GCM_OPEN => self.op_aead(mem, desc_addr, desc, AeadAlg::Aes128Gcm, false),
+            KWACCEL_OP_AES_256_GCM_SEAL => self.op_aead(mem, desc_addr, desc, AeadAlg::Aes256Gcm, true),
+            KWACCEL_OP_AES_256_GCM_OPEN => self.op_aead(mem, desc_addr, desc, AeadAlg::Aes256Gcm, false),
+            KWACCEL_OP_CHACHA20_POLY1305_SEAL => {
+                self.op_aead(mem, desc_addr, desc, AeadAlg::ChaCha20Poly1305, true)
+            }
+            KWACCEL_OP_CHACHA20_POLY1305_OPEN => {
+                self.op_aead(mem, desc_addr, desc, AeadAlg::ChaCha20Poly1305, false)
+            }
 
-            KWACCEL_OP_ZSTD_COMPRESS => self.op_zstd_compress(mem, desc_addr, desc).map(|()| 0),
-            KWACCEL_OP_ZSTD_DECOMPRESS => self.op_zstd_decompress(mem, desc_addr, desc).map(|()| 0),
-            KWACCEL_OP_ZLIB_COMPRESS => self.op_zlib_compress(mem, desc_addr, desc).map(|()| 0),
-            KWACCEL_OP_ZLIB_DECOMPRESS => self.op_zlib_decompress(mem, desc_addr, desc).map(|()| 0),
-            KWACCEL_OP_LZ4_COMPRESS => self.op_lz4_compress(mem, desc_addr, desc).map(|()| 0),
-            KWACCEL_OP_LZ4_DECOMPRESS => self.op_lz4_decompress(mem, desc_addr, desc).map(|()| 0),
+            KWACCEL_OP_ZSTD_COMPRESS => self.op_oneshot_codec(mem, desc_addr, desc, false, |src, dst| {
+                let level = if desc.param == 0 { 3 } else { desc.param.clamp(-7, 19) };
+                zstd_codec::oneshot_compress(src, dst, level)
+            }),
+            KWACCEL_OP_ZSTD_DECOMPRESS => self.op_oneshot_codec(mem, desc_addr, desc, true, zstd_codec::oneshot_decompress),
+            KWACCEL_OP_ZLIB_COMPRESS => self.op_zlib_compress(mem, desc_addr, desc),
+            KWACCEL_OP_ZLIB_DECOMPRESS => self.op_zlib_decompress(mem, desc_addr, desc),
+            KWACCEL_OP_LZ4_COMPRESS => self.op_oneshot_codec(mem, desc_addr, desc, false, |src, dst| {
+                let accel = if desc.param <= 0 { 1 } else { (desc.param as u32).min(65_537) };
+                lz4_codec::compress_block(src, dst, accel)
+            }),
+            KWACCEL_OP_LZ4_DECOMPRESS => self.op_oneshot_codec(mem, desc_addr, desc, true, lz4_codec::decompress_block),
 
             // Streaming compression ops (0x70..0x7B; 0x7F handled above)
-            KWACCEL_OP_ZSTD_COMP_INIT => {
-                let stream = zstd_codec::ZstdCompStream::new(desc.param)?;
-                let handle = self.alloc_handle(StreamState::ZstdComp(Box::new(stream)))?;
-                write_u32_field(mem, desc_addr, 12, handle);
-                Ok(0)
+            KWACCEL_OP_ZSTD_COMP_INIT => self.alloc_and_write_handle(
+                mem,
+                desc_addr,
+                StreamState::ZstdComp(Box::new(zstd_codec::ZstdCompStream::new(desc.param)?)),
+            ),
+            KWACCEL_OP_ZSTD_DECOMP_INIT => self.alloc_and_write_handle(
+                mem,
+                desc_addr,
+                StreamState::ZstdDecomp(Box::new(zstd_codec::ZstdDecompStream::new(desc.param)?)),
+            ),
+            KWACCEL_OP_ZSTD_STREAM_UPDATE | KWACCEL_OP_ZSTD_STREAM_FINISH => {
+                let is_finish = desc.opcode == KWACCEL_OP_ZSTD_STREAM_FINISH;
+                let directive = if is_finish { 2 } else { desc.param };
+                self.op_stream_step(mem, desc_addr, desc, |state, src, dst| match state {
+                    StreamState::ZstdComp(s) => s.step(src, dst, directive),
+                    StreamState::ZstdDecomp(s) => s.step(src, dst, is_finish),
+                    _ => Err(-EINVAL),
+                })
             }
-            KWACCEL_OP_ZSTD_DECOMP_INIT => {
-                let stream = zstd_codec::ZstdDecompStream::new(desc.param)?;
-                let handle = self.alloc_handle(StreamState::ZstdDecomp(Box::new(stream)))?;
-                write_u32_field(mem, desc_addr, 12, handle);
-                Ok(0)
+            KWACCEL_OP_ZLIB_DEFLATE_INIT => self.alloc_and_write_handle(
+                mem,
+                desc_addr,
+                StreamState::ZlibComp(Box::new(zlib_stream::ZlibCompStream::new(desc.param)?)),
+            ),
+            KWACCEL_OP_ZLIB_INFLATE_INIT => self.alloc_and_write_handle(
+                mem,
+                desc_addr,
+                StreamState::ZlibDecomp(Box::new(zlib_stream::ZlibDecompStream::new(desc.param)?)),
+            ),
+            KWACCEL_OP_ZLIB_STREAM_UPDATE | KWACCEL_OP_ZLIB_STREAM_FINISH => {
+                let flush = if desc.opcode == KWACCEL_OP_ZLIB_STREAM_FINISH { 4 } else { desc.param };
+                self.op_stream_step(mem, desc_addr, desc, |state, src, dst| match state {
+                    StreamState::ZlibComp(s) => s.step(src, dst, flush),
+                    StreamState::ZlibDecomp(s) => s.step(src, dst, flush),
+                    _ => Err(-EINVAL),
+                })
             }
-            KWACCEL_OP_ZSTD_STREAM_UPDATE => {
-                self.op_zstd_stream_step(mem, desc_addr, desc, false).map(|()| 0)
-            }
-            KWACCEL_OP_ZSTD_STREAM_FINISH => {
-                self.op_zstd_stream_step(mem, desc_addr, desc, true).map(|()| 0)
-            }
-            KWACCEL_OP_ZLIB_DEFLATE_INIT => {
-                let stream = zlib_stream::ZlibCompStream::new(desc.param)?;
-                let handle = self.alloc_handle(StreamState::ZlibComp(Box::new(stream)))?;
-                write_u32_field(mem, desc_addr, 12, handle);
-                Ok(0)
-            }
-            KWACCEL_OP_ZLIB_INFLATE_INIT => {
-                let stream = zlib_stream::ZlibDecompStream::new(desc.param)?;
-                let handle = self.alloc_handle(StreamState::ZlibDecomp(Box::new(stream)))?;
-                write_u32_field(mem, desc_addr, 12, handle);
-                Ok(0)
-            }
-            KWACCEL_OP_ZLIB_STREAM_UPDATE => {
-                self.op_zlib_stream_step(mem, desc_addr, desc, false).map(|()| 0)
-            }
-            KWACCEL_OP_ZLIB_STREAM_FINISH => {
-                self.op_zlib_stream_step(mem, desc_addr, desc, true).map(|()| 0)
-            }
-            KWACCEL_OP_LZ4F_COMP_INIT => {
-                let stream = lz4_codec::Lz4fCompStream::new(desc.param)?;
-                let handle = self.alloc_handle(StreamState::Lz4fComp(Box::new(stream)))?;
-                write_u32_field(mem, desc_addr, 12, handle);
-                Ok(0)
-            }
-            KWACCEL_OP_LZ4F_DECOMP_INIT => {
-                let stream = lz4_codec::Lz4fDecompStream::new();
-                let handle = self.alloc_handle(StreamState::Lz4fDecomp(Box::new(stream)))?;
-                write_u32_field(mem, desc_addr, 12, handle);
-                Ok(0)
-            }
-            KWACCEL_OP_LZ4F_STREAM_UPDATE => {
-                self.op_lz4f_stream_step(mem, desc_addr, desc, false).map(|()| 0)
-            }
-            KWACCEL_OP_LZ4F_STREAM_FINISH => {
-                self.op_lz4f_stream_step(mem, desc_addr, desc, true).map(|()| 0)
+            KWACCEL_OP_LZ4F_COMP_INIT => self.alloc_and_write_handle(
+                mem,
+                desc_addr,
+                StreamState::Lz4fComp(Box::new(lz4_codec::Lz4fCompStream::new(desc.param)?)),
+            ),
+            KWACCEL_OP_LZ4F_DECOMP_INIT => self.alloc_and_write_handle(
+                mem,
+                desc_addr,
+                StreamState::Lz4fDecomp(Box::new(lz4_codec::Lz4fDecompStream::new())),
+            ),
+            KWACCEL_OP_LZ4F_STREAM_UPDATE | KWACCEL_OP_LZ4F_STREAM_FINISH => {
+                let is_finish = desc.opcode == KWACCEL_OP_LZ4F_STREAM_FINISH;
+                let directive = if is_finish { 2 } else { desc.param };
+                self.op_stream_step(mem, desc_addr, desc, |state, src, dst| match state {
+                    StreamState::Lz4fComp(s) => s.step(src, dst, directive),
+                    StreamState::Lz4fDecomp(s) => s.step(src, dst, is_finish),
+                    _ => Err(-EINVAL),
+                })
             }
 
             // Asymmetric crypto ops (0x80..0x84)
@@ -967,78 +839,38 @@ impl AccelHost {
 
             // Shared-memory io_ring control-plane ops (KWACCEL_CAP_IO_RING)
             KWACCEL_OP_IORING_REGISTER => {
-                if desc.in_sg_count != 0 || desc.out_sg_count != 0 {
-                    return Err(-EINVAL);
-                }
+                ensure_no_sg(desc)?;
                 ext.io_ring_register(desc.handle, desc.in_sg_addr, desc.in_len, desc.param as u32)?;
                 Ok(0)
             }
             KWACCEL_OP_IORING_KICK => {
-                if desc.in_sg_count != 0 || desc.out_sg_count != 0 {
-                    return Err(-EINVAL);
-                }
+                ensure_no_sg(desc)?;
                 let drained = ext.io_ring_kick(desc.handle, desc.param as u32)?;
                 write_u32_field(mem, desc_addr, 96, drained);
                 Ok(i32::try_from(drained).unwrap_or(i32::MAX))
             }
             KWACCEL_OP_IORING_UNREGISTER => {
-                if desc.in_sg_count != 0 || desc.out_sg_count != 0 {
-                    return Err(-EINVAL);
-                }
+                ensure_no_sg(desc)?;
                 ext.io_ring_unregister(desc.handle)?;
                 Ok(0)
             }
 
             // ELF Build-ID execve / mmap(PROT_EXEC) notification ops (KWACCEL_CAP_ELF_BUILDID)
             KWACCEL_OP_ELF_MAP_NOTIFY => {
-                if desc.in_sg_count != 0
-                    || desc.out_sg_count != 0
-                    || desc.in_len as usize != KW_ELF_NOTIFY_EVENT_SIZE
-                {
-                    return Err(-EINVAL);
-                }
-                let ev_range = checked_range(
-                    mem.mem_len(),
-                    desc.in_sg_addr,
-                    KW_ELF_NOTIFY_EVENT_SIZE as u64,
-                )?;
-                let mut raw_ev = [0u8; KW_ELF_NOTIFY_EVENT_SIZE];
-                mem.mem_read(ev_range.start, &mut raw_ev);
-                let ev = KwElfNotifyEvent::decode(&raw_ev)?;
-                if ev.event_kind != KW_ELF_EV_EXEC_MAP && ev.event_kind != KW_ELF_EV_MMAP_EXEC {
-                    return Err(-EINVAL);
-                }
+                let ev = read_elf_notify_event(mem, desc, KW_ELF_EV_EXEC_MAP, KW_ELF_EV_MMAP_EXEC)?;
                 ext.on_elf_map_notify(&ev)?;
                 Ok(0)
             }
             KWACCEL_OP_ELF_UNMAP_NOTIFY => {
-                if desc.in_sg_count != 0
-                    || desc.out_sg_count != 0
-                    || desc.in_len as usize != KW_ELF_NOTIFY_EVENT_SIZE
-                {
-                    return Err(-EINVAL);
-                }
-                let ev_range = checked_range(
-                    mem.mem_len(),
-                    desc.in_sg_addr,
-                    KW_ELF_NOTIFY_EVENT_SIZE as u64,
-                )?;
-                let mut raw_ev = [0u8; KW_ELF_NOTIFY_EVENT_SIZE];
-                mem.mem_read(ev_range.start, &mut raw_ev);
-                let ev = KwElfNotifyEvent::decode(&raw_ev)?;
-                if ev.event_kind != KW_ELF_EV_UNMAP_OR_SMC && ev.event_kind != KW_ELF_EV_MM_EXIT {
-                    return Err(-EINVAL);
-                }
+                let ev = read_elf_notify_event(mem, desc, KW_ELF_EV_UNMAP_OR_SMC, KW_ELF_EV_MM_EXIT)?;
                 ext.on_elf_unmap_notify(&ev)?;
                 Ok(0)
             }
 
             // Zero-double-cache DAX RO control-plane ops (KWACCEL_CAP_DAX_RO)
             KWACCEL_OP_DAX_INFO => {
-                if desc.in_sg_count != 0
-                    || desc.out_sg_count != 0
-                    || (desc.out_cap as usize) < KWDAX_INFO_SIZE
-                {
+                ensure_no_sg(desc)?;
+                if (desc.out_cap as usize) < KWDAX_INFO_SIZE {
                     return Err(-EINVAL);
                 }
                 let out_range =
@@ -1049,18 +881,14 @@ impl AccelHost {
                 Ok(0)
             }
             KWACCEL_OP_DAX_BIND_BLK => {
-                if desc.in_sg_count != 0 || desc.out_sg_count != 0 {
-                    return Err(-EINVAL);
-                }
+                ensure_no_sg(desc)?;
                 let (fd_id, direct_base) = ext.dax_bind_blk(desc.handle)?;
                 write_u32_field(mem, desc_addr, 96, fd_id);
                 write_u64_field(mem, desc_addr, 104, direct_base);
                 Ok(0)
             }
             KWACCEL_OP_DAX_MAP => {
-                if desc.in_sg_count != 0 || desc.out_sg_count != 0 {
-                    return Err(-EINVAL);
-                }
+                ensure_no_sg(desc)?;
                 let (slot, linear_addr) =
                     ext.dax_map(desc.handle, desc.param as u32, desc.in_sg_addr, desc.in_len)?;
                 let slot_i32 = i32::try_from(slot).map_err(|_| -E2BIG)?;
@@ -1069,9 +897,7 @@ impl AccelHost {
                 Ok(slot_i32)
             }
             KWACCEL_OP_DAX_UNMAP => {
-                if desc.in_sg_count != 0 || desc.out_sg_count != 0 {
-                    return Err(-EINVAL);
-                }
+                ensure_no_sg(desc)?;
                 ext.dax_unmap(desc.handle)?;
                 Ok(0)
             }
@@ -1080,42 +906,24 @@ impl AccelHost {
         }
     }
 
-    fn op_sha256_oneshot<M: GuestMem>(
+    fn op_hash_oneshot<M: GuestMem, D: Digest>(
         &self,
         mem: &M,
         desc_addr: usize,
         desc: &KwaccelDesc,
-    ) -> Result<(), i32> {
+    ) -> Result<i32, i32> {
+        let digest_len = <D as Digest>::output_size() as u32;
         let in_sg = read_sg_list(mem, desc.in_sg_addr, desc.in_sg_count, desc.in_len)?;
         let out_sg = read_sg_list(mem, desc.out_sg_addr, desc.out_sg_count, desc.out_cap)?;
-        if desc.out_cap < 32 {
+        if desc.out_cap < digest_len {
             return Err(-ENOSPC);
         }
-        let mut hasher = Sha256::new();
+        let mut hasher = D::new();
         stream_sg(mem, &in_sg, |chunk| hasher.update(chunk));
         let digest = hasher.finalize();
         scatter_sg(mem, &out_sg, &digest)?;
-        write_u32_field(mem, desc_addr, 96, 32);
-        Ok(())
-    }
-
-    fn op_sha512_oneshot<M: GuestMem>(
-        &self,
-        mem: &M,
-        desc_addr: usize,
-        desc: &KwaccelDesc,
-    ) -> Result<(), i32> {
-        let in_sg = read_sg_list(mem, desc.in_sg_addr, desc.in_sg_count, desc.in_len)?;
-        let out_sg = read_sg_list(mem, desc.out_sg_addr, desc.out_sg_count, desc.out_cap)?;
-        if desc.out_cap < 64 {
-            return Err(-ENOSPC);
-        }
-        let mut hasher = Sha512::new();
-        stream_sg(mem, &in_sg, |chunk| hasher.update(chunk));
-        let digest = hasher.finalize();
-        scatter_sg(mem, &out_sg, &digest)?;
-        write_u32_field(mem, desc_addr, 96, 64);
-        Ok(())
+        write_u32_field(mem, desc_addr, 96, digest_len);
+        Ok(0)
     }
 
     fn op_hash_update<M: GuestMem>(
@@ -1189,7 +997,7 @@ impl AccelHost {
         desc: &KwaccelDesc,
         alg: AeadAlg,
         is_seal: bool,
-    ) -> Result<(), i32> {
+    ) -> Result<i32, i32> {
         let expected_key_len = match alg {
             AeadAlg::Aes128Gcm => 16u32,
             AeadAlg::Aes256Gcm | AeadAlg::ChaCha20Poly1305 => 32u32,
@@ -1223,8 +1031,8 @@ impl AccelHost {
         let in_sg = read_sg_list(mem, desc.in_sg_addr, desc.in_sg_count, desc.in_len)?;
         let out_sg = read_sg_list(mem, desc.out_sg_addr, desc.out_sg_count, desc.out_cap)?;
 
-        let mut key = ZeroizeArray([0u8; 32]);
-        mem.mem_read(key_range.start, &mut key.0[..desc.key_len as usize]);
+        let mut key = Zeroizing::new([0u8; 32]);
+        mem.mem_read(key_range.start, &mut key[..desc.key_len as usize]);
         let mut nonce = [0u8; 12];
         mem.mem_read(nonce_range.start, &mut nonce);
         let mut aad = vec![0u8; desc.aad_len as usize];
@@ -1233,118 +1041,55 @@ impl AccelHost {
         }
 
         // Gather input before touching output so in-place (in_sg == out_sg) works safely.
-        // Wrapped in `ZeroizeVec` so host-side plaintext/key material is scrubbed on drop.
-        let mut payload = ZeroizeVec(gather_sg(mem, &in_sg, desc.in_len as usize));
+        let mut payload = Zeroizing::new(gather_sg(mem, &in_sg, desc.in_len as usize));
 
         if is_seal {
             let tag = aead_seal_in_place(
                 alg,
-                &key.0[..desc.key_len as usize],
+                &key[..desc.key_len as usize],
                 &nonce,
                 &aad,
-                &mut payload.0,
+                &mut payload,
             )?;
-            scatter_sg(mem, &out_sg, &payload.0)?;
+            scatter_sg(mem, &out_sg, &payload)?;
             mem.mem_write(tag_range.start, &tag);
-            write_u32_field(mem, desc_addr, 96, desc.in_len);
-            Ok(())
         } else {
             let mut tag = [0u8; 16];
             mem.mem_read(tag_range.start, &mut tag);
             // Only write plaintext to guest output memory AFTER authentication succeeds.
             aead_open_in_place(
                 alg,
-                &key.0[..desc.key_len as usize],
+                &key[..desc.key_len as usize],
                 &nonce,
                 &aad,
-                &mut payload.0,
+                &mut payload,
                 &tag,
             )?;
-            scatter_sg(mem, &out_sg, &payload.0)?;
-            write_u32_field(mem, desc_addr, 96, desc.in_len);
-            Ok(())
+            scatter_sg(mem, &out_sg, &payload)?;
         }
+        write_u32_field(mem, desc_addr, 96, desc.in_len);
+        Ok(0)
     }
 
-    fn op_zstd_compress<M: GuestMem>(
+    fn op_oneshot_codec<M: GuestMem>(
         &self,
         mem: &M,
         desc_addr: usize,
         desc: &KwaccelDesc,
-    ) -> Result<(), i32> {
+        reject_empty: bool,
+        codec_fn: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, i32>,
+    ) -> Result<i32, i32> {
         let in_sg = read_sg_list(mem, desc.in_sg_addr, desc.in_sg_count, desc.in_len)?;
         let out_sg = read_sg_list(mem, desc.out_sg_addr, desc.out_sg_count, desc.out_cap)?;
         let src = gather_sg(mem, &in_sg, desc.in_len as usize);
-        let level = if desc.param == 0 {
-            3
-        } else {
-            desc.param.clamp(-7, 19)
-        };
-        let mut dst = vec![0u8; desc.out_cap as usize];
-        let written = zstd_codec::oneshot_compress(&src, &mut dst, level)?;
-        scatter_sg(mem, &out_sg, &dst[..written])?;
-        write_u32_field(mem, desc_addr, 96, written as u32);
-        Ok(())
-    }
-
-    fn op_zstd_decompress<M: GuestMem>(
-        &self,
-        mem: &M,
-        desc_addr: usize,
-        desc: &KwaccelDesc,
-    ) -> Result<(), i32> {
-        let in_sg = read_sg_list(mem, desc.in_sg_addr, desc.in_sg_count, desc.in_len)?;
-        let out_sg = read_sg_list(mem, desc.out_sg_addr, desc.out_sg_count, desc.out_cap)?;
-        let src = gather_sg(mem, &in_sg, desc.in_len as usize);
-        if src.is_empty() {
-            return Err(-EBADMSG);
-        }
-        check_zstd_window_cap(&src)?;
-        let mut dst = vec![0u8; desc.out_cap as usize];
-        let written = zstd_codec::oneshot_decompress(&src, &mut dst)?;
-        scatter_sg(mem, &out_sg, &dst[..written])?;
-        write_u32_field(mem, desc_addr, 96, written as u32);
-        Ok(())
-    }
-
-    fn op_lz4_compress<M: GuestMem>(
-        &self,
-        mem: &M,
-        desc_addr: usize,
-        desc: &KwaccelDesc,
-    ) -> Result<(), i32> {
-        let in_sg = read_sg_list(mem, desc.in_sg_addr, desc.in_sg_count, desc.in_len)?;
-        let out_sg = read_sg_list(mem, desc.out_sg_addr, desc.out_sg_count, desc.out_cap)?;
-        let src = gather_sg(mem, &in_sg, desc.in_len as usize);
-        let accel = if desc.param <= 0 {
-            1u32
-        } else {
-            (desc.param as u32).min(65_537)
-        };
-        let mut dst = vec![0u8; desc.out_cap as usize];
-        let written = lz4_codec::compress_block(&src, &mut dst, accel)?;
-        scatter_sg(mem, &out_sg, &dst[..written])?;
-        write_u32_field(mem, desc_addr, 96, written as u32);
-        Ok(())
-    }
-
-    fn op_lz4_decompress<M: GuestMem>(
-        &self,
-        mem: &M,
-        desc_addr: usize,
-        desc: &KwaccelDesc,
-    ) -> Result<(), i32> {
-        let in_sg = read_sg_list(mem, desc.in_sg_addr, desc.in_sg_count, desc.in_len)?;
-        let out_sg = read_sg_list(mem, desc.out_sg_addr, desc.out_sg_count, desc.out_cap)?;
-        let src = gather_sg(mem, &in_sg, desc.in_len as usize);
-        if src.is_empty() {
+        if reject_empty && src.is_empty() {
             return Err(-EBADMSG);
         }
         let mut dst = vec![0u8; desc.out_cap as usize];
-        let written = lz4_codec::decompress_block(&src, &mut dst)?;
+        let written = codec_fn(&src, &mut dst)?;
         scatter_sg(mem, &out_sg, &dst[..written])?;
         write_u32_field(mem, desc_addr, 96, written as u32);
-        Ok(())
+        Ok(0)
     }
 
     fn op_stream_step<M: GuestMem>(
@@ -1353,7 +1098,7 @@ impl AccelHost {
         desc_addr: usize,
         desc: &KwaccelDesc,
         step_fn: impl FnOnce(&mut StreamState, &[u8], &mut [u8]) -> Result<(usize, usize, u32), i32>,
-    ) -> Result<(), i32> {
+    ) -> Result<i32, i32> {
         let in_sg = read_sg_list(mem, desc.in_sg_addr, desc.in_sg_count, desc.in_len)?;
         let out_sg = read_sg_list(mem, desc.out_sg_addr, desc.out_sg_count, desc.out_cap)?;
         let src = if desc.in_len > 0 {
@@ -1380,52 +1125,7 @@ impl AccelHost {
             104,
             pack_stream_result(in_used as u32, status),
         );
-        Ok(())
-    }
-
-    fn op_zstd_stream_step<M: GuestMem>(
-        &self,
-        mem: &M,
-        desc_addr: usize,
-        desc: &KwaccelDesc,
-        is_finish: bool,
-    ) -> Result<(), i32> {
-        let directive = if is_finish { 2 } else { desc.param };
-        self.op_stream_step(mem, desc_addr, desc, |state, src, dst| match state {
-            StreamState::ZstdComp(s) => s.step(src, dst, directive),
-            StreamState::ZstdDecomp(s) => s.step(src, dst, is_finish),
-            _ => Err(-EINVAL),
-        })
-    }
-
-    fn op_zlib_stream_step<M: GuestMem>(
-        &self,
-        mem: &M,
-        desc_addr: usize,
-        desc: &KwaccelDesc,
-        is_finish: bool,
-    ) -> Result<(), i32> {
-        let flush = if is_finish { 4 } else { desc.param };
-        self.op_stream_step(mem, desc_addr, desc, |state, src, dst| match state {
-            StreamState::ZlibComp(s) => s.step(src, dst, flush),
-            StreamState::ZlibDecomp(s) => s.step(src, dst, flush),
-            _ => Err(-EINVAL),
-        })
-    }
-
-    fn op_lz4f_stream_step<M: GuestMem>(
-        &self,
-        mem: &M,
-        desc_addr: usize,
-        desc: &KwaccelDesc,
-        is_finish: bool,
-    ) -> Result<(), i32> {
-        let directive = if is_finish { 2 } else { desc.param };
-        self.op_stream_step(mem, desc_addr, desc, |state, src, dst| match state {
-            StreamState::Lz4fComp(s) => s.step(src, dst, directive),
-            StreamState::Lz4fDecomp(s) => s.step(src, dst, is_finish),
-            _ => Err(-EINVAL),
-        })
+        Ok(0)
     }
 
     fn op_ed25519_verify<M: GuestMem>(&self, mem: &M, desc: &KwaccelDesc) -> Result<(), i32> {
@@ -1458,10 +1158,10 @@ impl AccelHost {
         let key_range = checked_range(mem.mem_len(), desc.key_addr, 32)?;
         let in_sg = read_sg_list(mem, desc.in_sg_addr, desc.in_sg_count, desc.in_len)?;
         let out_sg = read_sg_list(mem, desc.out_sg_addr, desc.out_sg_count, desc.out_cap)?;
-        let mut seed = ZeroizeArray([0u8; 32]);
-        mem.mem_read(key_range.start, &mut seed.0);
+        let mut seed = Zeroizing::new([0u8; 32]);
+        mem.mem_read(key_range.start, &mut *seed);
         let msg = gather_sg(mem, &in_sg, desc.in_len as usize);
-        let sig = crypto::ed25519_sign(&seed.0, &msg)?;
+        let sig = crypto::ed25519_sign(&seed, &msg)?;
         scatter_sg(mem, &out_sg, &sig)?;
         write_u32_field(mem, desc_addr, 96, 64);
         Ok(())
@@ -1482,12 +1182,12 @@ impl AccelHost {
         let scalar_range = checked_range(mem.mem_len(), desc.key_addr, 32)?;
         let peer_range = checked_range(mem.mem_len(), desc.nonce_addr, 32)?;
         let out_sg = read_sg_list(mem, desc.out_sg_addr, desc.out_sg_count, desc.out_cap)?;
-        let mut scalar = ZeroizeArray([0u8; 32]);
-        mem.mem_read(scalar_range.start, &mut scalar.0);
+        let mut scalar = Zeroizing::new([0u8; 32]);
+        mem.mem_read(scalar_range.start, &mut *scalar);
         let mut peer = [0u8; 32];
         mem.mem_read(peer_range.start, &mut peer);
-        let shared = ZeroizeArray(crypto::x25519(&scalar.0, &peer)?);
-        scatter_sg(mem, &out_sg, &shared.0)?;
+        let shared = Zeroizing::new(crypto::x25519(&scalar, &peer)?);
+        scatter_sg(mem, &out_sg, &*shared)?;
         write_u32_field(mem, desc_addr, 96, 32);
         Ok(())
     }
@@ -1552,7 +1252,7 @@ impl AccelHost {
         mem: &M,
         desc_addr: usize,
         desc: &KwaccelDesc,
-    ) -> Result<(), i32> {
+    ) -> Result<i32, i32> {
         use std::io::Write;
 
         let level = match desc.param {
@@ -1571,7 +1271,7 @@ impl AccelHost {
         }
         scatter_sg(mem, &out_sg, &out)?;
         write_u32_field(mem, desc_addr, 96, out.len() as u32);
-        Ok(())
+        Ok(0)
     }
 
     fn op_zlib_decompress<M: GuestMem>(
@@ -1579,7 +1279,7 @@ impl AccelHost {
         mem: &M,
         desc_addr: usize,
         desc: &KwaccelDesc,
-    ) -> Result<(), i32> {
+    ) -> Result<i32, i32> {
         use std::io::Read;
 
         let in_sg = read_sg_list(mem, desc.in_sg_addr, desc.in_sg_count, desc.in_len)?;
@@ -1604,64 +1304,41 @@ impl AccelHost {
         }
         scatter_sg(mem, &out_sg, &dst)?;
         write_u32_field(mem, desc_addr, 96, dst.len() as u32);
-        Ok(())
+        Ok(0)
     }
 }
 
 #[inline]
-fn zeroize_slice(bytes: &mut [u8]) {
-    for b in bytes.iter_mut() {
-        // SAFETY: `b` is a valid, aligned mutable reference to a `u8`.
-        unsafe { std::ptr::write_volatile(b, 0) };
+fn ensure_no_sg(desc: &KwaccelDesc) -> Result<(), i32> {
+    if desc.in_sg_count != 0 || desc.out_sg_count != 0 {
+        return Err(-EINVAL);
     }
-    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    Ok(())
 }
 
-struct ZeroizeArray<const N: usize>([u8; N]);
-impl<const N: usize> Drop for ZeroizeArray<N> {
-    fn drop(&mut self) {
-        zeroize_slice(&mut self.0);
+fn read_elf_notify_event<M: GuestMem>(
+    mem: &M,
+    desc: &KwaccelDesc,
+    kind_a: u32,
+    kind_b: u32,
+) -> Result<KwElfNotifyEvent, i32> {
+    ensure_no_sg(desc)?;
+    if desc.in_len as usize != KW_ELF_NOTIFY_EVENT_SIZE {
+        return Err(-EINVAL);
     }
-}
-
-struct ZeroizeVec(Vec<u8>);
-impl Drop for ZeroizeVec {
-    fn drop(&mut self) {
-        zeroize_slice(&mut self.0);
+    let ev_range = checked_range(mem.mem_len(), desc.in_sg_addr, KW_ELF_NOTIFY_EVENT_SIZE as u64)?;
+    let mut raw_ev = [0u8; KW_ELF_NOTIFY_EVENT_SIZE];
+    mem.mem_read(ev_range.start, &mut raw_ev);
+    let ev = KwElfNotifyEvent::decode(&raw_ev)?;
+    if ev.event_kind != kind_a && ev.event_kind != kind_b {
+        return Err(-EINVAL);
     }
+    Ok(ev)
 }
 
 #[inline]
 fn pack_stream_result(in_consumed: u32, status: u32) -> u64 {
     (u64::from(status) << 32) | u64::from(in_consumed)
-}
-
-fn check_zstd_window_cap(src: &[u8]) -> Result<(), i32> {
-    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
-    if src.len() < 5 || src[..4] != ZSTD_MAGIC {
-        return Err(-EBADMSG);
-    }
-    let fhd = src[4];
-    let single_segment = (fhd & 0x20) != 0;
-    if !single_segment {
-        if src.len() < 6 {
-            return Err(-EBADMSG);
-        }
-        // RFC 8878 Section 3.1.1.1.2: Window_Descriptor byte
-        let wd = src[5];
-        let exponent = u32::from(wd >> 3);
-        let mantissa = u64::from(wd & 7);
-        let shift = 10 + exponent;
-        if shift >= 63 {
-            return Err(-E2BIG);
-        }
-        let window_base = 1u64 << shift;
-        let window_size = window_base.saturating_add((window_base >> 3).saturating_mul(mantissa));
-        if window_size > (1u64 << KWACCEL_MAX_ZSTD_WINDOW_LOG) {
-            return Err(-E2BIG);
-        }
-    }
-    Ok(())
 }
 
 #[inline]
