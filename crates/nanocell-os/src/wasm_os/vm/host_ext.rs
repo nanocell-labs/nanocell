@@ -134,7 +134,7 @@ pub(super) struct MatchedElfForPc {
 
 pub(super) struct ElfBuildIdState {
     pub(super) aot_registry: RwLock<Option<Arc<BuildIdAotRegistry>>>,
-    pub(super) mappings: RwLock<(HashMap<u64, Vec<TrackedElfMapping>>, usize)>,
+    pub(super) mappings: RwLock<(rustc_hash::FxHashMap<u64, Vec<TrackedElfMapping>>, usize)>,
     pub(super) has_matched_packs_flag: AtomicBool,
     pub(super) map_events: AtomicU64,
     pub(super) unmap_events: AtomicU64,
@@ -155,7 +155,7 @@ impl ElfBuildIdState {
     pub(super) fn new(aot_registry: Option<Arc<BuildIdAotRegistry>>) -> Self {
         Self {
             aot_registry: RwLock::new(aot_registry),
-            mappings: RwLock::new((HashMap::new(), 0)),
+            mappings: RwLock::new((rustc_hash::FxHashMap::default(), 0)),
             has_matched_packs_flag: AtomicBool::new(false),
             map_events: AtomicU64::new(0),
             unmap_events: AtomicU64::new(0),
@@ -211,7 +211,10 @@ impl ElfBuildIdState {
         }
     }
 
-    fn refresh_has_matched_packs(map: &HashMap<u64, Vec<TrackedElfMapping>>, flag: &AtomicBool) {
+    fn refresh_has_matched_packs(
+        map: &rustc_hash::FxHashMap<u64, Vec<TrackedElfMapping>>,
+        flag: &AtomicBool,
+    ) {
         let any = map
             .values()
             .any(|v| v.iter().any(|m| m.matched_pack.is_some()));
@@ -451,7 +454,7 @@ pub(super) struct VmDaxInner {
     pub(super) planned: Option<(usize, DaxConfig)>,
     pub(super) manager: Option<Arc<DaxWindowManager>>,
     pub(super) blk_files: HashMap<u32, Arc<File>>,
-    pub(super) blk_fd_ids: HashMap<u32, DaxFileId>,
+    pub(super) blk_fd_ids: rustc_hash::FxHashMap<u32, DaxFileId>,
 }
 
 /// Lazy, backwards-compatible zero-double-cache DAX RO aperture controller bound to `memory 0`.
@@ -476,7 +479,7 @@ impl VmDaxState {
                 planned,
                 manager: None,
                 blk_files,
-                blk_fd_ids: HashMap::new(),
+                blk_fd_ids: rustc_hash::FxHashMap::default(),
             }),
         }
     }

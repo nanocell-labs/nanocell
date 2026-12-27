@@ -29,7 +29,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::Hash;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -162,83 +162,7 @@ pub type WholeElfCtxTypedFunc = TypedFunc<(i32, i32), i64>;
 /// `(regs_ptr, perm_base) -> (x0_or_pc, status)`.
 pub type WholeElfCtxMvTypedFunc = TypedFunc<(i32, i32), (i64, i32)>;
 
-// ---------------------------------------------------------------------------
-// Zero-dependency FxHash for O(1) `u64` PC dispatch tables (trusted manifest keys)
-// ---------------------------------------------------------------------------
-
-const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
-
-#[derive(Default)]
-struct FxHasher {
-    hash: u64,
-}
-
-impl FxHasher {
-    #[inline]
-    fn add_to_hash(&mut self, word: u64) {
-        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
-    }
-}
-
-impl Hasher for FxHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.hash
-    }
-
-    #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        while bytes.len() >= 8 {
-            let chunk = u64::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]);
-            self.add_to_hash(chunk);
-            bytes = &bytes[8..];
-        }
-        if bytes.len() >= 4 {
-            let chunk = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            self.add_to_hash(u64::from(chunk));
-            bytes = &bytes[4..];
-        }
-        if bytes.len() >= 2 {
-            let chunk = u16::from_le_bytes([bytes[0], bytes[1]]);
-            self.add_to_hash(u64::from(chunk));
-            bytes = &bytes[2..];
-        }
-        if let Some(&b) = bytes.first() {
-            self.add_to_hash(u64::from(b));
-        }
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.add_to_hash(i);
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.add_to_hash(u64::from(i));
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.add_to_hash(i as u64);
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct FxBuildHasher;
-
-impl BuildHasher for FxBuildHasher {
-    type Hasher = FxHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        FxHasher::default()
-    }
-}
-
-type FastU64Map<V> = HashMap<u64, V, FxBuildHasher>;
+type FastU64Map<V> = rustc_hash::FxHashMap<u64, V>;
 
 // ---------------------------------------------------------------------------
 // Errors & Seamless Bailout-to-`kwemu` Execution Contract
@@ -1740,7 +1664,7 @@ impl LoadedAotPack {
     ) -> Self {
         let mut pc_index = FastU64Map::with_capacity_and_hasher(
             manifest.func_table.len(),
-            FxBuildHasher,
+            rustc_hash::FxBuildHasher,
         );
         for (idx, f) in manifest.func_table.iter().enumerate() {
             pc_index.insert(f.pc_offset, idx);
@@ -2091,7 +2015,7 @@ impl LoadedAotPack {
         //    so hot-path `lookup_pc(guest_va)` performs zero string formatting or export lookup!
         let mut dispatch_table = FastU64Map::with_capacity_and_hasher(
             self.manifest.func_table.len(),
-            FxBuildHasher,
+            rustc_hash::FxBuildHasher,
         );
         for (entry_idx, entry) in self.manifest.func_table.iter().enumerate() {
             if let Some(func) = instance.get_func(&mut *store, &entry.export_name) {
@@ -3334,36 +3258,18 @@ fn verify_private_regular_file_sha256(
     expected_len: u64,
     expected_sha256: &str,
 ) -> Result<u64, AotPackError> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = opts.open(path)?;
-    let meta = f.metadata()?;
-    if !meta.is_file() {
-        return Err(AotPackError::InvalidManifest(
-            "AOT pack path is not a regular file".into(),
-        ));
-    }
-    let file_len = meta.len();
+    let mut f = crate::wasm_os::sync_util::open_private_read_file(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            AotPackError::InvalidManifest(e.to_string())
+        } else {
+            AotPackError::Io(e)
+        }
+    })?;
+    let file_len = f.metadata()?.len();
     if file_len > max_bytes || file_len != expected_len {
         return Err(AotPackError::InvalidManifest(
             "cwasm byte length mismatch".into(),
         ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: `geteuid()` is always safe to call on Unix.
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
-            return Err(AotPackError::InvalidManifest(
-                "cwasm cache file has unsafe ownership or permissions".into(),
-            ));
-        }
     }
 
     let mut hasher = Sha256::new();
@@ -3403,40 +3309,38 @@ fn read_bounded_regular_file(
     max_bytes: u64,
     require_private_mode: bool,
 ) -> Result<Vec<u8>, AotPackError> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let f = opts.open(path)?;
-    let meta = f.metadata()?;
-    if !meta.is_file() {
-        return Err(AotPackError::InvalidManifest(
-            "AOT pack path is not a regular file".into(),
-        ));
-    }
-    if meta.len() > max_bytes {
+    let f = if require_private_mode {
+        crate::wasm_os::sync_util::open_private_read_file(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                AotPackError::InvalidManifest(e.to_string())
+            } else {
+                AotPackError::Io(e)
+            }
+        })?
+    } else {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(AotPackError::InvalidManifest(
+                "AOT pack path is not a regular file".into(),
+            ));
+        }
+        file
+    };
+    let meta_len = f.metadata()?.len();
+    if meta_len > max_bytes {
         return Err(AotPackError::InvalidManifest(format!(
             "AOT pack file exceeds {max_bytes} bytes"
         )));
     }
-    #[cfg(unix)]
-    if require_private_mode {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: `geteuid()` is always safe to call on Unix.
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
-            return Err(AotPackError::InvalidManifest(
-                "cwasm cache file has unsafe ownership or permissions".into(),
-            ));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = require_private_mode;
 
-    let cap = (meta.len().min(max_bytes).min(64 * 1024 * 1024)) as usize;
+    let cap = (meta_len.min(max_bytes).min(64 * 1024 * 1024)) as usize;
     let mut buf = Vec::with_capacity(cap);
     // Bound reads strictly to `max_bytes + 1` even if file grows concurrently.
     f.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
@@ -3504,7 +3408,7 @@ fn prefault_hot_cwasm_prefix(_path: &Path, _prefault_len: usize) -> usize {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AotPackError> {
-    crate::wasm_os::sync_util::write_atomic_private(path, bytes, true)?;
+    crate::wasm_os::sync_util::write_atomic_immutable_private(path, bytes, true)?;
     Ok(())
 }
 
