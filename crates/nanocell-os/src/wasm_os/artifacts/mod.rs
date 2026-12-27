@@ -43,26 +43,37 @@ use crate::wasm_os::mem_pressure::{
 use crate::wasm_os::sync_util::{fill_random_best_effort, lock_or_recover};
 
 /// Pinned `@nanocell/unkernel` release verified with Nanocell's pure-Rust host ABI.
-pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261227-f146d71";
+/// Built with `kwemu v0.1.1` (fixed `CAP_RO_ZERO_SMC` Linux `flushRange`/`setPgd` recompile
+/// storm), `-O2` kernel inlining, expanded inline fast syscalls, lazy coarse-host `HW_MMU`,
+/// embedded `headless-smp` `kwpatch` in `unkernel-headless.wasm`, and Wasm 3.0 stack-switching
+/// in `unkernel-headless-cont.wasm`.
+pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261227-32fca82";
 
-/// Verified SHA-256 digest of `unkernel-headless.wasm` (default variant) for [`DEFAULT_UNKERNEL_VERSION`].
+/// Verified SHA-256 digest of `unkernel-headless.wasm` (default variant, UP + embedded SMP patch)
+/// for [`DEFAULT_UNKERNEL_VERSION`].
 pub const DEFAULT_HEADLESS_BUNDLE_SHA256: &str =
-    "b623bfde9049fdb8b0c6612fb21e43db013ac59b1fe7da2d85f03f2e6068aa28";
+    "c2a22ed4d6175c4bbce672dc7a6f0b834a70f55d5dc4ed9ab5ae001d0b163da2";
+
+/// Verified SHA-256 digest of `unkernel-headless-cont.wasm` (Wasm 3.0 stack-switching SMP variant)
+/// for [`DEFAULT_UNKERNEL_VERSION`].
+pub const DEFAULT_HEADLESS_CONT_BUNDLE_SHA256: &str =
+    "c27959c50b21081f5234be5db57db654eacc7f0388a110b7be0856ca87ee578f";
 
 /// Verified SHA-256 digest of `unkernel-micro.wasm` for [`DEFAULT_UNKERNEL_VERSION`].
 pub const DEFAULT_MICRO_BUNDLE_SHA256: &str =
-    "83314e4c662e8c7dd26aab5bb32934439ecb64c0d94d076ca7e7321513b77fc2";
+    "4a458b3413e60c85d97e067f9d03060a584be8c73d820c2b12849c7db054fbf5";
 
-/// Verified SHA-256 digest of `unkernel.wasm` (full variant) for [`DEFAULT_UNKERNEL_VERSION`].
+/// Verified SHA-256 digest of `unkernel.wasm` (full variant, UP + embedded SMP patch)
+/// for [`DEFAULT_UNKERNEL_VERSION`].
 pub const DEFAULT_FULL_BUNDLE_SHA256: &str =
-    "1f4ea6afdbe6994820b03bb2503eaea23c71b6cb0ba333c753216cc24e7a1740";
+    "12ea770563c5669bce913e98ec00a1faa43c750204912c29584b7aebd6d61a44";
 
 /// Verified SHA-256 digest of the default kernel bundle (`unkernel-headless.wasm`) for [`DEFAULT_UNKERNEL_VERSION`].
 pub const DEFAULT_BUNDLE_SHA256: &str = DEFAULT_HEADLESS_BUNDLE_SHA256;
 
 /// Environment variable selecting the `@nanocell/unkernel` kernel bundle variant
-/// (`headless` [default], `micro`, or `full`). Ignored when an explicit `bundle_path` or
-/// `NANOCELL_OS_BUNDLE_PATH`/`UNKERNEL_BUNDLE_PATH` is set.
+/// (`headless` [default], `headless-cont`, `micro`, or `full`). Ignored when an explicit
+/// `bundle_path` or `NANOCELL_OS_BUNDLE_PATH`/`UNKERNEL_BUNDLE_PATH` is set.
 pub const ENV_KERNEL_VARIANT: &str = "NANOCELL_OS_KERNEL_VARIANT";
 
 /// Environment variable controlling on-demand HTTP-Range sparse EROFS (`LazyRangeDisk`)
@@ -72,9 +83,11 @@ pub const ENV_LAZY_EROFS: &str = "NANOCELL_OS_LAZY_EROFS";
 /// Selectable `@nanocell/unkernel` kernel bundle variant.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum KernelVariant {
-    /// Headless kernel without DRM/FB/audio/USB/input (`unkernel-headless.wasm`, default).
+    /// Headless kernel without DRM/FB/audio/USB/input (`unkernel-headless.wasm`, UP + embedded SMP patch, default).
     #[default]
     Headless,
+    /// Headless SMP kernel wrapped with Wasm 3.0 stack-switching continuations (`unkernel-headless-cont.wasm`).
+    HeadlessCont,
     /// Minimal micro kernel (`unkernel-micro.wasm`).
     Micro,
     /// Full kernel bundle (`unkernel.wasm`).
@@ -82,10 +95,11 @@ pub enum KernelVariant {
 }
 
 impl KernelVariant {
-    /// Parse a variant selector string (`headless`, `micro`, `full`).
+    /// Parse a variant selector string (`headless`, `headless-cont`, `micro`, `full`).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "headless" => Some(Self::Headless),
+            "headless-cont" | "headless_cont" | "cont" => Some(Self::HeadlessCont),
             "micro" => Some(Self::Micro),
             "full" => Some(Self::Full),
             _ => None,
@@ -102,10 +116,11 @@ impl KernelVariant {
         raw.and_then(Self::parse).unwrap_or(Self::Headless)
     }
 
-    /// Canonical variant identifier (`"headless"`, `"micro"`, or `"full"`).
+    /// Canonical variant identifier (`"headless"`, `"headless-cont"`, `"micro"`, or `"full"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Headless => "headless",
+            Self::HeadlessCont => "headless-cont",
             Self::Micro => "micro",
             Self::Full => "full",
         }
@@ -116,6 +131,7 @@ impl KernelVariant {
     pub const fn bundle_filename(self) -> &'static str {
         match self {
             Self::Headless => "unkernel-headless.wasm",
+            Self::HeadlessCont => "unkernel-headless-cont.wasm",
             Self::Micro => "unkernel-micro.wasm",
             Self::Full => "unkernel.wasm",
         }
@@ -125,6 +141,7 @@ impl KernelVariant {
     pub const fn default_sha256(self) -> &'static str {
         match self {
             Self::Headless => DEFAULT_BUNDLE_SHA256,
+            Self::HeadlessCont => DEFAULT_HEADLESS_CONT_BUNDLE_SHA256,
             Self::Micro => DEFAULT_MICRO_BUNDLE_SHA256,
             Self::Full => DEFAULT_FULL_BUNDLE_SHA256,
         }

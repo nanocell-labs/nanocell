@@ -754,7 +754,7 @@ fn kw_host_jit_mmu_asid_switch_and_packed_batch_e2e() {
     // 32 Wasm pages = 2 MiB `memory 0` with live `HwMmuAperture` attached!
     let mem_bytes = 32 * 65_536usize;
     let mem = SharedMemory::new(&engine, MemoryType::shared(32, 32).unwrap()).unwrap();
-    let backing = Mem0Backing::attach(&mem, mem_bytes).expect("mem0 backing on Unix");
+    let backing = Mem0Backing::attach_for_test(&mem, mem_bytes).expect("mem0 backing on Unix");
     let aperture = HwMmuAperture::new(&engine, Arc::clone(&backing)).expect("4 GiB aperture");
     let gran = u64::from(aperture.granularity());
 
