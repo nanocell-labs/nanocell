@@ -2764,6 +2764,9 @@ mod tests {
         let checksum = Arc::new(AtomicUsize::new(0));
         let per_cpu_done: Arc<[AtomicUsize; NUM_VCPUS]> =
             Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+        // Synchronize thread startup so vCPU 0 cannot drain all 2,000 trivial fibers
+        // before peer vCPUs are even scheduled on 2-core CI runners.
+        let start_barrier = Arc::new(std::sync::Barrier::new(NUM_VCPUS));
 
         let mut handles = Vec::with_capacity(NUM_VCPUS);
         for cpu_id in 0..NUM_VCPUS {
@@ -2771,10 +2774,12 @@ mod tests {
             let completed = Arc::clone(&completed);
             let checksum = Arc::clone(&checksum);
             let per_cpu_done = Arc::clone(&per_cpu_done);
+            let start_barrier = Arc::clone(&start_barrier);
             handles.push(std::thread::spawn(move || {
                 let waker = Waker::noop();
                 let mut cx = Context::from_waker(waker);
                 let mut cursor = (cpu_id + 1) % NUM_VCPUS;
+                start_barrier.wait();
 
                 while completed.load(Ordering::Acquire) < TOTAL_FIBERS {
                     // Prefer local LIFO pop; on local miss, steal a batch or single fiber FIFO.
@@ -2789,8 +2794,12 @@ mod tests {
                         match fiber.as_mut().poll(&mut cx) {
                             Poll::Ready(val) => {
                                 checksum.fetch_add(val, Ordering::Relaxed);
-                                per_cpu_done[cpu_id].fetch_add(1, Ordering::Relaxed);
+                                let done =
+                                    per_cpu_done[cpu_id].fetch_add(1, Ordering::Relaxed) + 1;
                                 completed.fetch_add(1, Ordering::Release);
+                                if cpu_id == 0 && done % 32 == 0 {
+                                    std::thread::yield_now();
+                                }
                             }
                             Poll::Pending => cluster.push_local(cpu_id, fiber),
                         }
