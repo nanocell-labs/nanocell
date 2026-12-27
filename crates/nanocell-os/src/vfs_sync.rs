@@ -2218,6 +2218,7 @@ fn remove_path_any(path: &Path) -> std::io::Result<()> {
 
 /// Strategy actually taken by [`reflink_or_copy_file_detailed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum CopyStrategy {
     /// Zero-copy CoW reflink (`clonefile(2)` on macOS APFS or `ioctl(FICLONE)` on Linux).
     Reflink,
