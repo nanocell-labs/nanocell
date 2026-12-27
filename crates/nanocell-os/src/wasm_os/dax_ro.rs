@@ -141,43 +141,11 @@ mod os {
     use std::os::unix::io::AsRawFd;
     use std::sync::OnceLock;
 
-    const PROT_NONE: i32 = 0x0;
-    const PROT_READ: i32 = 0x1;
-
-    const MAP_SHARED: i32 = 0x0001;
-    const MAP_PRIVATE: i32 = 0x0002;
-    const MAP_FIXED: i32 = 0x0010;
-
-    #[cfg(target_os = "macos")]
-    const MAP_ANON: i32 = 0x1000;
-    #[cfg(target_os = "linux")]
-    const MAP_ANON: i32 = 0x0020;
-
-    #[cfg(target_os = "macos")]
-    const SC_PAGESIZE: i32 = 29;
-    #[cfg(target_os = "linux")]
-    const SC_PAGESIZE: i32 = 30;
-
-    const MAP_FAILED: *mut c_void = (!0usize) as *mut c_void;
-
-    unsafe extern "C" {
-        fn sysconf(name: i32) -> isize;
-        fn mmap(
-            addr: *mut c_void,
-            len: usize,
-            prot: i32,
-            flags: i32,
-            fd: i32,
-            offset: i64,
-        ) -> *mut c_void;
-        fn munmap(addr: *mut c_void, len: usize) -> i32;
-    }
-
     pub(super) fn page_size() -> usize {
         static CACHED: OnceLock<usize> = OnceLock::new();
         *CACHED.get_or_init(|| {
             // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query.
-            let raw = unsafe { sysconf(SC_PAGESIZE) };
+            let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             if raw >= 4096 && (raw as usize).is_power_of_two() {
                 raw as usize
             } else {
@@ -191,16 +159,16 @@ mod os {
         // SAFETY: `addr = NULL` lets the OS pick a fresh page-aligned virtual range backed by
         // `PROT_NONE` anonymous reservation; `len` is validated non-zero and page-aligned.
         let ptr = unsafe {
-            mmap(
+            libc::mmap(
                 core::ptr::null_mut(),
                 len,
-                PROT_NONE,
-                MAP_PRIVATE | MAP_ANON,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
                 -1,
                 0,
             )
         };
-        if ptr == MAP_FAILED || ptr.is_null() {
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
             return Err(io::Error::last_os_error());
         }
         Ok(ptr.cast::<u8>())
@@ -214,7 +182,7 @@ mod os {
     pub(super) unsafe fn release_aperture(base: *mut u8, len: usize) {
         // SAFETY: Caller guarantees ownership and exclusive teardown.
         unsafe {
-            let _ = munmap(base.cast::<c_void>(), len);
+            let _ = libc::munmap(base.cast::<c_void>(), len);
         }
     }
 
@@ -230,16 +198,16 @@ mod os {
         let target = addr.cast::<c_void>();
         // SAFETY: Caller verified page alignment, aperture bounds, and zero active pins.
         let ptr = unsafe {
-            mmap(
+            libc::mmap(
                 target,
                 len,
-                PROT_NONE,
-                MAP_PRIVATE | MAP_ANON | MAP_FIXED,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
                 -1,
                 0,
             )
         };
-        if ptr == MAP_FAILED || ptr != target {
+        if ptr == libc::MAP_FAILED || ptr != target {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -257,61 +225,26 @@ mod os {
         file: &File,
         file_off: u64,
     ) -> io::Result<()> {
-        let off_i64 = i64::try_from(file_off).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "file offset exceeds i64::MAX")
+        let off = libc::off_t::try_from(file_off).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "file offset exceeds off_t::MAX")
         })?;
         let target = addr.cast::<c_void>();
         // SAFETY: `file` holds a live open fd; caller validated page alignment, bounds, and
         // exclusive ownership of the target slot.
         let ptr = unsafe {
-            mmap(
+            libc::mmap(
                 target,
                 map_len,
-                PROT_READ,
-                MAP_SHARED | MAP_FIXED,
+                libc::PROT_READ,
+                libc::MAP_SHARED | libc::MAP_FIXED,
                 file.as_raw_fd(),
-                off_i64,
+                off,
             )
         };
-        if ptr == MAP_FAILED || ptr != target {
+        if ptr == libc::MAP_FAILED || ptr != target {
             return Err(io::Error::last_os_error());
         }
         Ok(())
-    }
-
-    /// Map `[0, map_len)` of read-only `file` into a single host-wide `PROT_READ | MAP_SHARED`
-    /// region shared across sibling VMs (0 duplicate host physical pages).
-    pub(super) fn map_ro_file_shared(file: &File, map_len: usize) -> io::Result<*const u8> {
-        // SAFETY: `file` holds a live open fd and `map_len > 0`; `addr = NULL` lets the kernel
-        // choose a fresh read-only shared virtual mapping backed directly by the host page cache.
-        let ptr = unsafe {
-            mmap(
-                core::ptr::null_mut(),
-                map_len,
-                PROT_READ,
-                MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == MAP_FAILED || ptr.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(ptr.cast::<u8>().cast_const())
-    }
-
-    /// Unmap a host-wide read-only mapping created by [`map_ro_file_shared`].
-    ///
-    /// # Safety
-    /// `[ptr, ptr + map_len)` must have been returned by [`map_ro_file_shared`] with no remaining
-    /// live references into it.
-    pub(super) unsafe fn unmap_ro_file_shared(ptr: *const u8, map_len: usize) {
-        if !ptr.is_null() && map_len > 0 {
-            // SAFETY: Caller guarantees exclusive teardown of this shared mapping.
-            unsafe {
-                let _ = munmap(ptr.cast_mut().cast::<c_void>(), map_len);
-            }
-        }
     }
 }
 

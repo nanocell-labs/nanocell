@@ -2,7 +2,7 @@
 //! compatible with `unkernel`'s `wasm_snapshot_point` / `kw_resume` ABI.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wasmtime::{Result, bail, format_err};
 
-use crate::wasm_os::sync_util::{fill_random_best_effort, lock_or_recover};
+use crate::wasm_os::sync_util::{
+    bytes_to_hex, create_private_tempfile_for, lock_or_recover, persist_immutable_if,
+};
 
 pub(crate) const SNAPSHOT_PAGE_SIZE: usize = 4096;
 pub(crate) const SNAPSHOT_CHUNK_SIZE: usize = 65_536;
@@ -123,12 +125,7 @@ impl DistroSnapshotKey {
         h.update(self.cpus.to_le_bytes());
         h.update([u8::from(self.hw_mmu_enabled)]);
         let digest = h.finalize();
-        let mut hex = String::with_capacity(32);
-        for b in &digest[..16] {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{b:02x}");
-        }
-        hex
+        bytes_to_hex(&digest[..16])
     }
 
     /// Resolve a stable `.erofs` digest/fingerprint for a distro image file:
@@ -158,13 +155,7 @@ impl DistroSnapshotKey {
             }
             hasher.update(&buf[..n]);
         }
-        let digest = hasher.finalize();
-        let mut hex = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{b:02x}");
-        }
-        Ok(hex)
+        Ok(bytes_to_hex(&hasher.finalize()))
     }
 }
 
@@ -422,12 +413,7 @@ pub(crate) fn compute_warm_snapshot_key(
     h.update(memory_mib.to_le_bytes());
     h.update([u8::from(enable_network), u8::from(has_datadisk), u8::from(is_named_distro)]);
     let digest = h.finalize();
-    let mut hex = String::with_capacity(32);
-    for b in &digest[..16] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+    bytes_to_hex(&digest[..16])
 }
 
 #[derive(Default)]
@@ -497,37 +483,6 @@ pub(crate) fn distro_cow_raw_path(cache_root: &Path, key: &DistroSnapshotKey) ->
         .join(format!("distro-{hash}.ncsnap.raw"))
 }
 
-/// Atomically publish a content-addressed immutable snapshot file (`tmp_path -> dest`).
-/// On Windows, renaming over an existing mapped/open file returns `PermissionDenied` or
-/// `AlreadyExists`; because the destination is content-addressed and immutable, clean up
-/// `tmp_path` and succeed when `dest` already exists.
-fn publish_immutable_file(tmp_path: &Path, dest: &Path) -> Result<()> {
-    match fs::rename(tmp_path, dest) {
-        Ok(()) => {}
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-            ) && dest.exists() =>
-        {
-            let _ = fs::remove_file(tmp_path);
-            return Ok(());
-        }
-        Err(err) => return Err(err.into()),
-    }
-    #[cfg(unix)]
-    {
-        let parent = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
-}
-
 /// Materialize a sparse raw memory file (`memory_bytes` logical length, zero chunks left as
 /// filesystem holes) atomically and durably so Unix hosts can restore guest memory in ~0.1 ms
 /// via `mmap(MAP_PRIVATE | MAP_FIXED)` without copying or touching clean pages.
@@ -535,38 +490,9 @@ pub(crate) fn write_cow_raw_image(raw_path: &Path, snap: &VmSnapshot) -> Result<
     if snap.memory_bytes == 0 || !snap.memory_bytes.is_multiple_of(SNAPSHOT_CHUNK_SIZE) {
         bail!("invalid snapshot memory size {}", snap.memory_bytes);
     }
-    if let Some(parent) = raw_path.parent()
-        && !parent.as_os_str().is_empty()
+    let mut tmp = create_private_tempfile_for(raw_path)?;
     {
-        fs::create_dir_all(parent)?;
-    }
-
-    let mut rand = [0u8; 6];
-    fill_random_best_effort(&mut rand);
-    let tmp_name = format!(
-        ".tmp-raw-{}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        std::process::id(),
-        rand[0],
-        rand[1],
-        rand[2],
-        rand[3],
-        rand[4],
-        rand[5]
-    );
-    let tmp_path = raw_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(tmp_name);
-
-    let write_res = (|| -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp_path)?;
+        let f = tmp.as_file_mut();
         // Set full logical length first so trailing zero chunks stay sparse holes.
         f.set_len(snap.memory_bytes as u64)?;
         let mut cur_pos: u64 = 0;
@@ -584,15 +510,9 @@ pub(crate) fn write_cow_raw_image(raw_path: &Path, snap: &VmSnapshot) -> Result<
             cur_pos = off + SNAPSHOT_CHUNK_SIZE as u64;
         }
         f.sync_all()?;
-        drop(f);
-        publish_immutable_file(&tmp_path, raw_path)?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
     }
-    write_res
+    persist_immutable_if(tmp, raw_path, true, Path::exists)?;
+    Ok(())
 }
 
 /// Overlay a sparse raw snapshot image onto `[dst_ptr, dst_ptr + memory_bytes)` via
@@ -689,33 +609,9 @@ fn write_snapshot_file_with_meta(
     let hdr_len = u32::try_from(hdr_bytes.len())
         .map_err(|_| format_err!("snapshot header too large"))?;
 
-    let mut rand = [0u8; 6];
-    fill_random_best_effort(&mut rand);
-    let tmp_name = format!(
-        ".tmp-snap-{}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        std::process::id(),
-        rand[0],
-        rand[1],
-        rand[2],
-        rand[3],
-        rand[4],
-        rand[5]
-    );
-    let tmp_path = path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(tmp_name);
-
-    let write_res = (|| -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts.open(&tmp_path)?;
-        let mut f = BufWriter::with_capacity(256 * 1024, file);
+    let mut tmp = create_private_tempfile_for(path)?;
+    {
+        let mut f = BufWriter::with_capacity(256 * 1024, tmp.as_file_mut());
         f.write_all(SNAPSHOT_FILE_MAGIC)?;
         f.write_all(&hdr_len.to_le_bytes())?;
         f.write_all(&hdr_bytes)?;
@@ -724,17 +620,10 @@ fn write_snapshot_file_with_meta(
             f.write_all(&chunk[..])?;
         }
         f.flush()?;
-        let file = f.into_inner().map_err(|e| e.into_error())?;
-        file.sync_all()?;
-        drop(file);
-        publish_immutable_file(&tmp_path, path)?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
     }
-    write_res
+    tmp.as_file().sync_all()?;
+    persist_immutable_if(tmp, path, true, Path::exists)?;
+    Ok(())
 }
 
 pub(crate) fn read_snapshot_file(path: &Path, expected_key: &str) -> Result<VmSnapshot> {

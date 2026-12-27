@@ -118,7 +118,7 @@ impl Drop for TempFileGuard {
 pub(super) fn make_private_temp_path(anchor: &Path, tag: &str) -> PathBuf {
     let mut rand = [0u8; 6];
     fill_random_best_effort(&mut rand);
-    let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = bytes_to_hex(&rand);
     let mut tmp_os = anchor.as_os_str().to_os_string();
     tmp_os.push(format!(".{tag}-{}-{hex}", std::process::id()));
     PathBuf::from(tmp_os)
@@ -478,11 +478,7 @@ pub(super) fn stream_copy_capped(reader: &mut impl Read, out: &mut File, limit: 
         hasher.update(&buf[..n]);
         written = next;
     }
-    let sha: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let sha = bytes_to_hex(&hasher.finalize());
     Ok((written, sha))
 }
 
@@ -1020,21 +1016,20 @@ pub(super) fn write_atomic_inner(
     private_mode: bool,
     immutable_cwasm: bool,
 ) -> Result<()> {
-    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::Builder::new().prefix(".nc-tmp-").tempfile_in(parent)?;
-    #[cfg(unix)]
-    if private_mode {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tmp.as_file().set_permissions(fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = private_mode;
+    let mut tmp = if private_mode {
+        crate::wasm_os::sync_util::create_private_tempfile_for(dest)?
+    } else {
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        tempfile::Builder::new().prefix(".nc-tmp-").tempfile_in(parent)?
+    };
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
     if immutable_cwasm {
-        let tmp_path = tmp.into_temp_path();
-        rename_immutable_cwasm(&tmp_path, dest)?;
+        crate::wasm_os::sync_util::persist_immutable_if(tmp, dest, false, is_trusted_existing_cwasm)?;
     } else {
         tmp.persist(dest).map_err(|e| e.error)?;
     }

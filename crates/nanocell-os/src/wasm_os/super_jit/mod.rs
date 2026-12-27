@@ -179,7 +179,7 @@ fn now_unix_ms() -> u64 {
 }
 
 fn write_atomic_private(dest: &Path, data: &[u8]) -> Result<()> {
-    crate::wasm_os::sync_util::write_atomic_private(dest, data, true)?;
+    crate::wasm_os::sync_util::write_atomic_immutable_private(dest, data, true)?;
     Ok(())
 }
 

@@ -92,8 +92,8 @@ use crate::wasm_os::kwtty::{
 };
 use crate::wasm_os::mem_pressure::{STAGE_HOST_CACHES, global_memory_coordinator};
 use crate::wasm_os::sync_util::{
-    condvar_wait, condvar_wait_timeout, fill_random_best_effort, lock_or_recover, read_or_recover,
-    write_or_recover,
+    bytes_to_hex, condvar_wait, condvar_wait_timeout, fill_random_best_effort, lock_or_recover,
+    read_or_recover, write_or_recover,
 };
 use crate::wasm_os::vm::{VmBootParams, VmInstance, shared_engine};
 
@@ -2811,7 +2811,7 @@ fn write_guest_temp_script(
 ) -> OsResult<StageScriptOutcome> {
     let mut rand = [0u8; 6];
     fill_random_best_effort(&mut rand);
-    let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = bytes_to_hex(&rand);
     let path = format!("/tmp/.nanocell-script-{}-{hex}.{ext}", std::process::id());
     let mut opts = KwttyExecOptions::simple(
         "/bin/sh",

@@ -32,7 +32,9 @@ use url::Url;
 use crate::wasm_os::artifacts::downloader::{
     HttpRequestOptions, is_loopback_host, send_http_request as shared_send_http_request,
 };
-use crate::wasm_os::disk::{BlockDevice, F_ANY_CPU, F_RO};
+use crate::wasm_os::disk::{
+    BlockDevice, F_ANY_CPU, F_RO, erofs_error, file_read_exact_at, file_write_all_at,
+};
 use crate::wasm_os::sync_util::{
     bytes_to_hex, condvar_wait, hex_decode_32, lock_or_recover, write_atomic_private,
 };
@@ -1399,54 +1401,6 @@ fn num_chunks_for(total_size: u64, chunk_size: usize) -> u64 {
     total_size.div_ceil(chunk_size as u64)
 }
 
-fn file_read_exact_at(file: &File, dst: &mut [u8], off: u64) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        file.read_exact_at(dst, off)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        let mut pos = 0usize;
-        while pos < dst.len() {
-            let n = file.seek_read(&mut dst[pos..], off + pos as u64)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF reading sparse EROFS file",
-                ));
-            }
-            pos += n;
-        }
-        Ok(())
-    }
-}
-
-fn file_write_all_at(file: &File, src: &[u8], off: u64) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        file.write_all_at(src, off)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        let mut pos = 0usize;
-        while pos < src.len() {
-            let n = file.seek_write(&src[pos..], off + pos as u64)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "short write to sparse EROFS file",
-                ));
-            }
-            pos += n;
-        }
-        Ok(())
-    }
-}
-
 fn punch_sparse_hole_best_effort(file: &File, off: u64, len: u64) {
     #[cfg(target_os = "linux")]
     {
@@ -1478,17 +1432,6 @@ fn punch_sparse_hole_best_effort(file: &File, off: u64, len: u64) {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (file, off, len);
-    }
-}
-
-fn erofs_error() -> io::Error {
-    #[cfg(unix)]
-    {
-        io::Error::from_raw_os_error(libc::EROFS)
-    }
-    #[cfg(not(unix))]
-    {
-        io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "read-only disk")
     }
 }
 
