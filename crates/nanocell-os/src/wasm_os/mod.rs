@@ -88,7 +88,10 @@ use crate::wasm_os::disk::{
     BlockDevice, MemCowDisk, ReadOnlyFileDisk, open_dax_readonly_disk, open_lazy_erofs_disk,
     open_persistent_data_disk,
 };
-use crate::wasm_os::kwtty::{KwttyExecOptions, exec_subprocess};
+use crate::wasm_os::kwtty::{
+    KwttyExecOptions, WARM_SHELL_MAX_SCRIPT_BYTES, WarmShellExecOpts, WarmShellOutcome,
+    WarmShellSession, WarmShellSpawnOutcome, exec_subprocess, warm_shell_enabled_from_env,
+};
 use crate::wasm_os::mem_pressure::{
     MemoryPressureCoordinator, STAGE_HOST_CACHES, global_memory_coordinator,
 };
@@ -295,6 +298,7 @@ impl ExecQueueLock {
 struct LiveVmSlot {
     vm: Option<Arc<VmInstance>>,
     swap_disk: Option<Arc<swap_disk::HostSwapDisk>>,
+    warm_shell: Option<WarmShellSession>,
     has_persistent_disk: bool,
     shell_path: String,
     last_observed_vfs_rev: Option<i64>,
@@ -408,6 +412,7 @@ impl WasmOsSandbox {
             live: Arc::new(Mutex::new(LiveVmSlot {
                 vm: None,
                 swap_disk: None,
+                warm_shell: None,
                 has_persistent_disk: false,
                 shell_path: "/bin/sh".to_string(),
                 last_observed_vfs_rev: None,
@@ -948,17 +953,19 @@ impl WasmOsSandbox {
     /// Gracefully flush and stop the running Linux micro-VM, releasing RAM, threads, and disk locks.
     pub fn stop(&self) -> OsResult<()> {
         let _guard = self.exec_lock.lock_blocking();
-        let (vm_opt, swap_opt, has_disk) = {
+        let (vm_opt, swap_opt, warm_shell_opt, has_disk) = {
             let mut slot = lock_or_recover(&self.live);
             let vm = slot.vm.take();
             let swap = slot.swap_disk.take();
+            let warm_shell = slot.warm_shell.take();
             let had = slot.has_persistent_disk;
             slot.has_persistent_disk = false;
             slot.last_observed_vfs_rev = None;
             slot.mounted_extras.clear();
             slot.primary_mount_pending = false;
-            (vm, swap, had)
+            (vm, swap, warm_shell, had)
         };
+        drop(warm_shell_opt);
         if let Some(vm) = vm_opt {
             if has_disk && vm.is_alive() {
                 vm.sync_guest_filesystems();
@@ -1077,6 +1084,7 @@ impl WasmOsSandbox {
         let mut slot = lock_or_recover(&self.live);
         slot.vm = Some(Arc::clone(&vm));
         slot.swap_disk = None;
+        slot.warm_shell = None;
         slot.has_persistent_disk = false;
         slot.shell_path = shell_path;
         slot.last_observed_vfs_rev = rev;
@@ -1115,7 +1123,7 @@ impl WasmOsSandbox {
     }
 
     fn ensure_booted_locked(&self) -> OsResult<Arc<VmInstance>> {
-        let (dead_vm, dead_swap) = {
+        let (dead_vm, dead_swap, dead_warm_shell) = {
             let mut slot = lock_or_recover(&self.live);
             if let Some(vm) = slot.vm.as_ref() {
                 if vm.is_alive() {
@@ -1124,15 +1132,17 @@ impl WasmOsSandbox {
                 // Take the dead VM out of the lock before dropping it so readers never stall.
                 let old = slot.vm.take();
                 let old_swap = slot.swap_disk.take();
+                let old_warm = slot.warm_shell.take();
                 slot.has_persistent_disk = false;
                 slot.last_observed_vfs_rev = None;
                 slot.mounted_extras.clear();
                 slot.primary_mount_pending = false;
-                (old, old_swap)
+                (old, old_swap, old_warm)
             } else {
-                (None, None)
+                (None, None, None)
             }
         };
+        drop(dead_warm_shell);
         drop(dead_vm);
         if let Some(swap) = dead_swap {
             swap.close();
@@ -1574,6 +1584,7 @@ impl WasmOsSandbox {
         let mut slot = lock_or_recover(&self.live);
         slot.vm = Some(Arc::clone(&vm));
         slot.swap_disk = Some(active_swap_disk);
+        slot.warm_shell = None;
         slot.has_persistent_disk = has_persistent_disk;
         slot.shell_path = shell_path;
         slot.last_observed_vfs_rev = rev;
@@ -1811,12 +1822,16 @@ impl WasmOsSandbox {
             force_drop_caches: &self.force_drop_caches,
         };
 
-        // Flush guest 9P caches if Core Sandbox / host / previous host command mutated VFS,
-        // or whenever entering a per-exec PolicyVfs override.
+        // Flush guest 9P caches synchronously (`echo 3 > /proc/sys/vm/drop_caches`) if Core
+        // Sandbox / host / previous host command mutated VFS, if the VFS does not expose a
+        // revision counter (`cur_rev.is_none()`), or whenever entering a per-exec `PolicyVfs`
+        // override. Combined with keeping the warm shell parked at `/`, this makes default
+        // `cache=loose,negtimeout=5000` strictly coherent across host writes between commands.
         let cur_rev = self.current_vfs_rev();
         let force_drop_was_set = self.force_drop_caches.swap(false, Ordering::AcqRel);
         let need_drop = (!mounts_changed
             && (force_drop_was_set
+                || cur_rev.is_none()
                 || lock_or_recover(&self.live).last_observed_vfs_rev != cur_rev))
             || has_exec_vfs_override;
         if need_drop {
@@ -1905,20 +1920,21 @@ impl WasmOsSandbox {
             });
             (slot.shell_path.clone(), home_ok)
         };
+        let mut baseline_env = BTreeMap::new();
+        if home_mounted
+            && let Some(ref home) = self.home_dir
+        {
+            baseline_env.insert("HOME".to_string(), home.clone());
+        }
+        baseline_env.insert("TMPDIR".to_string(), "/tmp".to_string());
+
         let mut effective_env = req.env;
         if let Some(raw_path) = effective_env.get("PATH").cloned() {
             effective_env.insert("PATH".to_string(), ensure_unkernel_path_entries(&raw_path));
         }
-        if home_mounted
-            && let Some(ref home) = self.home_dir
-        {
-            effective_env
-                .entry("HOME".to_string())
-                .or_insert_with(|| home.clone());
+        for (k, v) in &baseline_env {
+            effective_env.entry(k.clone()).or_insert_with(|| v.clone());
         }
-        effective_env
-            .entry("TMPDIR".to_string())
-            .or_insert_with(|| "/tmp".to_string());
 
         let cwd = req.cwd.unwrap_or_else(|| self.mount_path.clone());
         let env_and_cwd_bytes = estimate_open_overhead(&effective_env, &cwd);
@@ -1959,99 +1975,194 @@ impl WasmOsSandbox {
             }
         };
 
-        let (program, args) = match req.command {
-            OsCommand::Shell(script) => {
-                let effective = wrap_non_shell_shebang_script(&script).unwrap_or(script);
-                if effective.len() > MAX_INLINE_SCRIPT_BYTES
-                    || env_and_cwd_bytes.saturating_add(effective.len() + 32)
-                        > MAX_INLINE_OPEN_PAYLOAD_BYTES
-                {
-                    let path = match stage_or_cancel(&effective, "sh")? {
-                        StageScriptOutcome::Staged(path) => path,
-                        StageScriptOutcome::TimedOut => return Ok(finish_cancelled(true, false)),
-                        StageScriptOutcome::Aborted => return Ok(finish_cancelled(false, true)),
-                    };
-                    temp_script.path = Some(path.clone());
-                    (shell_path, vec![path])
-                } else {
-                    (shell_path, vec!["-c".to_string(), effective])
+        // Persistent warm shell fast path for eligible `OsCommand::Shell` calls: eliminates
+        // per-command vsock connect + `kwtty` fork + `/bin/sh` execve while running inside an
+        // isolated `( cd <cwd> && eval ' <script>' ) </dev/null` subshell with separate stdout
+        // and stderr sentinel synchronization.
+        let warm_shell_script: Option<&str> = match &req.command {
+            OsCommand::Shell(script) => Some(script.as_str()),
+            OsCommand::ShellWithArgs { script, args } if args.is_empty() => Some(script.as_str()),
+            _ => None,
+        };
+        let warm_shell_eligible = warm_shell_script.is_some_and(|script| {
+            warm_shell_enabled_from_env()
+                && req.stdin.is_empty()
+                && !req.atomic
+                && req.cli_handler.is_none()
+                && req.on_stdout_chunk.is_none()
+                && req.on_stderr_chunk.is_none()
+                && effective_env == baseline_env
+                && !script.contains('\0')
+                && !cwd.contains('\0')
+                && script.len() <= WARM_SHELL_MAX_SCRIPT_BYTES
+                && wrap_non_shell_shebang_script(script).is_none()
+        });
+
+        let mut warm_result: Option<crate::wasm_os::kwtty::KwttyExecResult> = None;
+        if warm_shell_eligible && let Some(script) = warm_shell_script {
+            let existing = lock_or_recover(&self.live).warm_shell.take();
+            let session_opt = match existing {
+                Some(s) if s.matches(&shell_path, &baseline_env) => Some(s),
+                _ => {
+                    match WarmShellSession::spawn(
+                        vm.vsock(),
+                        &shell_path,
+                        baseline_env.clone(),
+                        exec_deadline,
+                        req.abort_flag.as_ref(),
+                    ) {
+                        Ok(WarmShellSpawnOutcome::Ready(s)) => Some(s),
+                        Ok(WarmShellSpawnOutcome::TimedOut) => {
+                            return Ok(finish_cancelled(true, false));
+                        }
+                        Ok(WarmShellSpawnOutcome::Aborted) => {
+                            return Ok(finish_cancelled(false, true));
+                        }
+                        Err(_) => None,
+                    }
+                }
+            };
+
+            if let Some(mut session) = session_opt {
+                let remaining_ms = match exec_deadline {
+                    Some(dl) => match remaining_ms_clamped(Some(dl), u64::MAX) {
+                        Some(ms) => Some(ms),
+                        None => {
+                            lock_or_recover(&self.live).warm_shell = Some(session);
+                            return Ok(finish_cancelled(true, false));
+                        }
+                    },
+                    None => None,
+                };
+                match session.exec(
+                    script,
+                    &cwd,
+                    WarmShellExecOpts {
+                        timeout_ms: remaining_ms,
+                        max_output_bytes: req.max_output_bytes,
+                        capture_output: req.capture_output,
+                        abort_flag: req.abort_flag.as_ref(),
+                    },
+                ) {
+                    WarmShellOutcome::Completed(res) => {
+                        lock_or_recover(&self.live).warm_shell = Some(session);
+                        warm_result = Some(res);
+                    }
+                    WarmShellOutcome::CwdFailed => {
+                        // Keep the healthy warm shell and fall back to fresh `exec_subprocess`
+                        // so missing/invalid `cwd` returns the exact `kwtty: chdir` error.
+                        lock_or_recover(&self.live).warm_shell = Some(session);
+                    }
+                    WarmShellOutcome::Broken(res) => {
+                        // Session timed out, was aborted, or exited; drop it so next call respawns.
+                        drop(session);
+                        warm_result = Some(res);
+                    }
+                    WarmShellOutcome::TransportErr => {
+                        // Drop broken session and transparently fall back to fresh `exec_subprocess`.
+                        drop(session);
+                    }
                 }
             }
-            OsCommand::ShellWithArgs { script, args: pos_args } => {
-                let effective = wrap_non_shell_shebang_script(&script).unwrap_or(script);
-                let shell_name = shell_path.rsplit('/').next().unwrap_or("sh").to_string();
-                let pos_bytes: usize = pos_args.iter().map(|a| a.len() + 4).sum();
-                if effective.len() > MAX_INLINE_SCRIPT_BYTES
-                    || env_and_cwd_bytes
-                        .saturating_add(effective.len() + pos_bytes + 32)
-                        > MAX_INLINE_OPEN_PAYLOAD_BYTES
-                {
-                    let path = match stage_or_cancel(&effective, "sh")? {
-                        StageScriptOutcome::Staged(path) => path,
-                        StageScriptOutcome::TimedOut => return Ok(finish_cancelled(true, false)),
-                        StageScriptOutcome::Aborted => return Ok(finish_cancelled(false, true)),
-                    };
-                    temp_script.path = Some(path.clone());
-                    (shell_path, build_staged_dash_c_args(shell_name, path, pos_args))
-                } else if pos_args.is_empty() {
-                    (shell_path, vec!["-c".to_string(), effective])
-                } else {
-                    let mut run_args = Vec::with_capacity(3 + pos_args.len());
-                    run_args.push("-c".to_string());
-                    run_args.push(effective);
-                    run_args.push(shell_name);
-                    run_args.extend(pos_args);
-                    (shell_path, run_args)
-                }
-            }
-            OsCommand::Argv(mut argv) => {
-                let prog = argv.remove(0);
-                let total_args_bytes: usize =
-                    prog.len() + argv.iter().map(|a| a.len() + 4).sum::<usize>();
-                if let Some(plan) =
-                    detect_stageable_argv(&prog, &argv, env_and_cwd_bytes, total_args_bytes)
-                {
-                    let path = match stage_or_cancel(&argv[plan.script_idx()], plan.ext())? {
-                        StageScriptOutcome::Staged(path) => path,
-                        StageScriptOutcome::TimedOut => return Ok(finish_cancelled(true, false)),
-                        StageScriptOutcome::Aborted => return Ok(finish_cancelled(false, true)),
-                    };
-                    temp_script.path = Some(path.clone());
-                    let staged_args = apply_staged_argv_plan(plan, &prog, argv, path);
-                    (prog, staged_args)
-                } else {
-                    (prog, argv)
-                }
-            }
-        };
+        }
 
-        let remaining_exec_timeout_ms = match exec_deadline {
-            Some(dl) => match remaining_ms_clamped(Some(dl), u64::MAX) {
-                Some(ms) => Some(ms),
-                None => {
-                    drop(temp_script);
-                    return Ok(finish_cancelled(true, false));
+        let run_res = if let Some(res) = warm_result {
+            Ok(res)
+        } else {
+            let (program, args) = match req.command {
+                OsCommand::Shell(script) => {
+                    let effective = wrap_non_shell_shebang_script(&script).unwrap_or(script);
+                    if effective.len() > MAX_INLINE_SCRIPT_BYTES
+                        || env_and_cwd_bytes.saturating_add(effective.len() + 32)
+                            > MAX_INLINE_OPEN_PAYLOAD_BYTES
+                    {
+                        let path = match stage_or_cancel(&effective, "sh")? {
+                            StageScriptOutcome::Staged(path) => path,
+                            StageScriptOutcome::TimedOut => return Ok(finish_cancelled(true, false)),
+                            StageScriptOutcome::Aborted => return Ok(finish_cancelled(false, true)),
+                        };
+                        temp_script.path = Some(path.clone());
+                        (shell_path, vec![path])
+                    } else {
+                        (shell_path, vec!["-c".to_string(), effective])
+                    }
                 }
-            },
-            None => None,
-        };
+                OsCommand::ShellWithArgs { script, args: pos_args } => {
+                    let effective = wrap_non_shell_shebang_script(&script).unwrap_or(script);
+                    let shell_name = shell_path.rsplit('/').next().unwrap_or("sh").to_string();
+                    let pos_bytes: usize = pos_args.iter().map(|a| a.len() + 4).sum();
+                    if effective.len() > MAX_INLINE_SCRIPT_BYTES
+                        || env_and_cwd_bytes
+                            .saturating_add(effective.len() + pos_bytes + 32)
+                            > MAX_INLINE_OPEN_PAYLOAD_BYTES
+                    {
+                        let path = match stage_or_cancel(&effective, "sh")? {
+                            StageScriptOutcome::Staged(path) => path,
+                            StageScriptOutcome::TimedOut => return Ok(finish_cancelled(true, false)),
+                            StageScriptOutcome::Aborted => return Ok(finish_cancelled(false, true)),
+                        };
+                        temp_script.path = Some(path.clone());
+                        (shell_path, build_staged_dash_c_args(shell_name, path, pos_args))
+                    } else if pos_args.is_empty() {
+                        (shell_path, vec!["-c".to_string(), effective])
+                    } else {
+                        let mut run_args = Vec::with_capacity(3 + pos_args.len());
+                        run_args.push("-c".to_string());
+                        run_args.push(effective);
+                        run_args.push(shell_name);
+                        run_args.extend(pos_args);
+                        (shell_path, run_args)
+                    }
+                }
+                OsCommand::Argv(mut argv) => {
+                    let prog = argv.remove(0);
+                    let total_args_bytes: usize =
+                        prog.len() + argv.iter().map(|a| a.len() + 4).sum::<usize>();
+                    if let Some(plan) =
+                        detect_stageable_argv(&prog, &argv, env_and_cwd_bytes, total_args_bytes)
+                    {
+                        let path = match stage_or_cancel(&argv[plan.script_idx()], plan.ext())? {
+                            StageScriptOutcome::Staged(path) => path,
+                            StageScriptOutcome::TimedOut => return Ok(finish_cancelled(true, false)),
+                            StageScriptOutcome::Aborted => return Ok(finish_cancelled(false, true)),
+                        };
+                        temp_script.path = Some(path.clone());
+                        let staged_args = apply_staged_argv_plan(plan, &prog, argv, path);
+                        (prog, staged_args)
+                    } else {
+                        (prog, argv)
+                    }
+                }
+            };
 
-        let kw_opts = KwttyExecOptions {
-            program,
-            args,
-            cwd: Some(cwd),
-            user: None,
-            env: effective_env,
-            stdin: (!req.stdin.is_empty()).then_some(req.stdin),
-            timeout_ms: remaining_exec_timeout_ms,
-            max_output_bytes: req.max_output_bytes,
-            capture_output: req.capture_output,
-            abort_flag: req.abort_flag,
-            on_stdout_chunk: req.on_stdout_chunk,
-            on_stderr_chunk: req.on_stderr_chunk,
-        };
+            let remaining_exec_timeout_ms = match exec_deadline {
+                Some(dl) => match remaining_ms_clamped(Some(dl), u64::MAX) {
+                    Some(ms) => Some(ms),
+                    None => {
+                        drop(temp_script);
+                        return Ok(finish_cancelled(true, false));
+                    }
+                },
+                None => None,
+            };
 
-        let run_res = exec_subprocess(vm.vsock(), &kw_opts);
+            let kw_opts = KwttyExecOptions {
+                program,
+                args,
+                cwd: Some(cwd),
+                user: None,
+                env: effective_env,
+                stdin: (!req.stdin.is_empty()).then_some(req.stdin),
+                timeout_ms: remaining_exec_timeout_ms,
+                max_output_bytes: req.max_output_bytes,
+                capture_output: req.capture_output,
+                abort_flag: req.abort_flag,
+                on_stdout_chunk: req.on_stdout_chunk,
+                on_stderr_chunk: req.on_stderr_chunk,
+            };
+
+            exec_subprocess(vm.vsock(), &kw_opts)
+        };
         drop(temp_script);
 
         // Zero-lock `< 5 ns` check (rate-limited to `min_refresh_interval`) that automatically
@@ -2891,3 +3002,253 @@ fn write_guest_temp_script(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod p9_loose_and_warm_shell_tests {
+    use super::*;
+    use nanocell_common::new_shared_vfs;
+    use nanocell_vfs::{MemoryVfs, MkdirOptions, Vfs, WriteFileOptions};
+
+    fn discover_test_bundle() -> Option<PathBuf> {
+        if let Ok(p) = std::env::var("UNKERNEL_BUNDLE_PATH") {
+            let pb = PathBuf::from(p);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "../../packages/runtime-wasm-os/node_modules/@nanocell/unkernel/dist/unkernel.wasm",
+            "../../../unkernel/vendor/build/bundle/unkernel.wasm",
+            "../../../unkernel/js/unkernel.wasm",
+        ] {
+            let pb = manifest.join(rel);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+        None
+    }
+
+    fn req_shell(cmd: &str) -> OsExecRequest {
+        OsExecRequest {
+            command: OsCommand::Shell(cmd.to_string()),
+            cwd: Some("/work".to_string()),
+            env: BTreeMap::new(),
+            stdin: Vec::new(),
+            timeout_ms: Some(15_000),
+            max_output_bytes: 1024 * 1024,
+            capture_output: true,
+            atomic: false,
+            rollback_on_non_zero_exit: false,
+            fs_policy: crate::OsFsPolicy::default(),
+            network_policy: Arc::new(NetworkPolicy::default()),
+            abort_flag: None,
+            on_stdout_chunk: None,
+            on_stderr_chunk: None,
+            cli_handler: None,
+            cli_commands: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn live_p9_cache_loose_host_write_coherence_and_warm_shell_isolation() {
+        let Some(bundle_path) = discover_test_bundle() else {
+            return;
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let mut mem = MemoryVfs::new();
+        mem.mkdir("/work", MkdirOptions { recursive: true, mode: None })
+            .unwrap();
+        mem.write_file("/work/x.txt", b"v1", WriteFileOptions::default())
+            .unwrap();
+        let vfs = new_shared_vfs(Box::new(mem));
+
+        let sb = WasmOsSandbox::new(WasmOsSandboxParams {
+            config: WasmOsConfig {
+                distro: Some("busybox".to_string()),
+                memory_mib: Some(128),
+                cpus: Some(1),
+                jit: true,
+                network: false,
+                offline: true,
+                bundle_path: Some(bundle_path),
+                distro_cache_dir: Some(cache_dir.path().to_path_buf()),
+                ..WasmOsConfig::default()
+            },
+            mount_path: "/work".to_string(),
+            vfs_base_prefix: "/work".to_string(),
+            home_dir: None,
+            extra_mounts: Vec::new(),
+            default_vfs: Arc::clone(&vfs),
+            default_network_policy: Arc::new(NetworkPolicy::default()),
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            data_dir: None,
+            runtime_handle: rt.handle().clone(),
+        })
+        .unwrap();
+
+        // 1. Verify default 9P mount uses `cache=loose` (`cache=0xf`) + `negtimeout=5000`.
+        let mnt = sb.exec(req_shell("mount | grep ' /work '"), None).unwrap();
+        assert_eq!(mnt.exit_code, 0);
+        let mnt_str = String::from_utf8_lossy(&mnt.stdout_bytes);
+        assert!(
+            mnt_str.contains("cache=0xf") && mnt_str.contains("negtimeout=5000"),
+            "expected default 9P mount to use cache=loose (0xf) + negtimeout=5000, got: {mnt_str}"
+        );
+
+        // 2. Host-write coherence under `cache=loose`: same-length overwrite + longer overwrite.
+        let r1 = sb.exec(req_shell("cat /work/x.txt"), None).unwrap();
+        assert_eq!(r1.stdout_bytes, b"v1");
+
+        vfs.lock()
+            .unwrap()
+            .write_file("/work/x.txt", b"v2", WriteFileOptions::default())
+            .unwrap();
+        let r2 = sb.exec(req_shell("cat /work/x.txt"), None).unwrap();
+        assert_eq!(
+            r2.stdout_bytes, b"v2",
+            "host same-length overwrite between commands MUST NOT return stale cached data"
+        );
+
+        vfs.lock()
+            .unwrap()
+            .write_file(
+                "/work/x.txt",
+                b"version-three-longer-payload",
+                WriteFileOptions::default(),
+            )
+            .unwrap();
+        let r3 = sb.exec(req_shell("cat /work/x.txt"), None).unwrap();
+        assert_eq!(r3.stdout_bytes, b"version-three-longer-payload");
+
+        // 3. Negative dentry invalidation under `negtimeout=5000`.
+        let r_enoent = sb.exec(req_shell("[ -e /work/ghost.txt ]"), None).unwrap();
+        assert_eq!(r_enoent.exit_code, 1);
+
+        vfs.lock()
+            .unwrap()
+            .write_file("/work/ghost.txt", b"appeared", WriteFileOptions::default())
+            .unwrap();
+        let r_appeared = sb.exec(req_shell("cat /work/ghost.txt"), None).unwrap();
+        assert_eq!(r_appeared.exit_code, 0);
+        assert_eq!(
+            r_appeared.stdout_bytes, b"appeared",
+            "host file creation MUST invalidate cached negative dentry immediately"
+        );
+
+        // 4. Host delete invalidation.
+        vfs.lock()
+            .unwrap()
+            .unlink("/work/ghost.txt")
+            .unwrap();
+        let r_deleted = sb.exec(req_shell("[ -e /work/ghost.txt ]"), None).unwrap();
+        assert_eq!(
+            r_deleted.exit_code, 1,
+            "host deletion MUST invalidate cached positive dentry immediately"
+        );
+
+        // 5. Guest writeback visibility to host immediately on `exec()` return (small + 256 KiB).
+        let r_write = sb
+            .exec(
+                req_shell(
+                    "printf 'from-guest' > /work/g_small.txt && \
+                     dd if=/dev/zero of=/work/g_big.bin bs=65536 count=4 2>/dev/null",
+                ),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r_write.exit_code, 0);
+        {
+            let mut g = vfs.lock().unwrap();
+            assert_eq!(g.read_file("/work/g_small.txt").unwrap(), b"from-guest");
+            assert_eq!(g.read_file("/work/g_big.bin").unwrap().len(), 256 * 1024);
+        }
+
+        // 6. Warm shell: exit codes, stdout/stderr separation, no trailing-newline corruption.
+        let r_sep = sb
+            .exec(
+                req_shell("printf 'out-no-nl'; printf 'err-no-nl' >&2; exit 42"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r_sep.exit_code, 42);
+        assert_eq!(r_sep.stdout_bytes, b"out-no-nl");
+        assert_eq!(r_sep.stderr_bytes, b"err-no-nl");
+
+        let r_inter = sb
+            .exec(
+                req_shell("echo err1 >&2; echo out1; echo err2 >&2; echo out2"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r_inter.exit_code, 0);
+        assert_eq!(r_inter.stdout_bytes, b"out1\nout2\n");
+        assert_eq!(r_inter.stderr_bytes, b"err1\nerr2\n");
+
+        // 7. Warm shell isolation: `cd`, `exit 7`, `set -e`, vars, `umask` never leak.
+        let r_mut = sb
+            .exec(
+                req_shell("cd /tmp; LEAK_VAR=secret; set -e; umask 077; exit 7"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r_mut.exit_code, 7);
+
+        let r_clean = sb
+            .exec(
+                req_shell("pwd; echo \"v=${LEAK_VAR:-clean}\"; false; echo survived"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r_clean.exit_code, 0);
+        assert_eq!(r_clean.stdout_bytes, b"/work\nv=clean\nsurvived\n");
+
+        // 8. Syntax error inside user script must not desynchronize or break warm shell.
+        let r_syn = sb.exec(req_shell("echo 'unterminated"), None).unwrap();
+        assert_ne!(r_syn.exit_code, 0);
+        assert!(!r_syn.stderr_bytes.is_empty());
+        let r_after_syn = sb.exec(req_shell("echo after-syntax-err"), None).unwrap();
+        assert_eq!(r_after_syn.exit_code, 0);
+        assert_eq!(r_after_syn.stdout_bytes, b"after-syntax-err\n");
+
+        // 9. Custom cwd + invalid cwd fallback + custom env fallback.
+        let mut r_tmp = req_shell("pwd");
+        r_tmp.cwd = Some("/tmp".to_string());
+        assert_eq!(sb.exec(r_tmp, None).unwrap().stdout_bytes, b"/tmp\n");
+
+        let mut r_bad_cwd = req_shell("pwd");
+        r_bad_cwd.cwd = Some("/no_such_dir_xyz".to_string());
+        assert!(sb.exec(r_bad_cwd, None).is_err());
+
+        let mut r_env = req_shell("echo \"$MY_CUSTOM_ENV\"");
+        r_env
+            .env
+            .insert("MY_CUSTOM_ENV".to_string(), "hello-env".to_string());
+        assert_eq!(sb.exec(r_env, None).unwrap().stdout_bytes, b"hello-env\n");
+        assert_eq!(
+            sb.exec(req_shell("echo \"${MY_CUSTOM_ENV:-unset}\""), None)
+                .unwrap()
+                .stdout_bytes,
+            b"unset\n"
+        );
+
+        // 10. Timeout kills warm shell & transparently respawns on next command.
+        let mut r_to = req_shell("sleep 10");
+        r_to.timeout_ms = Some(200);
+        let to_out = sb.exec(r_to, None).unwrap();
+        assert!(to_out.timed_out);
+        assert_eq!(to_out.exit_code, 124);
+
+        let r_respawn = sb.exec(req_shell("echo respawned && pwd"), None).unwrap();
+        assert_eq!(r_respawn.exit_code, 0);
+        assert_eq!(r_respawn.stdout_bytes, b"respawned\n/work\n");
+
+        sb.stop().unwrap();
+    }
+}

@@ -175,22 +175,28 @@ const EROFS_SUPER_MAGIC_V1: [u8; 4] = 0xE0F5_E1E2u32.to_le_bytes();
 const KWBOX_9P_MOUNT_OPTS_ORIG: &[u8] =
     b"trans=fd,rfdno=%d,wfdno=%d,version=9p2000.L,aname=%s,cache=readahead,metatimeout=1000,noxattr,access=client,msize=131072\0";
 
-/// Default guest 9P mount options override for shared RW mounts: raises `msize` from 128 KiB
-/// to 512 KiB and `metatimeout` from 1 s to 5 s (exact 120 bytes, matching `KWBOX_9P_MOUNT_OPTS_ORIG`).
+/// Shared/strict guest 9P mount options override (`NANOCELL_OS_9P_CACHE=readahead|shared|0|false`):
+/// raises `msize` from 128 KiB to 512 KiB and `metatimeout` from 1 s to 5 s (exact 120 bytes,
+/// matching `KWBOX_9P_MOUNT_OPTS_ORIG`).
 const KWBOX_9P_MOUNT_OPTS_512K: &str = "trans=fd,rfdno=%d,wfdno=%d,version=9p2000.L,aname=%s,cache=readahead,metatimeout=5000,noxattr,access=client,msize=524288";
 
-/// Opt-in guest 9P mount options for guest-exclusive or read-only mounts: enables writeback
-/// page-cache coalescing (`cache=loose`) and 5 s negative-dentry caching (`negtimeout=5000`)
-/// at 512 KiB `msize` (115 bytes <= 120-byte slot; trailing bytes NUL-padded in place).
+/// Default guest 9P mount options for VM-exclusive VFS mounts (coherence with host-side VFS
+/// mutations is enforced synchronously by `WasmOsSandbox::exec()` via `vfs_rev` tracking +
+/// `vm.drop_guest_caches()`): enables page-cache & writeback coalescing (`cache=loose`) and
+/// 5 s negative-dentry caching (`negtimeout=5000`) at 512 KiB `msize` (115 bytes <= 120-byte
+/// slot; trailing bytes NUL-padded in place).
 const KWBOX_9P_MOUNT_OPTS_LOOSE: &str = "trans=fd,rfdno=%d,wfdno=%d,version=9p2000.L,aname=%s,cache=loose,negtimeout=5000,noxattr,access=client,msize=524288";
 
 fn select_9p_mount_opts(cache_mode: Option<&str>) -> &'static str {
     let Some(raw) = cache_mode else {
-        return KWBOX_9P_MOUNT_OPTS_512K;
+        return KWBOX_9P_MOUNT_OPTS_LOOSE;
     };
     match raw.trim().to_ascii_lowercase().as_str() {
-        "loose" | "exclusive" | "ro" | "1" | "true" => KWBOX_9P_MOUNT_OPTS_LOOSE,
-        _ => KWBOX_9P_MOUNT_OPTS_512K,
+        "readahead" | "shared" | "strict" | "0" | "false" | "off" | "no" => {
+            KWBOX_9P_MOUNT_OPTS_512K
+        }
+        "loose" | "exclusive" | "ro" | "1" | "true" | "on" | "yes" => KWBOX_9P_MOUNT_OPTS_LOOSE,
+        _ => KWBOX_9P_MOUNT_OPTS_LOOSE,
     }
 }
 
