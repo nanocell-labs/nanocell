@@ -989,6 +989,8 @@ mod host_ext;
 mod wave18_aot;
 #[allow(unused_imports)]
 pub(crate) use host_ext::HostExtStatsSnapshot;
+#[cfg(test)]
+pub(crate) use wave18_aot::wave18_intrinsic_test_harness;
 #[allow(unused_imports)]
 use host_ext::*;
 #[allow(unused_imports)]
@@ -3062,6 +3064,26 @@ impl VmInstance {
                 .state
                 .elf_buildid
                 .aot_live_bailouts
+                .load(Ordering::Relaxed),
+            intrinsic_slots_installed: self
+                .state
+                .elf_buildid
+                .intrinsic_slots_installed
+                .load(Ordering::Relaxed),
+            intrinsic_calls: self
+                .state
+                .elf_buildid
+                .intrinsic_calls
+                .load(Ordering::Relaxed),
+            intrinsic_returns: self
+                .state
+                .elf_buildid
+                .intrinsic_returns
+                .load(Ordering::Relaxed),
+            intrinsic_bailouts: self
+                .state
+                .elf_buildid
+                .intrinsic_bailouts
                 .load(Ordering::Relaxed),
             elf_active_mappings: self.state.elf_buildid.active_mapping_count(),
             elf_last_map_event: lock_or_recover(&self.state.elf_buildid.last_map_event).clone(),

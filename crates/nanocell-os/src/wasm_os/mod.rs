@@ -29,6 +29,9 @@ pub(crate) mod fs9p;
 pub use crate::wasm_os::fs9p::P9ProfileSnapshot;
 pub(crate) mod hw_mmu;
 #[allow(dead_code)]
+pub(crate) mod intrinsics;
+pub use crate::wasm_os::intrinsics::ENV_NATIVE_INTRINSICS;
+#[allow(dead_code)]
 pub(crate) mod io_ring;
 pub(crate) mod jit;
 pub(crate) mod kernel_wait;
