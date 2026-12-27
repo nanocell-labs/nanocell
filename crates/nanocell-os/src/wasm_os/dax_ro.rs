@@ -89,6 +89,30 @@ pub const MAX_REGISTERED_FILES: usize = 4096;
 /// slot selection instead of explicit guest slot placement.
 pub const DAX_SLOT_AUTO: u32 = u32::MAX;
 
+/// Environment variable controlling zero-copy DAX attachment for local read-only EROFS
+/// distro images (`1`/default = enabled; `0`/`false`/`off`/`no` = opt out).
+pub const ENV_DAX_EROFS: &str = "NANOCELL_OS_DAX_EROFS";
+
+/// Parse an explicit `NANOCELL_OS_DAX_EROFS` value (`None` / default = `true`;
+/// `"0" | "false" | "off" | "no"` = `false`).
+#[inline]
+pub fn dax_erofs_enabled_with_value(raw: Option<&str>) -> bool {
+    let Some(val) = raw else {
+        return true;
+    };
+    !matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Returns `true` when zero-copy DAX attachment for local read-only EROFS images is enabled
+/// (default `true`; opt out via `NANOCELL_OS_DAX_EROFS=0`).
+#[inline]
+pub fn dax_erofs_enabled_from_env() -> bool {
+    dax_erofs_enabled_with_value(std::env::var(ENV_DAX_EROFS).ok().as_deref())
+}
+
 /// Opaque non-zero identifier for a read-only host file registered with [`DaxWindowManager`].
 pub type DaxFileId = u32;
 
@@ -841,6 +865,30 @@ impl DaxWindowManager {
     pub fn register_path(&self, path: impl AsRef<Path>) -> Result<DaxFileId, DaxError> {
         let file = File::open(path.as_ref())?;
         self.register_file(Arc::new(file))
+    }
+
+    /// Register a deduplicated shared read-only [`DaxFileHandle`] directly without re-opening
+    /// the host file descriptor.
+    pub fn register_shared_handle(&self, handle: &DaxFileHandle) -> Result<DaxFileId, DaxError> {
+        self.register_file(Arc::clone(handle.file()))
+    }
+
+    /// Returns `true` if `file` is a non-empty regular file whose size fits within host
+    /// `mmap` offset limits (safe pre-flight check before attaching a disk into `VmDaxState`).
+    pub fn is_mappable_file(file: &File) -> bool {
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            if libc::off_t::try_from(meta.len()).is_err() {
+                return false;
+            }
+        }
+        true
     }
 
     /// Register an already-opened read-only host regular [`File`] and return its [`DaxFileId`].
@@ -2009,6 +2057,61 @@ mod tests {
         assert!(Arc::ptr_eq(&h1, &h2));
         assert!(Arc::ptr_eq(h1.file(), h2.file()));
         assert_eq!(h1.len(), data.len() as u64);
+        assert!(DaxWindowManager::is_mappable_file(h1.file()));
+    }
+
+    #[test]
+    fn dax_erofs_env_toggle_and_multi_vm_shared_handle_registration() {
+        assert!(dax_erofs_enabled_with_value(None));
+        assert!(dax_erofs_enabled_with_value(Some("1")));
+        assert!(dax_erofs_enabled_with_value(Some("true")));
+        assert!(dax_erofs_enabled_with_value(Some("on")));
+        assert!(!dax_erofs_enabled_with_value(Some("0")));
+        assert!(!dax_erofs_enabled_with_value(Some("false")));
+        assert!(!dax_erofs_enabled_with_value(Some("OFF")));
+        assert!(!dax_erofs_enabled_with_value(Some("no")));
+
+        // Empty file is not DAX-mappable (safe fallback).
+        let tf_empty = TempFileGuard::new("empty_erofs", &[]);
+        let empty_handle = DaxFileHandle::open_shared(&tf_empty.path).unwrap();
+        assert!(!DaxWindowManager::is_mappable_file(empty_handle.file()));
+
+        // Multi-VM shared handle registration across 3 concurrent VMs.
+        let slot_bytes = os_page_size().max(64 * 1024);
+        let cfg = DaxConfig::new(slot_bytes * 2, slot_bytes).unwrap();
+        let data = make_pattern(slot_bytes * 2, 0x42);
+        let tf = TempFileGuard::new("multi_vm_erofs", &data);
+
+        let h1 = DaxFileHandle::open_shared(&tf.path).unwrap();
+        let h2 = DaxFileHandle::open_shared(&tf.path).unwrap();
+        let h3 = DaxFileHandle::open_shared(&tf.path).unwrap();
+        assert!(Arc::ptr_eq(&h1, &h2));
+        assert!(Arc::ptr_eq(&h2, &h3));
+
+        let vms: Vec<DaxWindowManager> = (0..3)
+            .map(|_| DaxWindowManager::new_owned(cfg).unwrap())
+            .collect();
+        let fids: Vec<DaxFileId> = vms
+            .iter()
+            .zip([&h1, &h2, &h3])
+            .map(|(vm, h)| vm.register_shared_handle(h).unwrap())
+            .collect();
+
+        for (vm, &fid) in vms.iter().zip(&fids) {
+            let p0 = vm.map_and_pin(fid, 0, slot_bytes).unwrap();
+            let p1 = vm.map_and_pin(fid, slot_bytes as u64, slot_bytes).unwrap();
+            assert_eq!(p0.as_slice(), &data[..slot_bytes]);
+            assert_eq!(p1.as_slice(), &data[slot_bytes..]);
+            // Out-of-bounds offset and unaligned offset are rejected cleanly.
+            assert!(matches!(
+                vm.map_or_get(fid, 128, 4096),
+                Err(DaxError::UnalignedAddress { .. })
+            ));
+            assert!(matches!(
+                vm.map_or_get(fid, (slot_bytes * 2) as u64, 4096),
+                Err(DaxError::OutOfBounds { .. })
+            ));
+        }
     }
 
     #[cfg(any(
@@ -2212,6 +2315,58 @@ mod tests {
                     let _ = core::ptr::read_volatile(stale_page_ptr);
                 }
             });
+        }
+
+        #[test]
+        fn borrowed_aperture_survives_snapshot_restore_drop_and_reattach_cycle() {
+            let slot_bytes = os_page_size().max(64 * 1024);
+            let aperture_bytes = slot_bytes * 2;
+            let cfg = DaxConfig::new(aperture_bytes, slot_bytes).unwrap();
+            let borrowed_base = os::reserve_aperture(aperture_bytes).unwrap();
+            let guest_base = 0x2000_0000u64;
+
+            let data = make_pattern(slot_bytes * 2, 0xE1);
+            let tf = TempFileGuard::new("snap_restore_dax", &data);
+            let shared_handle = DaxFileHandle::open_shared(&tf.path).unwrap();
+
+            // Cycle 1: attach borrowed aperture, register shared EROFS handle, map slot 0.
+            {
+                let mgr = unsafe {
+                    DaxWindowManager::attach_borrowed(borrowed_base, guest_base, cfg).unwrap()
+                };
+                let fid = mgr.register_shared_handle(&shared_handle).unwrap();
+                let pin = mgr.map_and_pin(fid, 0, slot_bytes).unwrap();
+                assert_eq!(pin.as_slice(), &data[..slot_bytes]);
+            }
+
+            // Snapshot restore dropped Cycle 1's manager: slot 0 MUST be `PROT_NONE`.
+            assert_hardware_trap(|| {
+                unsafe {
+                    let _ = core::ptr::read_volatile(borrowed_base);
+                }
+            });
+
+            // Cycle 2: re-attach on the exact same borrowed reservation (simulating post-restore
+            // guest re-bind), remap slot 1, verify bytes + hardware RO write trap.
+            {
+                let mgr = unsafe {
+                    DaxWindowManager::attach_borrowed(borrowed_base, guest_base, cfg).unwrap()
+                };
+                let fid = mgr.register_shared_handle(&shared_handle).unwrap();
+                let pin = mgr.map_and_pin(fid, slot_bytes as u64, slot_bytes).unwrap();
+                assert_eq!(pin.as_slice(), &data[slot_bytes..]);
+                let ro_ptr = pin.as_ptr().cast_mut();
+                assert_hardware_trap(|| {
+                    unsafe {
+                        core::ptr::write_volatile(ro_ptr, 0xAA);
+                    }
+                });
+            }
+
+            // Clean final release.
+            unsafe {
+                os::release_aperture(borrowed_base, aperture_bytes);
+            }
         }
     }
 }
