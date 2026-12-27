@@ -2892,3 +2892,150 @@ fn kernel_variant_selection_urls_digests_and_cache_isolation() {
         assert!(ver_dir4.join("alpine.erofs").is_file());
         assert_eq!(sb_stats.full_get_requests.load(Ordering::Relaxed), 1);
     }
+
+#[test]
+fn reclaim_host_allocator_arenas_is_safe_and_inproc_rayon_cap_bounds_threads() {
+    // 1. Allocate and drop a transient buffer, then invoke `reclaim_host_allocator_arenas()`
+    //    directly to verify zero crash/panic across macOS/Linux/Windows/musl.
+    let transient = vec![0xA5u8; 4 << 20];
+    assert_eq!(transient[0], 0xA5);
+    drop(transient);
+    reclaim_host_allocator_arenas();
+
+    // 2. High-RAM hosts (> 4 GiB) cap in-process cold-compile Rayon threads to `<= 4`.
+    assert_eq!(
+        select_inproc_rayon_threads(Some(16 << 30), None, 10),
+        INPROC_AOT_MAX_RAYON_THREADS
+    );
+    assert_eq!(
+        select_inproc_rayon_threads(Some(64 << 30), None, 32),
+        INPROC_AOT_MAX_RAYON_THREADS
+    );
+    assert_eq!(select_inproc_rayon_threads(Some(16 << 30), None, 2), 2);
+    assert_eq!(select_inproc_rayon_threads(Some(16 << 30), None, 1), 1);
+
+    // 3. Moderate-RAM hosts (<= 4 GiB) cap in-process Rayon threads to `<= 2`.
+    assert_eq!(
+        select_inproc_rayon_threads(Some(4 << 30), None, 16),
+        INPROC_AOT_MODERATE_RAM_RAYON_THREADS
+    );
+    assert_eq!(
+        select_inproc_rayon_threads(Some(3 << 30), None, 8),
+        INPROC_AOT_MODERATE_RAM_RAYON_THREADS
+    );
+
+    // 4. Explicit `RAYON_NUM_THREADS` overrides the default cap (bounded by host CPU count).
+    assert_eq!(select_inproc_rayon_threads(Some(16 << 30), Some("8"), 10), 8);
+    assert_eq!(select_inproc_rayon_threads(Some(16 << 30), Some("1"), 10), 1);
+    assert_eq!(select_inproc_rayon_threads(Some(16 << 30), Some("64"), 10), 10);
+
+    // 5. In-process Parallel cold compile using the dedicated short-lived bounded Rayon pool
+    //    produces a valid `.cwasm` deserializable by `shared_engine()`.
+    let shared = crate::wasm_os::vm::shared_engine().unwrap();
+    let wasm = build_test_adder_wasm(64);
+    let dir = tempfile::tempdir().unwrap();
+    ensure_private_cache_dir(dir.path()).unwrap();
+    let dest = dir.path().join("inproc-bounded-parallel.cwasm");
+    let opts = CwasmCompileOptions {
+        mode: AotCompileMode::Parallel,
+        kernel_opt_level: OptLevel::Speed,
+        helper_bin: None,
+        avail_mem_bytes: Some(16 << 30),
+        allow_inproc_under_tight_ram: false,
+    };
+    let module =
+        load_or_compile_cwasm(&shared, &dest, None, &opts, || Ok(wasm.clone())).unwrap();
+    assert_eq!(run_test_adder(&shared, &module, 18, 24), 42);
+    assert_eq!(
+        Engine::detect_precompiled_file(&dest).unwrap(),
+        Some(Precompiled::Module)
+    );
+}
+
+#[test]
+fn subprocess_preference_on_high_ram_and_aot_inproc_override() {
+    let fake_helper = PathBuf::from("/opt/nanocell/bin/nanocell_cwasm_precompile");
+
+    // 1. On high-RAM hosts (16 GiB / 64 GiB), discovered helper binary is STILL preferred
+    //    with `AotCompileMode::Parallel` so OS process exit reclaims 100% of Cranelift arenas.
+    let high_ram = CwasmCompileOptions::from_parts(
+        Some(16 << 30),
+        None,
+        None,
+        None,
+        None,
+        Some(fake_helper.clone()),
+    );
+    assert_eq!(high_ram.mode, AotCompileMode::Parallel);
+    assert_eq!(high_ram.kernel_opt_level, OptLevel::Speed);
+    assert_eq!(high_ram.helper_bin.as_deref(), Some(fake_helper.as_path()));
+    assert!(!high_ram.allow_inproc_under_tight_ram);
+
+    // 2. Explicit `NANOCELL_OS_AOT_INPROC=1` disables subprocess helper and opts into in-process.
+    for truthy in ["1", "true", "YES", "on"] {
+        let forced = CwasmCompileOptions::from_parts(
+            Some(16 << 30),
+            None,
+            None,
+            Some(truthy),
+            None,
+            Some(fake_helper.clone()),
+        );
+        assert_eq!(forced.mode, AotCompileMode::Parallel);
+        assert!(
+            forced.helper_bin.is_none(),
+            "NANOCELL_OS_AOT_INPROC={truthy} must disable subprocess helper"
+        );
+        assert!(forced.allow_inproc_under_tight_ram);
+    }
+
+    // 3. `NANOCELL_OS_AOT_INPROC=0` preserves subprocess preference.
+    let subproc_kept = CwasmCompileOptions::from_parts(
+        Some(16 << 30),
+        None,
+        None,
+        Some("0"),
+        None,
+        Some(fake_helper.clone()),
+    );
+    assert_eq!(
+        subproc_kept.helper_bin.as_deref(),
+        Some(fake_helper.as_path())
+    );
+    assert!(!subproc_kept.allow_inproc_under_tight_ram);
+
+    // 4. Legacy `NANOCELL_OS_INPROC_PRECOMPILE=1` continues to disable subprocess helper.
+    let legacy_inproc = CwasmCompileOptions::from_parts(
+        Some(16 << 30),
+        None,
+        None,
+        None,
+        Some("1"),
+        Some(fake_helper.clone()),
+    );
+    assert!(legacy_inproc.helper_bin.is_none());
+    assert!(legacy_inproc.allow_inproc_under_tight_ram);
+
+    // 5. Helper discovery resolves sibling, `target/<profile>/deps/`, and `target/<profile>/examples/`.
+    let root = tempfile::tempdir().unwrap();
+    let profile_dir = root.path().join("release");
+    let deps_dir = profile_dir.join("deps");
+    let examples_dir = profile_dir.join("examples");
+    fs::create_dir_all(&deps_dir).unwrap();
+    fs::create_dir_all(&examples_dir).unwrap();
+    let helper_file = profile_dir.join(PRECOMPILE_HELPER_BIN_NAME);
+    fs::write(&helper_file, b"stub-helper").unwrap();
+
+    assert_eq!(
+        find_cwasm_precompile_binary_from_exe(Some(&profile_dir.join("nanocell"))),
+        Some(helper_file.clone())
+    );
+    assert_eq!(
+        find_cwasm_precompile_binary_from_exe(Some(&deps_dir.join("nanocell_os-abc123"))),
+        Some(helper_file.clone())
+    );
+    assert_eq!(
+        find_cwasm_precompile_binary_from_exe(Some(&examples_dir.join("os_e2e_bench"))),
+        Some(helper_file)
+    );
+}
