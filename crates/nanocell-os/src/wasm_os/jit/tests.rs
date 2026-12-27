@@ -40,9 +40,10 @@ fn shared_budget_enforces_live_slot_and_instance_limits() {
     assert_eq!(first.caps(false, false, false), 0);
     assert_ne!(first.caps(true, false, true) & CAP_HW_MMU, 0);
     assert_ne!(first.caps(true, false, true) & CAP_HW_MMU_EXACT, 0);
-    assert_eq!(first.caps(true, false, true) & CAP_RO_ZERO_SMC, 0);
+    assert_ne!(first.caps(true, false, true) & CAP_RO_ZERO_SMC, 0);
     assert_eq!(first.caps(true, false, false) & CAP_HW_MMU, 0);
     assert_eq!(first.caps(true, false, false) & CAP_HW_MMU_EXACT, 0);
+    assert_eq!(first.caps(true, false, false) & CAP_RO_ZERO_SMC, 0);
     assert_eq!(first.caps(true, true, true) & CAP_HW_MMU, 0);
     assert_eq!(first.caps(true, true, true) & CAP_HW_MMU_EXACT, 0);
     assert_eq!(first.caps(true, false, true) & CAP_NO_BUDGET, 0);
@@ -1273,11 +1274,12 @@ fn probed_caps_enable_wasmtime52_features_and_v2_function_limit() {
     assert_ne!(caps & CAP_RELOCATABLE, 0);
     assert_ne!(caps & CAP_HW_MMU, 0);
     assert_ne!(caps & CAP_HW_MMU_EXACT, 0);
-    assert_eq!(caps & CAP_RO_ZERO_SMC, 0);
+    assert_ne!(caps & CAP_RO_ZERO_SMC, 0);
     assert_eq!(caps & CAP_NO_BUDGET, 0);
     assert_eq!(caps & CAP_FAST_FP, 0);
     assert_eq!(shared.caps(true, false, false) & CAP_HW_MMU, 0);
     assert_eq!(shared.caps(true, false, false) & CAP_HW_MMU_EXACT, 0);
+    assert_eq!(shared.caps(true, false, false) & CAP_RO_ZERO_SMC, 0);
     #[cfg(target_arch = "aarch64")]
     {
         assert_ne!(caps & CAP_FMA, 0);

@@ -2359,21 +2359,29 @@ fn kernel_variant_selection_urls_digests_and_cache_isolation() {
         assert_eq!(DEFAULT_BUNDLE_SHA256, DEFAULT_HEADLESS_BUNDLE_SHA256);
         assert_eq!(
             KernelVariant::Headless.default_sha256(),
-            "b623bfde9049fdb8b0c6612fb21e43db013ac59b1fe7da2d85f03f2e6068aa28"
+            "c2a22ed4d6175c4bbce672dc7a6f0b834a70f55d5dc4ed9ab5ae001d0b163da2"
+        );
+        assert_eq!(
+            KernelVariant::HeadlessCont.default_sha256(),
+            "c27959c50b21081f5234be5db57db654eacc7f0388a110b7be0856ca87ee578f"
         );
         assert_eq!(
             KernelVariant::Micro.default_sha256(),
-            "83314e4c662e8c7dd26aab5bb32934439ecb64c0d94d076ca7e7321513b77fc2"
+            "4a458b3413e60c85d97e067f9d03060a584be8c73d820c2b12849c7db054fbf5"
         );
         assert_eq!(
             KernelVariant::Full.default_sha256(),
-            "1f4ea6afdbe6994820b03bb2503eaea23c71b6cb0ba333c753216cc24e7a1740"
+            "12ea770563c5669bce913e98ec00a1faa43c750204912c29584b7aebd6d61a44"
         );
 
         assert_eq!(KernelVariant::from_env_value(None), KernelVariant::Headless);
         assert_eq!(
             KernelVariant::from_env_value(Some("headless")),
             KernelVariant::Headless
+        );
+        assert_eq!(
+            KernelVariant::from_env_value(Some("headless-cont")),
+            KernelVariant::HeadlessCont
         );
         assert_eq!(
             KernelVariant::from_env_value(Some(" MICRO ")),

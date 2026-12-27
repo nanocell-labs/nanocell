@@ -69,9 +69,9 @@ const CAP_HW_MMU: i32 = 1 << 15; // 32768
 const CAP_NO_BUDGET: i32 = 1 << 16; // 65536
 /// Relaxed IEEE-754 fast-FP mode (opt-in via `NANOCELL_OS_FAST_FP=1`; default stays ARMv8 bit-exact).
 const CAP_FAST_FP: i32 = 1 << 17; // 131072
-/// Immutable RO `.text` zero-SMC sealing & 2-level RO leaf/mid callee inlining (opt-in via
-/// `NANOCELL_OS_RO_ZERO_SMC=1`; default OFF until `kwemu` preserves RO-sealed slots across Linux
-/// `switch_mm` `flushAll()` instead of calling `jc.invalidateRoSealed()` on every context switch).
+/// Immutable RO `.text` zero-SMC sealing & 2-level RO leaf/mid callee inlining (default ON with
+/// `CAP_HW_MMU` now that `kwemu v0.1.1+` preserves single-page RO-sealed slots across Linux
+/// `switch_mm` and large `flushRange`; opt-out via `NANOCELL_OS_RO_ZERO_SMC=0`).
 const CAP_RO_ZERO_SMC: i32 = 1 << 18; // 262144
 /// Exact hardware-MMU mode with wider dominator spans & R+W hoist merging (default ON with `CAP_HW_MMU`).
 const CAP_HW_MMU_EXACT: i32 = 1 << 19; // 524288
@@ -93,7 +93,7 @@ fn parse_env_bool(val: Option<&str>, default: bool) -> bool {
 fn ro_zero_smc_enabled() -> bool {
     parse_env_bool(
         std::env::var("NANOCELL_OS_RO_ZERO_SMC").ok().as_deref(),
-        false,
+        true,
     )
 }
 
