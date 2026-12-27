@@ -2486,3 +2486,36 @@ echo "$p_rc|$p_out|$py_flags_rc|$py_flags|$py_missing_rc|$node_e_rc|$node_p_rc"
     assert_eq!(bash_check.exit_code, 0, "stderr: {}", bash_check.stderr);
     assert_eq!(bash_check.stdout.trim(), "0|2|0|flags-ok|2|2|2");
 }
+
+#[test]
+fn runtime_and_session_storage_root_serde_and_propagation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("unified-root");
+
+    // 1. JSON serde backwards compatibility + camelCase roundtrip
+    let legacy_rt: RuntimeConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy_rt.storage, None);
+    let legacy_sess: SessionConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy_sess.storage, None);
+
+    let rt_cfg: RuntimeConfig = serde_json::from_value(serde_json::json!({
+        "aotCache": true,
+        "storage": { "rootDir": root }
+    }))
+    .unwrap();
+    assert_eq!(
+        rt_cfg.storage.as_ref().and_then(|s| s.root_dir.as_deref()),
+        Some(root.as_path())
+    );
+
+    // 2. Runtime propagates unified rootDir -> <rootDir>/cache/aot for L1 AOT cache
+    let rt = NanocellRuntime::new(rt_cfg).unwrap();
+    assert_eq!(
+        rt.default_storage.as_ref().and_then(|s| s.root_dir.as_deref()),
+        Some(root.as_path())
+    );
+    assert!(
+        root.join("cache").join("aot").is_dir(),
+        "expected unified rootDir to initialize <rootDir>/cache/aot"
+    );
+}

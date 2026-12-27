@@ -529,4 +529,43 @@ persist = "./os-data/debian.img"
     },
     60_000
   );
+
+  it('resolves unified NANOCELL_ROOT_DIR across all 4 slots with per-slot overrides taking precedence', () => {
+    const tmp = makeTmpDir('nanocell-root-dir-');
+    const envKeys = [
+      'NANOCELL_ROOT_DIR',
+      'NANOCELL_HOME',
+      'NANOCELL_CONFIG_DIR',
+      'NANOCELL_DATA_DIR',
+      'NANOCELL_STATE_DIR',
+      'NANOCELL_CACHE_DIR',
+    ] as const;
+    const savedEnv: Record<string, string | undefined> = {};
+    for (const k of envKeys) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
+    try {
+      const unifiedRoot = path.join(tmp, 'unified-root');
+      process.env.NANOCELL_ROOT_DIR = unifiedRoot;
+      const resolved = resolveNanocellStorage();
+      expect(resolved.configDir).toBe(path.join(unifiedRoot, 'config'));
+      expect(resolved.dataDir).toBe(path.join(unifiedRoot, 'data'));
+      expect(resolved.stateDir).toBe(path.join(unifiedRoot, 'state'));
+      expect(resolved.cacheDir).toBe(path.join(unifiedRoot, 'cache'));
+
+      // Per-slot env overrides still win over NANOCELL_ROOT_DIR
+      const customCache = path.join(tmp, 'ssd-cache');
+      process.env.NANOCELL_CACHE_DIR = customCache;
+      const withSlot = resolveNanocellStorage();
+      expect(withSlot.cacheDir).toBe(customCache);
+      expect(withSlot.configDir).toBe(path.join(unifiedRoot, 'config'));
+    } finally {
+      for (const k of envKeys) {
+        const prev = savedEnv[k];
+        if (prev === undefined) delete process.env[k];
+        else process.env[k] = prev;
+      }
+    }
+  });
 });

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use nanocell_engine::NetworkPolicy;
+use nanocell_common::{NanocellStorageConfig, NetworkPolicy};
 use nanocell_os::OsSandboxConfig;
 use nanocell_vfs::{FsAccessLevel, FsPolicyRule, VfsQuota};
 use serde::{Deserialize, Serialize};
@@ -164,6 +164,10 @@ impl Default for SeedFilesRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeConfig {
+    /// Optional unified host storage layout (`rootDir` or per-slot `{config,data,state,cache}Dir`)
+    /// shared across L1 AOT cache and L2 OS Sandbox caches/disks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<NanocellStorageConfig>,
     /// Directory containing `brush.wasm` and WASI 0.3 toolbox `.wasm` files.
     pub wasm_dir: Option<PathBuf>,
     /// Enable on-disk Cranelift AOT `.cwasm` cache. Default: `true`.
@@ -200,6 +204,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
+            storage: None,
             wasm_dir: None,
             aot_cache: true,
             aot_cache_dir: None,
@@ -298,6 +303,10 @@ pub struct SessionConfig {
     /// module extensions/overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_py_stdlib_dir: Option<PathBuf>,
+    /// Optional per-session host storage layout override (`rootDir` or per-slot directories),
+    /// layered over `RuntimeConfig.storage` and propagated to L2 OS Sandbox caches/disks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<NanocellStorageConfig>,
     /// Optional outer OS Sandbox configuration (`None` or `{ enabled: false }` keeps OS Sandbox
     /// disabled with zero startup overhead).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -335,6 +344,7 @@ impl Default for SessionConfig {
             preset_ptc_tools: None,
             extra_js_stdlib_dir: None,
             extra_py_stdlib_dir: None,
+            storage: None,
             os: None,
         }
     }

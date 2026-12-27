@@ -72,6 +72,8 @@ function resolveXdgSubdir(
 ): string {
   const specific = specificEnv?.trim();
   if (specific) return resolveStoragePath(specific);
+  const envRoot = process.env.NANOCELL_ROOT_DIR?.trim();
+  if (envRoot) return path.join(resolveStoragePath(envRoot), slot);
   const overrideHome = process.env.NANOCELL_HOME?.trim();
   if (overrideHome) return resolveStoragePath(overrideHome);
   const xdg = xdgEnv?.trim();
@@ -136,6 +138,8 @@ export function getNanocellStateDir(): string {
 export function getNanocellCacheDir(): string {
   const specific = process.env.NANOCELL_CACHE_DIR?.trim();
   if (specific) return resolveStoragePath(specific);
+  const envRoot = process.env.NANOCELL_ROOT_DIR?.trim();
+  if (envRoot) return path.join(resolveStoragePath(envRoot), 'cache');
   const xdg = process.env.XDG_CACHE_HOME?.trim();
   if (xdg) return path.join(resolveStoragePath(xdg), 'nanocell');
   const winDefault = resolveWindowsDefaultDir('cache');
@@ -222,6 +226,8 @@ export function resolveNanocellStorage(
   const rootDir =
     input && 'rootDir' in input ? nonEmptyTrimmed(input.rootDir) : undefined;
   const resolvedRoot = rootDir ? resolveStoragePath(rootDir) : undefined;
+  const envRoot = nonEmptyTrimmed(process.env.NANOCELL_ROOT_DIR);
+  const resolvedEnvRoot = envRoot ? resolveStoragePath(envRoot) : undefined;
 
   const pick = (
     explicit: string | undefined,
@@ -235,6 +241,7 @@ export function resolveNanocellStorage(
     if (resolvedRoot) return path.join(resolvedRoot, subName);
     const cleanSpecificEnv = nonEmptyTrimmed(specificEnv);
     if (cleanSpecificEnv) return resolveStoragePath(cleanSpecificEnv);
+    if (resolvedEnvRoot) return path.join(resolvedEnvRoot, subName);
     const cleanFallback = nonEmptyTrimmed(fallbackDir);
     if (cleanFallback) return resolveStoragePath(cleanFallback);
     return xdgFn();

@@ -102,35 +102,7 @@ impl AotCache {
 
     /// Expand leading `~`, `~/`, or `~\` using `HOME` (Unix) or `USERPROFILE` (Windows).
     pub fn expand_tilde_path(path: &Path) -> PathBuf {
-        let Some(raw) = path.to_str() else {
-            return path.to_path_buf();
-        };
-        Self::expand_tilde_with(raw, |key| std::env::var(key).ok(), cfg!(unix))
-    }
-
-    fn expand_tilde_with<F>(raw: &str, get_env: F, is_unix: bool) -> PathBuf
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        let trimmed = raw.trim();
-        let rest = if trimmed == "~" {
-            Some("")
-        } else {
-            trimmed
-                .strip_prefix("~/")
-                .or_else(|| trimmed.strip_prefix("~\\"))
-        };
-        if let Some(sub) = rest {
-            let home_key = if is_unix { "HOME" } else { "USERPROFILE" };
-            if let Some(home) = get_env(home_key) {
-                let home_trimmed = home.trim();
-                if !home_trimmed.is_empty() {
-                    let base = PathBuf::from(home_trimmed);
-                    return if sub.is_empty() { base } else { base.join(sub) };
-                }
-            }
-        }
-        PathBuf::from(trimmed)
+        nanocell_common::paths::expand_tilde(path)
     }
 
     fn resolve_default_cache_dir_with<F, T>(
@@ -142,49 +114,12 @@ impl AotCache {
         F: Fn(&str) -> Option<String>,
         T: FnOnce() -> PathBuf,
     {
-        if let Some(env_dir) = get_env("NANOCELL_CACHE_DIR") {
-            let trimmed = env_dir.trim();
-            if !trimmed.is_empty() {
-                return Self::expand_tilde_with(trimmed, &get_env, is_unix).join("aot");
-            }
-        }
-        if let Some(xdg_cache) = get_env("XDG_CACHE_HOME") {
-            let trimmed = xdg_cache.trim();
-            if !trimmed.is_empty() {
-                return Self::expand_tilde_with(trimmed, &get_env, is_unix)
-                    .join("nanocell")
-                    .join("aot");
-            }
-        }
-        if is_unix {
-            if let Some(home) = get_env("HOME") {
-                let trimmed = home.trim();
-                if !trimmed.is_empty() {
-                    return PathBuf::from(trimmed)
-                        .join(".cache")
-                        .join("nanocell")
-                        .join("aot");
-                }
-            }
-        } else {
-            if let Some(local_app_data) = get_env("LOCALAPPDATA") {
-                let trimmed = local_app_data.trim();
-                if !trimmed.is_empty() {
-                    return PathBuf::from(trimmed)
-                        .join("nanocell")
-                        .join("cache")
-                        .join("aot");
-                }
-            }
-            if let Some(user_profile) = get_env("USERPROFILE") {
-                let trimmed = user_profile.trim();
-                if !trimmed.is_empty() {
-                    return PathBuf::from(trimmed)
-                        .join(".cache")
-                        .join("nanocell")
-                        .join("aot");
-                }
-            }
+        if let Some(cache_root) =
+            nanocell_common::paths::resolve_cache_dir_or_fallback(get_env, is_unix, || {
+                PathBuf::new()
+            })
+        {
+            return cache_root.join("aot");
         }
         fallback_temp()
     }

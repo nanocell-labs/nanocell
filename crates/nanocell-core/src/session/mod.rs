@@ -101,6 +101,7 @@ pub struct NanocellRuntime {
     executor: Arc<CoreExecutor>,
     tokio_rt: ManuallyDrop<tokio::runtime::Runtime>,
     staging_root: Option<PathBuf>,
+    default_storage: Option<nanocell_common::NanocellStorageConfig>,
 }
 
 impl Drop for NanocellRuntime {
@@ -142,10 +143,21 @@ impl NanocellRuntime {
             .map(|m| m.clamp(MIN_MEM_BYTES, total_mem))
             .unwrap_or_else(|| nanocell_engine::derive_per_store_memory_limit(total_mem));
 
+        let runtime_storage = config
+            .storage
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .cloned();
+        let effective_aot_cache_dir = config.aot_cache_dir.or_else(|| {
+            runtime_storage
+                .as_ref()
+                .map(|s| nanocell_common::resolve_storage_paths(Some(s)).aot_cache_dir())
+        });
+
         let mut engine_opts = EngineOptions {
             wasm_dir: config.wasm_dir,
             aot_cache: config.aot_cache,
-            aot_cache_dir: config.aot_cache_dir,
+            aot_cache_dir: effective_aot_cache_dir,
             default_memory_limit_bytes: default_mem,
             total_memory_limit_bytes: total_mem,
             disabled_wasm: config.disabled_wasm,
@@ -170,6 +182,7 @@ impl NanocellRuntime {
             executor: Arc::new(executor),
             tokio_rt: ManuallyDrop::new(tokio_rt),
             staging_root: config.staging_root,
+            default_storage: runtime_storage,
         })
     }
 
@@ -341,8 +354,21 @@ impl NanocellRuntime {
             Arc::new(RwLock::new(Arc::new(CompiledFsPolicy::unrestricted())));
         let tokio_handle = self.tokio_handle();
         let initial_network_policy = Arc::new(config.network_policy);
+        let merged_storage = nanocell_common::NanocellStorageConfig::merge(
+            self.default_storage.as_ref(),
+            config.storage.as_ref().filter(|s| !s.is_empty()),
+        );
         let os_manager = match config.os {
-            Some(os_cfg) if os_cfg.enabled => {
+            Some(mut os_cfg) if os_cfg.enabled => {
+                if let Some(ref storage_cfg) = merged_storage {
+                    let resolved = nanocell_common::resolve_storage_paths(Some(storage_cfg));
+                    if os_cfg.cache_dir.is_none() {
+                        os_cfg.cache_dir = Some(resolved.cache_dir);
+                    }
+                    if os_cfg.data_dir.is_none() {
+                        os_cfg.data_dir = Some(resolved.data_dir);
+                    }
+                }
                 let default_vfs: SharedVfs = new_shared_vfs(Box::new(
                     PolicyVfs::with_shared_policy(
                         SharedRwVfsHandle(Arc::clone(&mount_root)),

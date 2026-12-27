@@ -32,8 +32,12 @@ pub use os::{
     ResolvedOsBackend, WasmOsConfig,
 };
 pub use paths::{
-    expand_tilde, resolve_cache_dir, resolve_data_dir, resolve_os_data_disk_path,
-    resolve_os_image_cache_dir,
+    ENV_CACHE_DIR, ENV_CONFIG_DIR, ENV_CONFIG_FILE, ENV_DATA_DIR, ENV_HOME, ENV_ROOT_DIR,
+    ENV_STATE_DIR, NanocellStorageConfig, NanocellStoragePaths, expand_tilde, expand_tilde_with,
+    resolve_cache_dir, resolve_cache_dir_or_fallback, resolve_config_dir,
+    resolve_config_file_path, resolve_data_dir, resolve_os_data_disk_path,
+    resolve_os_image_cache_dir, resolve_state_dir, resolve_storage_paths,
+    resolve_storage_paths_with,
 };
 pub use shebang::wrap_non_shell_shebang_script;
 pub use vfs::{SharedVfs, new_shared_vfs};
