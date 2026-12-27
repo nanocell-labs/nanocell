@@ -586,6 +586,11 @@ pub(super) fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
                 }
                 let mut wasm_bytes = vec![0u8; range.len()];
                 vm.mem_read(range.start, &mut wasm_bytes);
+                if let Some(rc) =
+                    vm.try_install_wave18_aot_slot(&mut caller, cpu_id, &wasm_bytes, slot as u32)
+                {
+                    return rc;
+                }
                 let guest_va = vm.cpus[cpu_id].hw_mmu.as_ref().map(|m| m.guest_va());
                 let mut task_jit = std::mem::take(&mut caller.data_mut().jit);
                 let rc = vm.cpus[cpu_id]

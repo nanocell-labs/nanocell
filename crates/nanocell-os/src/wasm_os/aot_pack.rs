@@ -38,8 +38,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wasmtime::{
-    Config, Engine, Extern, Func, Global, Instance, Memory, Module, OptLevel, Store, Table, Trap,
-    TypedFunc, Val,
+    Config, Engine, Extern, Func, Global, Instance, Memory, Module, OptLevel, SharedMemory, Store,
+    Table, Trap, TypedFunc, Val,
 };
 
 use super::mem_pressure::{MemoryShedder, STAGE_HOST_CACHES};
@@ -48,6 +48,21 @@ use super::mem_pressure::{MemoryShedder, STAGE_HOST_CACHES};
 pub const ENV_OS_AOT_DIR: &str = "NANOCELL_OS_AOT_DIR";
 /// Legacy/compatibility environment variable alias for the AOT pack directory.
 pub const ENV_AOT_PACK_DIR: &str = "NANOCELL_AOT_PACK_DIR";
+/// Environment opt-out toggle for live Wave-18 Whole-ELF AOT dispatch (`0|false|off|no` disables;
+/// default ON whenever a matching pack exists in [`BuildIdAotRegistry`]).
+pub const ENV_WAVE18_AOT: &str = "NANOCELL_OS_WAVE18_AOT";
+
+/// Returns `true` unless the user explicitly disabled live Wave-18 Whole-ELF AOT dispatch via
+/// `NANOCELL_OS_WAVE18_AOT=0|false|off|no`.
+pub fn wave18_aot_enabled_by_env() -> bool {
+    let Ok(raw) = std::env::var(ENV_WAVE18_AOT) else {
+        return true;
+    };
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
 
 /// Resolve the configured AOT pack directory (`NANOCELL_OS_AOT_DIR`, then `NANOCELL_AOT_PACK_DIR`,
 /// falling back to `<cache_root>/aot-packs/`). Returns `None` if explicitly disabled (`""` / `"off"`
@@ -449,6 +464,9 @@ pub fn aot_pack_engine_config() -> Config {
     cfg.wasm_simd(true);
     cfg.wasm_relaxed_simd(true);
     cfg.wasm_tail_call(true);
+    cfg.wasm_function_references(true);
+    cfg.wasm_wide_arithmetic(true);
+    cfg.wasm_branch_hinting(true);
     cfg.epoch_interruption(true);
     cfg
 }
@@ -900,6 +918,11 @@ pub struct AotPackStats {
     pub sp_hoisted_ops: u64,
     #[serde(default)]
     pub bailout_sites: u32,
+    /// `true` when emitted with `hwMemDirect = true` (direct `memory 1` loads/stores +
+    /// host-helper trap bailout ABI); `false` for `--safe-mem` (`hw_perm[]` checked +
+    /// multi-value bailout unwinding).
+    #[serde(default)]
+    pub hw_mem_direct: bool,
     /// Optional hot `.text` prefix byte budget to surgically prefault with
     /// `madvise(MADV_WILLNEED)` after `Module::deserialize_file` (capped at
     /// [`MAX_HOT_TEXT_PREFAULT_BYTES`] = 4 MiB; `0` disables eager prefaulting
@@ -1165,11 +1188,17 @@ struct IndexedPackDisk {
 /// Host runtime bindings supplied when instantiating a [`LoadedAotPack`] once
 /// per VM/process mapping.
 pub struct AotPackBindings {
-    /// Required host/emulator linear memory (`env.memory`, Wasm memory 0).
-    pub memory: Memory,
+    /// Host/emulator linear memory (`env.memory`, Wasm memory 0) for unshared `Memory` callers.
+    pub memory: Option<Memory>,
+    /// Shared host/emulator linear memory (`env.memory`, Wasm memory 0) for live `nanocell-os` VMs.
+    pub shared_memory: Option<SharedMemory>,
     /// Optional 4 GiB hardware-aliased guest VA aperture (`env.guest_va`,
     /// Wasm memory 1, bound when `CAP_HW_MMU = 1`).
     pub guest_va: Option<Memory>,
+    /// Shared 4 GiB hardware-aliased guest VA aperture (`env.guest_va`) for live `nanocell-os` VMs.
+    pub shared_guest_va: Option<SharedMemory>,
+    /// Optional read-only `.rodata` view (`env.rodata`, Wasm memory 2) for `hwMemDirect` packs.
+    pub shared_rodata: Option<SharedMemory>,
     /// Optional shared indirect-call table (`env.table`) for hybrid `kwemu` interop.
     pub table: Option<Table>,
     /// Optional extra host imports (`(module, name, Extern)`), e.g., math imports or trampolines.
@@ -1183,8 +1212,25 @@ impl AotPackBindings {
     /// Minimal single-memory binding (`env.memory` only, `elf_base = 0`).
     pub fn new(memory: Memory) -> Self {
         Self {
-            memory,
+            memory: Some(memory),
+            shared_memory: None,
             guest_va: None,
+            shared_guest_va: None,
+            shared_rodata: None,
+            table: None,
+            extra_imports: Vec::new(),
+            elf_base: 0,
+        }
+    }
+
+    /// Live `nanocell-os` `SharedMemory` binding (`env.memory` as `SharedMemory`, `elf_base = 0`).
+    pub fn new_shared(memory: SharedMemory) -> Self {
+        Self {
+            memory: None,
+            shared_memory: Some(memory),
+            guest_va: None,
+            shared_guest_va: None,
+            shared_rodata: None,
             table: None,
             extra_imports: Vec::new(),
             elf_base: 0,
@@ -1194,6 +1240,18 @@ impl AotPackBindings {
     /// Dual-memory `CAP_HW_MMU=1` binding (`env.memory` + `env.guest_va`).
     pub fn with_guest_va(mut self, guest_va: Memory) -> Self {
         self.guest_va = Some(guest_va);
+        self
+    }
+
+    /// Dual-`SharedMemory` `CAP_HW_MMU=1` binding (`env.guest_va` as `SharedMemory`).
+    pub fn with_shared_guest_va(mut self, guest_va: SharedMemory) -> Self {
+        self.shared_guest_va = Some(guest_va);
+        self
+    }
+
+    /// Bind optional `env.rodata` (Wasm memory 2) to a `SharedMemory` guest VA view.
+    pub fn with_shared_rodata(mut self, rodata: SharedMemory) -> Self {
+        self.shared_rodata = Some(rodata);
         self
     }
 
@@ -1262,6 +1320,394 @@ impl AotPackBindings {
     }
 }
 
+/// Static analysis of a normalized Wave-18 Whole-ELF AOT Wasm module prepared for live
+/// `SharedMemory` execution inside `nanocell-os`.
+#[derive(Debug, Clone)]
+pub struct SharedLiveAotAnalysis {
+    /// Module imports `env.guest_va` (`memory 1`, requires `CAP_HW_MMU=1`).
+    pub requires_guest_va: bool,
+    /// Module imports `env.rodata` (`memory 2`, bound to `guest_va` `SharedMemory`).
+    pub requires_rodata: bool,
+    /// Module imports an unrecognized symbol not supplied by `nanocell-os`'s live bridge.
+    pub has_unsupported_imports: bool,
+    /// Exported functions whose static call graph does NOT transitively reach `env.dispatch_call`,
+    /// `env.handle_svc`, or `env.step_fallback`. Required when `manifest.stats.hw_mem_direct == true`
+    /// because `hostBailoutTrap` elides caller `x30` spills across host helpers.
+    pub helper_free_exports: HashSet<String>,
+}
+
+/// Compiled `SharedMemory`-normalized [`Module`] + static safety metadata cached on
+/// [`LoadedAotPack`] for zero-copy live dispatch on `vm.engine`.
+pub struct SharedLiveAotModule {
+    pub module: Module,
+    pub analysis: SharedLiveAotAnalysis,
+}
+
+impl SharedLiveAotModule {
+    /// Returns `true` when `export_name` is sound to dispatch live under the pack's memory mode.
+    #[inline]
+    pub fn is_export_live_dispatch_safe(&self, export_name: &str, hw_mem_direct: bool) -> bool {
+        if self.analysis.has_unsupported_imports {
+            return false;
+        }
+        if hw_mem_direct {
+            self.analysis.helper_free_exports.contains(export_name)
+        } else {
+            true
+        }
+    }
+}
+
+/// Rewrite a Wave-18 AOT pack's Wasm `ImportSection` (section ID 2) so `env.memory`,
+/// `env.guest_va`, and optional `env.rodata` declare `shared: true, maximum: Some(65_536)`
+/// while copying every other section byte-for-byte verbatim (preserving `branch_hint`,
+/// function indices, tables, globals, and code offsets), and compute static import &
+/// host-helper reachability metadata.
+pub fn normalize_aot_wasm_for_shared_memory(
+    wasm_bytes: &[u8],
+) -> Result<(Vec<u8>, SharedLiveAotAnalysis), AotPackError> {
+    use wasm_encoder::{
+        EntityType, GlobalType as EncGlobalType, ImportSection as EncImportSection,
+        MemoryType as EncMemoryType, RefType as EncRefType, TableType as EncTableType,
+        TagKind as EncTagKind, TagType as EncTagType, ValType as EncValType,
+    };
+    use wasmparser::{ExternalKind, Operator, Parser, Payload, TypeRef};
+
+    if wasm_bytes.len() < 8 || &wasm_bytes[..4] != b"\0asm" {
+        return Err(AotPackError::InvalidManifest(
+            "invalid Wasm magic in AOT pack".into(),
+        ));
+    }
+
+    fn conv_ref_type(rt: wasmparser::RefType) -> Result<EncRefType, AotPackError> {
+        let heap = match rt.heap_type() {
+            wasmparser::HeapType::Concrete(wasmparser::UnpackedIndex::Module(idx)) => {
+                wasm_encoder::HeapType::Concrete(idx)
+            }
+            wasmparser::HeapType::Abstract { shared, ty } => {
+                use wasmparser::AbstractHeapType as A;
+                let enc_ty = match ty {
+                    A::Func => wasm_encoder::AbstractHeapType::Func,
+                    A::Extern => wasm_encoder::AbstractHeapType::Extern,
+                    A::Any => wasm_encoder::AbstractHeapType::Any,
+                    A::None => wasm_encoder::AbstractHeapType::None,
+                    A::NoExtern => wasm_encoder::AbstractHeapType::NoExtern,
+                    A::NoFunc => wasm_encoder::AbstractHeapType::NoFunc,
+                    A::Eq => wasm_encoder::AbstractHeapType::Eq,
+                    A::Struct => wasm_encoder::AbstractHeapType::Struct,
+                    A::Array => wasm_encoder::AbstractHeapType::Array,
+                    A::I31 => wasm_encoder::AbstractHeapType::I31,
+                    A::Exn => wasm_encoder::AbstractHeapType::Exn,
+                    A::NoExn => wasm_encoder::AbstractHeapType::NoExn,
+                    _ => {
+                        return Err(AotPackError::InvalidManifest(
+                            "unsupported abstract heap type in import".into(),
+                        ));
+                    }
+                };
+                wasm_encoder::HeapType::Abstract { shared, ty: enc_ty }
+            }
+            _ => {
+                return Err(AotPackError::InvalidManifest(
+                    "unsupported concrete heap type in import".into(),
+                ));
+            }
+        };
+        Ok(EncRefType {
+            nullable: rt.is_nullable(),
+            heap_type: heap,
+        })
+    }
+
+    fn conv_val_type(vt: wasmparser::ValType) -> Result<EncValType, AotPackError> {
+        Ok(match vt {
+            wasmparser::ValType::I32 => EncValType::I32,
+            wasmparser::ValType::I64 => EncValType::I64,
+            wasmparser::ValType::F32 => EncValType::F32,
+            wasmparser::ValType::F64 => EncValType::F64,
+            wasmparser::ValType::V128 => EncValType::V128,
+            wasmparser::ValType::Ref(rt) => EncValType::Ref(conv_ref_type(rt)?),
+        })
+    }
+
+    let mut requires_guest_va = false;
+    let mut requires_rodata = false;
+    let mut has_unsupported_imports = false;
+    let mut import_section_span: Option<(usize, usize)> = None;
+    let mut rewritten_imports: Option<EncImportSection> = None;
+
+    let mut num_imported_funcs = 0u32;
+    let mut helper_func_indices: HashSet<u32> = HashSet::new();
+    let mut exported_funcs: Vec<(String, u32)> = Vec::new();
+    let mut table_referenced_funcs: HashSet<u32> = HashSet::new();
+    let mut defined_func_idx = 0u32;
+    // Direct callees per defined function + whether it invokes any indirect call (`call_indirect`/`call_ref`).
+    let mut direct_callees: Vec<(u32, Vec<u32>, bool)> = Vec::new();
+
+    for payload in Parser::new(0).parse_all(wasm_bytes) {
+        let payload = payload
+            .map_err(|e| AotPackError::InvalidManifest(format!("wasmparser error: {e}")))?;
+        match payload {
+            Payload::ImportSection(reader) => {
+                let range = reader.range();
+                let start = usize::try_from(range.start).map_err(|_| {
+                    AotPackError::InvalidManifest("import section start overflow".into())
+                })?;
+                let end = usize::try_from(range.end).map_err(|_| {
+                    AotPackError::InvalidManifest("import section end overflow".into())
+                })?;
+                import_section_span = Some((start, end));
+                let mut enc = EncImportSection::new();
+                for imp in reader.into_imports() {
+                    let imp = imp.map_err(|e| {
+                        AotPackError::InvalidManifest(format!("import parse error: {e}"))
+                    })?;
+                    let entity = match imp.ty {
+                        TypeRef::Memory(mty) => {
+                            let is_shared_target = imp.module == "env"
+                                && matches!(imp.name, "memory" | "guest_va" | "rodata");
+                            if imp.module == "env" && imp.name == "guest_va" {
+                                requires_guest_va = true;
+                            } else if imp.module == "env" && imp.name == "rodata" {
+                                requires_rodata = true;
+                            } else if !(imp.module == "env" && imp.name == "memory") {
+                                has_unsupported_imports = true;
+                            }
+                            if is_shared_target {
+                                if mty.memory64 {
+                                    has_unsupported_imports = true;
+                                }
+                                let max_pages = mty.maximum.map_or(65_536, |m| m.max(65_536));
+                                EntityType::Memory(EncMemoryType {
+                                    minimum: mty.initial,
+                                    maximum: Some(max_pages),
+                                    memory64: mty.memory64,
+                                    shared: true,
+                                    page_size_log2: mty.page_size_log2,
+                                })
+                            } else {
+                                EntityType::Memory(EncMemoryType {
+                                    minimum: mty.initial,
+                                    maximum: mty.maximum,
+                                    memory64: mty.memory64,
+                                    shared: mty.shared,
+                                    page_size_log2: mty.page_size_log2,
+                                })
+                            }
+                        }
+                        TypeRef::Func(type_idx) => {
+                            let fidx = num_imported_funcs;
+                            num_imported_funcs = num_imported_funcs.saturating_add(1);
+                            match (imp.module, imp.name) {
+                                ("env", "dispatch_call" | "handle_svc" | "step_fallback") => {
+                                    helper_func_indices.insert(fidx);
+                                }
+                                ("env", "cos" | "sin") => {}
+                                _ => {
+                                    has_unsupported_imports = true;
+                                }
+                            }
+                            EntityType::Function(type_idx)
+                        }
+                        TypeRef::Table(tty) => {
+                            if !(imp.module == "env" && imp.name == "table") {
+                                has_unsupported_imports = true;
+                            }
+                            EntityType::Table(EncTableType {
+                                element_type: conv_ref_type(tty.element_type)?,
+                                minimum: tty.initial,
+                                maximum: tty.maximum,
+                                table64: tty.table64,
+                                shared: tty.shared,
+                            })
+                        }
+                        TypeRef::Global(gty) => {
+                            has_unsupported_imports = true;
+                            EntityType::Global(EncGlobalType {
+                                val_type: conv_val_type(gty.content_type)?,
+                                mutable: gty.mutable,
+                                shared: gty.shared,
+                            })
+                        }
+                        TypeRef::Tag(tag) => {
+                            has_unsupported_imports = true;
+                            EntityType::Tag(EncTagType {
+                                kind: EncTagKind::Exception,
+                                func_type_idx: tag.func_type_idx,
+                            })
+                        }
+                        TypeRef::FuncExact(type_idx) => {
+                            has_unsupported_imports = true;
+                            EntityType::Function(type_idx)
+                        }
+                    };
+                    enc.import(imp.module, imp.name, entity);
+                }
+                rewritten_imports = Some(enc);
+            }
+            Payload::ExportSection(reader) => {
+                for exp in reader {
+                    let exp = exp.map_err(|e| {
+                        AotPackError::InvalidManifest(format!("export parse error: {e}"))
+                    })?;
+                    if exp.kind == ExternalKind::Func {
+                        exported_funcs.push((exp.name.to_string(), exp.index));
+                    }
+                }
+            }
+            Payload::ElementSection(reader) => {
+                for elem in reader {
+                    let elem = elem.map_err(|e| {
+                        AotPackError::InvalidManifest(format!("element parse error: {e}"))
+                    })?;
+                    match elem.items {
+                        wasmparser::ElementItems::Functions(funcs) => {
+                            for idx in funcs.into_iter().flatten() {
+                                table_referenced_funcs.insert(idx);
+                            }
+                        }
+                        wasmparser::ElementItems::Expressions(_, exprs) => {
+                            for expr in exprs.into_iter().flatten() {
+                                let mut ops = expr.get_operators_reader();
+                                while let Ok(op) = ops.read() {
+                                    if let Operator::RefFunc { function_index } = op {
+                                        table_referenced_funcs.insert(function_index);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let func_idx = num_imported_funcs.saturating_add(defined_func_idx);
+                defined_func_idx = defined_func_idx.saturating_add(1);
+                let mut callees = Vec::new();
+                let mut has_indirect = false;
+                let mut ops = body.get_operators_reader().map_err(|e| {
+                    AotPackError::InvalidManifest(format!("code parse error: {e}"))
+                })?;
+                while !ops.eof() {
+                    let op = ops.read().map_err(|e| {
+                        AotPackError::InvalidManifest(format!("op parse error: {e}"))
+                    })?;
+                    match op {
+                        Operator::Call { function_index }
+                        | Operator::ReturnCall { function_index } => {
+                            callees.push(function_index);
+                        }
+                        Operator::CallIndirect { .. }
+                        | Operator::ReturnCallIndirect { .. }
+                        | Operator::CallRef { .. }
+                        | Operator::ReturnCallRef { .. } => {
+                            has_indirect = true;
+                        }
+                        _ => {}
+                    }
+                }
+                direct_callees.push((func_idx, callees, has_indirect));
+            }
+            _ => {}
+        }
+    }
+
+    // Compute reverse call graph from `helper_func_indices` to find every function that can
+    // transitively invoke `env.dispatch_call` / `env.handle_svc` / `env.step_fallback`.
+    let mut callers_of: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut indirect_callers: Vec<u32> = Vec::new();
+    for (fidx, callees, has_indirect) in &direct_callees {
+        for &c in callees {
+            callers_of.entry(c).or_default().push(*fidx);
+        }
+        if *has_indirect {
+            indirect_callers.push(*fidx);
+        }
+    }
+
+    let mut reaches_helper: HashSet<u32> = helper_func_indices.clone();
+    let mut worklist: Vec<u32> = helper_func_indices.into_iter().collect();
+    let mut indirect_propagated = false;
+    while let Some(node) = worklist.pop() {
+        if let Some(callers) = callers_of.get(&node) {
+            for &caller in callers {
+                if reaches_helper.insert(caller) {
+                    worklist.push(caller);
+                }
+            }
+        }
+        if !indirect_propagated && table_referenced_funcs.contains(&node) {
+            // An indirect table target reaches a host helper -> conservatively mark all
+            // indirect-call sites as potentially reaching a host helper.
+            indirect_propagated = true;
+            for &ic in &indirect_callers {
+                if reaches_helper.insert(ic) {
+                    worklist.push(ic);
+                }
+            }
+        }
+    }
+
+    let mut helper_free_exports = HashSet::new();
+    for (name, fidx) in exported_funcs {
+        if !reaches_helper.contains(&fidx) {
+            helper_free_exports.insert(name);
+        }
+    }
+
+    // Splice rewritten Section 2 (ImportSection) cleanly into the raw Wasm binary so every
+    // other section (including `metadata.code.branch_hint` and code bodies) is preserved verbatim.
+    let out_bytes = if let (Some((sec_payload_start, sec_end)), Some(enc_imports)) =
+        (import_section_span, rewritten_imports)
+    {
+        use wasm_encoder::Section as _;
+        // Locate the start of Section 2 header (`id = 0x02` + ULEB payload length) by scanning
+        // top-level section headers from offset 8.
+        let mut pos = 8usize;
+        let mut sec_header_start = None;
+        while pos < wasm_bytes.len() {
+            let hdr_start = pos;
+            let _sec_id = wasm_bytes[pos];
+            pos += 1;
+            let mut sec_len = 0usize;
+            let mut shift = 0u32;
+            while pos < wasm_bytes.len() {
+                let b = wasm_bytes[pos];
+                pos += 1;
+                sec_len |= usize::from(b & 0x7f) << shift;
+                if (b & 0x80) == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            if pos == sec_payload_start {
+                sec_header_start = Some(hdr_start);
+                break;
+            }
+            pos = pos.saturating_add(sec_len);
+        }
+        let hdr_start = sec_header_start.ok_or_else(|| {
+            AotPackError::InvalidManifest("failed to locate ImportSection header".into())
+        })?;
+        let mut rebuilt = Vec::with_capacity(wasm_bytes.len() + 32);
+        rebuilt.extend_from_slice(&wasm_bytes[..hdr_start]);
+        enc_imports.append_to(&mut rebuilt);
+        rebuilt.extend_from_slice(&wasm_bytes[sec_end..]);
+        rebuilt
+    } else {
+        wasm_bytes.to_vec()
+    };
+
+    Ok((
+        out_bytes,
+        SharedLiveAotAnalysis {
+            requires_guest_va,
+            requires_rodata,
+            has_unsupported_imports,
+            helper_free_exports,
+        },
+    ))
+}
+
 /// Zero-copy compiled AOT pack shared across all concurrent VMs on the same
 /// Wasmtime [`Engine`].
 pub struct LoadedAotPack {
@@ -1270,20 +1716,24 @@ pub struct LoadedAotPack {
     manifest: Arc<AotPackManifest>,
     module: Module,
     cwasm_path: PathBuf,
+    wasm_path: Option<PathBuf>,
     cwasm_bytes: u64,
     pc_index: FastU64Map<usize>,
     invalidated_ranges: RwLock<Vec<(u64, u64)>>,
     invalidation_epoch: AtomicU64,
     fully_invalidated: AtomicBool,
     last_used_tick: AtomicU64,
+    shared_live_cache: Mutex<Option<(String, Arc<SharedLiveAotModule>)>>,
 }
 
 impl LoadedAotPack {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         engine_compat_tag: String,
         manifest: Arc<AotPackManifest>,
         module: Module,
         cwasm_path: PathBuf,
+        wasm_path: Option<PathBuf>,
         cwasm_bytes: u64,
         pre_invalidated: &[(u64, u64)],
         initial_tick: u64,
@@ -1310,13 +1760,62 @@ impl LoadedAotPack {
             manifest,
             module,
             cwasm_path,
+            wasm_path,
             cwasm_bytes,
             pc_index,
             invalidated_ranges: RwLock::new(initial_ranges),
             invalidation_epoch: AtomicU64::new(epoch),
             fully_invalidated: AtomicBool::new(false),
             last_used_tick: AtomicU64::new(initial_tick),
+            shared_live_cache: Mutex::new(None),
         }
+    }
+
+    /// Lazily prepare (and cache) a `SharedMemory`-normalized [`SharedLiveAotModule`]
+    /// compiled for `vm_engine` so live `nanocell-os` VMs can instantiate this pack
+    /// directly against `vm.memory` (`SharedMemory`) and `hw_mmu.guest_va()` (`SharedMemory`).
+    ///
+    /// Returns `Ok(None)` cleanly if no verified sibling `.wasm` is available on disk.
+    pub fn prepare_shared_live_module(
+        &self,
+        vm_engine: &Engine,
+    ) -> Result<Option<Arc<SharedLiveAotModule>>, AotPackError> {
+        let target_tag = engine_compat_tag(vm_engine);
+        {
+            let guard = self
+                .shared_live_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((ref tag, ref cached)) = *guard
+                && *tag == target_tag
+                && Engine::same(vm_engine, cached.module.engine())
+            {
+                return Ok(Some(Arc::clone(cached)));
+            }
+        }
+        let Some(ref wasm_path) = self.wasm_path else {
+            return Ok(None);
+        };
+        let wasm_bytes = read_bounded_regular_file(wasm_path, MAX_WASM_PACK_BYTES, false)?;
+        let actual_sha = sha256_hex(&wasm_bytes);
+        if actual_sha != self.manifest.wasm_sha256 {
+            return Err(AotPackError::HashMismatch {
+                context: "pack.wasm (shared-live)",
+                expected: self.manifest.wasm_sha256.clone(),
+                actual: actual_sha,
+            });
+        }
+        let (normalized, analysis) = normalize_aot_wasm_for_shared_memory(&wasm_bytes)?;
+        let module = Module::new(vm_engine, &normalized)?;
+        let shared_mod = Arc::new(SharedLiveAotModule { module, analysis });
+        {
+            let mut guard = self
+                .shared_live_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some((target_tag, Arc::clone(&shared_mod)));
+        }
+        Ok(Some(shared_mod))
     }
 
     pub fn build_id(&self) -> &str {
@@ -1436,29 +1935,71 @@ impl LoadedAotPack {
         store: &mut Store<T>,
         imports: &[Extern],
     ) -> Result<AotPackInstance, AotPackError> {
-        self.instantiate_internal(store, imports, 0)
+        self.instantiate_internal(store, &self.module, imports, 0)
     }
 
     /// Instantiate this compiled pack once per VM/process mapping using structured
     /// [`AotPackBindings`] (auto-binding `env.memory`, optional `env.guest_va` for
-    /// `CAP_HW_MMU=1`, optional `env.table`, initializing `$g_elf_base` to the
-    /// Linux `mmap` load bias for PIE/`ET_DYN`, initializing `$g_seg_valid = 1`,
+    /// `CAP_HW_MMU=1`, optional `env.rodata`, optional `env.table`, initializing `$g_elf_base`
+    /// to the Linux `mmap` load bias for PIE/`ET_DYN`, initializing `$g_seg_valid = 1`,
     /// and pre-resolving every exported function into an `O(1)` `FxHashMap`).
     pub fn instantiate_with_bindings<T>(
         self: &Arc<Self>,
         store: &mut Store<T>,
         bindings: &AotPackBindings,
     ) -> Result<AotPackInstance, AotPackError> {
+        self.instantiate_module_with_bindings(store, &self.module, bindings)
+    }
+
+    /// Instantiate a specific compatible [`Module`] (e.g. a `SharedMemory`-normalized live
+    /// module from [`Self::prepare_shared_live_module`]) belonging to this pack using
+    /// [`AotPackBindings`].
+    pub fn instantiate_module_with_bindings<T>(
+        self: &Arc<Self>,
+        store: &mut Store<T>,
+        module: &Module,
+        bindings: &AotPackBindings,
+    ) -> Result<AotPackInstance, AotPackError> {
         let mut resolved_imports = Vec::new();
-        for imp in self.module.imports() {
+        for imp in module.imports() {
             let ext = match (imp.module(), imp.name()) {
-                ("env", "memory") => Extern::Memory(bindings.memory),
+                ("env", "memory") => {
+                    if let Some(ref sm) = bindings.shared_memory {
+                        Extern::SharedMemory(sm.clone())
+                    } else if let Some(mem) = bindings.memory {
+                        Extern::Memory(mem)
+                    } else {
+                        return Err(AotPackError::MissingImport {
+                            module: "env".into(),
+                            name: "memory".into(),
+                        });
+                    }
+                }
                 ("env", "guest_va") => {
-                    let gv = bindings.guest_va.ok_or_else(|| AotPackError::MissingImport {
-                        module: "env".into(),
-                        name: "guest_va".into(),
-                    })?;
-                    Extern::Memory(gv)
+                    if let Some(ref sm) = bindings.shared_guest_va {
+                        Extern::SharedMemory(sm.clone())
+                    } else if let Some(gv) = bindings.guest_va {
+                        Extern::Memory(gv)
+                    } else {
+                        return Err(AotPackError::MissingImport {
+                            module: "env".into(),
+                            name: "guest_va".into(),
+                        });
+                    }
+                }
+                ("env", "rodata") => {
+                    if let Some(ref ro) = bindings.shared_rodata {
+                        Extern::SharedMemory(ro.clone())
+                    } else if let Some(ref gv) = bindings.shared_guest_va {
+                        Extern::SharedMemory(gv.clone())
+                    } else if let Some(gv) = bindings.guest_va {
+                        Extern::Memory(gv)
+                    } else {
+                        return Err(AotPackError::MissingImport {
+                            module: "env".into(),
+                            name: "rodata".into(),
+                        });
+                    }
                 }
                 ("env", "table") => {
                     let tbl = bindings.table.ok_or_else(|| AotPackError::MissingImport {
@@ -1479,16 +2020,17 @@ impl LoadedAotPack {
             };
             resolved_imports.push(ext);
         }
-        self.instantiate_internal(store, &resolved_imports, bindings.elf_base)
+        self.instantiate_internal(store, module, &resolved_imports, bindings.elf_base)
     }
 
     fn instantiate_internal<T>(
         self: &Arc<Self>,
         store: &mut Store<T>,
+        module: &Module,
         imports: &[Extern],
         elf_base: u64,
     ) -> Result<AotPackInstance, AotPackError> {
-        let instance = Instance::new(&mut *store, &self.module, imports)?;
+        let instance = Instance::new(&mut *store, module, imports)?;
 
         // 1. Resolve & initialize mutable i32 SMC witness global `$g_seg_valid`.
         let witness_name = &self.manifest.witness_global;
@@ -2049,6 +2591,14 @@ pub struct RegistryStatsSnapshot {
     pub corrupt_packs_healed: u64,
     pub corrupt_packs_evicted: u64,
     pub lru_evictions: u64,
+    /// Number of `kwemu` JIT table slots bound to Wave-18 live AOT functions.
+    pub aot_live_slots_installed: u64,
+    /// Total live calls dispatched directly into Wave-18 Whole-ELF AOT functions.
+    pub aot_live_calls: u64,
+    /// Total live Wave-18 AOT calls completing via native AArch64 `RET` (`Returned(x0)`).
+    pub aot_live_returns: u64,
+    /// Total live Wave-18 AOT calls handing control back to `kwemu` (`Bailout` / `SmcInvalidated` / trap).
+    pub aot_live_bailouts: u64,
 }
 
 /// Process-wide Build-ID indexed AOT pack registry backed by zero-copy
@@ -2066,6 +2616,10 @@ pub struct BuildIdAotRegistry {
     corrupt_packs_healed: AtomicU64,
     corrupt_packs_evicted: AtomicU64,
     lru_evictions: AtomicU64,
+    aot_live_slots_installed: AtomicU64,
+    aot_live_calls: AtomicU64,
+    aot_live_returns: AtomicU64,
+    aot_live_bailouts: AtomicU64,
 }
 
 impl BuildIdAotRegistry {
@@ -2083,7 +2637,32 @@ impl BuildIdAotRegistry {
             corrupt_packs_healed: AtomicU64::new(0),
             corrupt_packs_evicted: AtomicU64::new(0),
             lru_evictions: AtomicU64::new(0),
+            aot_live_slots_installed: AtomicU64::new(0),
+            aot_live_calls: AtomicU64::new(0),
+            aot_live_returns: AtomicU64::new(0),
+            aot_live_bailouts: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub fn record_live_slot_installed(&self) {
+        self.aot_live_slots_installed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_live_call(&self) {
+        self.aot_live_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_live_return(&self) {
+        self.aot_live_returns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_live_bailout(&self) {
+        self.aot_live_bailouts.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Return a process-wide deduplicated `Arc<BuildIdAotRegistry>` for `pack_dir` so sibling
@@ -2397,7 +2976,7 @@ impl BuildIdAotRegistry {
                     manifest_path,
                     cwasm_path: cwasm_path.clone(),
                     meta_path: meta_path.clone(),
-                    wasm_path: Some(wasm_path),
+                    wasm_path: Some(wasm_path.clone()),
                 },
             );
         }
@@ -2420,6 +2999,7 @@ impl BuildIdAotRegistry {
             manifest_arc,
             module,
             cwasm_path,
+            Some(wasm_path),
             cwasm_len,
             &pre_inv,
             tick,
@@ -2477,6 +3057,7 @@ impl BuildIdAotRegistry {
                     Arc::clone(&record.manifest),
                     module,
                     record.cwasm_path,
+                    record.wasm_path,
                     cwasm_len,
                     &pre_inv,
                     tick,
@@ -2712,6 +3293,10 @@ impl BuildIdAotRegistry {
             corrupt_packs_healed: self.corrupt_packs_healed.load(Ordering::Relaxed),
             corrupt_packs_evicted: self.corrupt_packs_evicted.load(Ordering::Relaxed),
             lru_evictions: self.lru_evictions.load(Ordering::Relaxed),
+            aot_live_slots_installed: self.aot_live_slots_installed.load(Ordering::Relaxed),
+            aot_live_calls: self.aot_live_calls.load(Ordering::Relaxed),
+            aot_live_returns: self.aot_live_returns.load(Ordering::Relaxed),
+            aot_live_bailouts: self.aot_live_bailouts.load(Ordering::Relaxed),
         }
     }
 }
@@ -3467,6 +4052,7 @@ mod tests {
                 sp_hoisted_functions: 1,
                 sp_hoisted_ops: 6,
                 bailout_sites: 2,
+                hw_mem_direct: false,
                 hot_text_prefault_bytes: 0,
             },
             func_table: vec![

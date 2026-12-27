@@ -2014,3 +2014,176 @@ fn sibling_sandboxes_share_dax_ro_and_build_id_aot_registry_with_zero_duplicate_
     assert_eq!(sb_a.stack_switch_mode(), StackSwitchMode::HostTaskFiberFallback);
     assert!(!sb_a.single_store_cont_active());
 }
+
+#[test]
+fn live_wave18_whole_elf_aot_e2e_bench() {
+    let Ok(elf_path) = std::env::var("NANOCELL_WAVE18_E2E_ELF") else {
+        return;
+    };
+    let Ok(pack_dir) = std::env::var("NANOCELL_WAVE18_E2E_PACK_DIR") else {
+        return;
+    };
+    let Some(bundle_path) = local_linux74_host_ext_bundle() else {
+        return;
+    };
+
+    let elf_bytes = std::fs::read(&elf_path).expect("read E2E ELF");
+    let parsed = aot_pack::extract_elf_build_id(&elf_bytes).expect("parse ELF build_id");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let cache_dir = shared_pool_test_cache_dir();
+    let reg = Arc::new(aot_pack::BuildIdAotRegistry::new(&pack_dir));
+    let engine = shared_engine().unwrap();
+    let indexed = reg.index_dir_zero_epoch(Some(&engine)).unwrap();
+    assert!(indexed >= 1, "expected at least 1 pack indexed in {pack_dir}");
+
+    let mut mem = MemoryVfs::new();
+    mem.mkdir("/work", MkdirOptions { recursive: true, mode: None })
+        .unwrap();
+    mem.write_file(
+        "/work/bench.elf",
+        &elf_bytes,
+        WriteFileOptions {
+            mode: Some(0o755),
+            ..WriteFileOptions::default()
+        },
+    )
+    .unwrap();
+    let vfs: SharedVfs = nanocell_engine::new_shared_vfs(Box::new(mem));
+
+    let sandbox = WasmOsSandbox::new(WasmOsSandboxParams {
+        config: WasmOsConfig {
+            distro: Some("busybox".to_string()),
+            memory_mib: Some(128),
+            cpus: Some(1),
+            jit: true,
+            persist: Some(OsPersistSetting::Bool(false)),
+            bundle_path: Some(bundle_path),
+            distro_path: None,
+            distro_cache_dir: Some(cache_dir.clone()),
+            artifact_base_url: None,
+            offline: true,
+            network: false,
+            ..WasmOsConfig::default()
+        },
+        mount_path: "/work".to_string(),
+        vfs_base_prefix: "/work".to_string(),
+        home_dir: None,
+        extra_mounts: Vec::new(),
+        default_vfs: vfs,
+        default_network_policy: Arc::new(NetworkPolicy::default()),
+        cache_dir: Some(cache_dir),
+        data_dir: None,
+        runtime_handle: rt.handle().clone(),
+    })
+    .unwrap()
+    .with_aot_registry(Arc::clone(&reg));
+
+    // Copy to tmpfs once so execve runs without 9P overhead.
+    let prep = sandbox
+        .exec(
+            OsExecRequest {
+                command: OsCommand::Shell(
+                    "cp /work/bench.elf /tmp/bench.elf && chmod +x /tmp/bench.elf".to_string(),
+                ),
+                cwd: Some("/work".to_string()),
+                env: BTreeMap::new(),
+                stdin: Vec::new(),
+                timeout_ms: Some(60_000),
+                max_output_bytes: 16 * 1024,
+                capture_output: true,
+                atomic: false,
+                rollback_on_non_zero_exit: false,
+                fs_policy: Default::default(),
+                network_policy: Arc::new(NetworkPolicy::default()),
+                abort_flag: None,
+                on_stdout_chunk: None,
+                on_stderr_chunk: None,
+                cli_handler: None,
+                cli_commands: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(prep.exit_code, 0);
+
+    let rounds = std::env::var("NANOCELL_WAVE18_E2E_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(3);
+    let mut wall_ms_list = Vec::new();
+    let mut last_stdout = String::new();
+    for round in 0..rounds {
+        let t0 = std::time::Instant::now();
+        let out = sandbox
+            .exec(
+                OsExecRequest {
+                    command: OsCommand::Shell("/tmp/bench.elf".to_string()),
+                    cwd: Some("/tmp".to_string()),
+                    env: BTreeMap::new(),
+                    stdin: Vec::new(),
+                    timeout_ms: Some(120_000),
+                    max_output_bytes: 64 * 1024,
+                    capture_output: true,
+                    atomic: false,
+                    rollback_on_non_zero_exit: false,
+                    fs_policy: Default::default(),
+                    network_policy: Arc::new(NetworkPolicy::default()),
+                    abort_flag: None,
+                    on_stdout_chunk: None,
+                    on_stderr_chunk: None,
+                    cli_handler: None,
+                    cli_commands: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let stdout = String::from_utf8_lossy(&out.stdout_bytes).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr_bytes).trim().to_string();
+        assert_eq!(out.exit_code, 0, "round {round} failed: stdout={stdout} stderr={stderr}");
+        eprintln!("[wave18 e2e round {round}] wall_ms={wall_ms:.2} stdout={stdout}");
+        wall_ms_list.push(wall_ms);
+        last_stdout = stdout;
+    }
+
+    let ext = sandbox.host_ext_stats().expect("host_ext_stats");
+    let aot_stats = sandbox.aot_pack_stats().expect("aot_pack_stats");
+    eprintln!(
+        "[wave18 e2e summary] wave18_env={:?} build_id={} aot_pack_hits={} slots={} calls={} returns={} bailouts={} wall_ms={:?} last_stdout={}",
+        std::env::var(aot_pack::ENV_WAVE18_AOT).ok(),
+        parsed.build_id,
+        ext.elf_aot_pack_hits,
+        ext.aot_live_slots_installed,
+        ext.aot_live_calls,
+        ext.aot_live_returns,
+        ext.aot_live_bailouts,
+        wall_ms_list,
+        last_stdout,
+    );
+    assert!(ext.elf_aot_pack_hits >= 1);
+    if aot_pack::wave18_aot_enabled_by_env() {
+        assert!(
+            ext.aot_live_slots_installed > 0,
+            "expected Wave-18 live slots installed: ext={ext:?} aot={aot_stats:?}"
+        );
+        assert!(
+            ext.aot_live_calls > 0,
+            "expected Wave-18 live calls > 0: ext={ext:?} aot={aot_stats:?}"
+        );
+        assert!(
+            ext.aot_live_returns > 0,
+            "expected Wave-18 live returns > 0: ext={ext:?} aot={aot_stats:?}"
+        );
+        assert_eq!(aot_stats.aot_live_calls, ext.aot_live_calls);
+        assert_eq!(aot_stats.aot_live_returns, ext.aot_live_returns);
+    } else {
+        assert_eq!(ext.aot_live_slots_installed, 0);
+        assert_eq!(ext.aot_live_calls, 0);
+    }
+
+    sandbox.stop().unwrap();
+}

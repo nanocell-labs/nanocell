@@ -21,15 +21,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak, mpsc};
 use std::thread::ThreadId;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use wasmtime::{
-    AsContextMut, Engine, Extern, Inlining, Instance, Module, OptLevel, Ref, RegallocAlgorithm,
-    Result, SharedMemory, Store, Table, format_err,
+    AsContextMut, Engine, Extern, Func, Inlining, Instance, Module, OptLevel, Ref,
+    RegallocAlgorithm, Result, SharedMemory, Store, Table, format_err,
 };
 
 use crate::config::JitStatsSnapshot;
@@ -916,10 +916,42 @@ fn resolve_or_compile_jit_module(
 // Per-vCPU & Per-Task JIT State
 // ---------------------------------------------------------------------------
 
+/// Live Wave-18 Whole-ELF AOT slot binding installed into a `kwemu` `__indirect_function_table`
+/// slot (`f(x, cpu, irqp, jl) -> i64`) without allocating a per-task Wasm `Instance`.
+pub(crate) struct Wave18AotSlot {
+    pub(crate) build_id: String,
+    pub(crate) entry_pc: u64,
+    pub(crate) invalidated: Arc<AtomicBool>,
+    pub(crate) handler: Arc<dyn Fn(i64, i64, i64, i64) -> i64 + Send + Sync>,
+}
+
+impl Wave18AotSlot {
+    #[inline]
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.invalidated.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn invalidate(&self) {
+        self.invalidated.store(true, Ordering::Release);
+    }
+}
+
+fn wrap_wave18_slot_func<T: 'static>(
+    mut store: impl AsContextMut<Data = T>,
+    binding: &Arc<Wave18AotSlot>,
+) -> Func {
+    let handler = Arc::clone(&binding.handler);
+    Func::wrap(&mut store, move |x: i64, cpu: i64, irqp: i64, jl: i64| -> i64 {
+        handler(x, cpu, irqp, jl)
+    })
+}
+
 #[derive(Clone)]
 enum JitSlotTarget {
     Single(Module, JitImportLayout),
     Super(Arc<SuperJitPack>, [u8; 32]),
+    Wave18Aot(Arc<Wave18AotSlot>),
 }
 
 struct PlannedSlotUpdate {
@@ -1507,6 +1539,31 @@ impl SharedJitState {
                     ..u.delta
                 });
                 cleared += 1;
+            } else if let Some(JitSlotTarget::Wave18Aot(ref binding)) = u.target {
+                if let Some(rt) = task_jit.super_rt.as_mut() {
+                    rt.clear_slot(&mut store, slot);
+                }
+                if binding.is_invalidated() {
+                    if let Some(orig) = task_jit.saved_originals.remove(&slot) {
+                        let _ = table.set(&mut store, idx, orig);
+                    }
+                    task_jit.cursor.apply_delta_slot(SlotDelta {
+                        op: SlotDeltaOp::Clear,
+                        ..u.delta
+                    });
+                    cleared += 1;
+                } else {
+                    let func = wrap_wave18_slot_func(&mut store, binding);
+                    if !task_jit.saved_originals.contains_key(&slot)
+                        && let Some(orig) = table.get(&mut store, idx)
+                    {
+                        task_jit.saved_originals.insert(slot, orig);
+                    }
+                    if table.set(&mut store, idx, Ref::Func(Some(func))).is_ok() {
+                        task_jit.cursor.apply_delta_slot(u.delta);
+                        installed_super += 1;
+                    }
+                }
             } else if let Some(rt) = task_jit.super_rt.as_mut() {
                 let had_orig = task_jit.saved_originals.contains_key(&slot);
                 let prev_orig = if !had_orig {
@@ -1592,11 +1649,12 @@ impl SharedJitState {
         let mut pending_instances = 0usize;
         for u in &task_jit.update_scratch {
             if u.target.is_some() && u.delta.op == SlotDeltaOp::Install {
+                let is_wave18 = matches!(u.target, Some(JitSlotTarget::Wave18Aot(_)));
                 let already_in_super = task_jit
                     .super_rt
                     .as_ref()
                     .is_some_and(|rt| rt.lookup(&u.wasm_hash).is_some());
-                if !already_in_super {
+                if !is_wave18 && !already_in_super {
                     pending_instances += 1;
                 }
             }
@@ -1943,6 +2001,7 @@ impl SharedJitState {
         let all_inline = task_jit.update_scratch.iter().all(|u| {
             u.target.is_none()
                 || u.delta.op == SlotDeltaOp::Clear
+                || matches!(u.target, Some(JitSlotTarget::Wave18Aot(_)))
                 || task_jit
                     .super_rt
                     .as_ref()
@@ -2083,6 +2142,32 @@ impl SharedJitState {
             }
 
             match u.target {
+                Some(JitSlotTarget::Wave18Aot(binding)) => {
+                    if let Some(rt) = task_jit.super_rt.as_mut() {
+                        rt.clear_slot(&mut store, slot);
+                    }
+                    if binding.is_invalidated() {
+                        if let Some(orig) = task_jit.saved_originals.remove(&slot) {
+                            let _ = table.set(&mut store, idx, orig);
+                        }
+                        task_jit.cursor.apply_delta_slot(SlotDelta {
+                            op: SlotDeltaOp::Clear,
+                            ..u.delta
+                        });
+                        slots_cleared += 1;
+                    } else {
+                        let func = wrap_wave18_slot_func(&mut store, &binding);
+                        if !task_jit.saved_originals.contains_key(&slot)
+                            && let Some(orig) = table.get(&mut store, idx)
+                        {
+                            task_jit.saved_originals.insert(slot, orig);
+                        }
+                        if table.set(&mut store, idx, Ref::Func(Some(func))).is_ok() {
+                            task_jit.cursor.apply_delta_slot(u.delta);
+                            super_coalesced += 1;
+                        }
+                    }
+                }
                 Some(JitSlotTarget::Super(pack, wasm_hash)) => {
                     if self.install_super_slot_for_sync(
                         &mut store, memory, guest_va, table, task_jit, slot, &pack, &wasm_hash,
@@ -2560,6 +2645,7 @@ impl SharedJitState {
         let all_inline = task_jit.update_scratch.iter().all(|u| {
             u.target.is_none()
                 || u.delta.op == SlotDeltaOp::Clear
+                || matches!(u.target, Some(JitSlotTarget::Wave18Aot(_)))
                 || task_jit
                     .super_rt
                     .as_ref()
@@ -2706,6 +2792,32 @@ impl SharedJitState {
             }
 
             match u.target {
+                Some(JitSlotTarget::Wave18Aot(binding)) => {
+                    if let Some(rt) = task_jit.super_rt.as_mut() {
+                        rt.clear_slot(&mut store, slot);
+                    }
+                    if binding.is_invalidated() {
+                        if let Some(orig) = task_jit.saved_originals.remove(&slot) {
+                            let _ = table.set(&mut store, idx, orig);
+                        }
+                        task_jit.cursor.apply_delta_slot(SlotDelta {
+                            op: SlotDeltaOp::Clear,
+                            ..u.delta
+                        });
+                        slots_cleared += 1;
+                    } else {
+                        let func = wrap_wave18_slot_func(&mut store, &binding);
+                        if !task_jit.saved_originals.contains_key(&slot)
+                            && let Some(orig) = table.get(&mut store, idx)
+                        {
+                            task_jit.saved_originals.insert(slot, orig);
+                        }
+                        if table.set(&mut store, idx, Ref::Func(Some(func))).is_ok() {
+                            task_jit.cursor.apply_delta_slot(u.delta);
+                            super_coalesced += 1;
+                        }
+                    }
+                }
                 Some(JitSlotTarget::Super(pack, wasm_hash)) => {
                     if self
                         .install_super_slot_for_sync_async(
@@ -3152,6 +3264,122 @@ impl SharedJitState {
         }
     }
 
+    /// Install a Wave-18 Whole-ELF AOT live dispatch trampoline directly into `slot`,
+    /// bypassing dynamic `kwemu` Wasm compilation and consuming zero `JitBudget` core instances.
+    pub(crate) fn install_wave18_slot<T: 'static>(
+        &self,
+        mut store: impl AsContextMut<Data = T>,
+        task_jit: &mut TaskJitState,
+        slot: u32,
+        binding: Arc<Wave18AotSlot>,
+    ) -> Result<()> {
+        if !self.core.enabled {
+            return Err(format_err!("guest JIT disabled"));
+        }
+        let table = task_jit
+            .table
+            .ok_or_else(|| format_err!("kernel exports no __indirect_function_table"))?;
+        let idx = u64::from(slot);
+        if idx >= table.size(&store) {
+            return Err(format_err!("bad jit table slot {slot}"));
+        }
+        {
+            let mut budget = lock_or_recover(&self.core.budget);
+            if budget.live_slots >= MAX_LIVE_JIT_SLOTS {
+                return Err(format_err!("live JIT slot cap reached"));
+            }
+            budget.live_slots += 1;
+        }
+        let func = wrap_wave18_slot_func(&mut store, &binding);
+        if let Some(rt) = task_jit.super_rt.as_mut() {
+            rt.clear_slot(&mut store, slot);
+        }
+        if !task_jit.saved_originals.contains_key(&slot)
+            && let Some(orig) = table.get(&mut store, idx)
+        {
+            task_jit.saved_originals.insert(slot, orig);
+        }
+        if let Err(err) = table.set(&mut store, idx, Ref::Func(Some(func))) {
+            let mut budget = lock_or_recover(&self.core.budget);
+            budget.live_slots = budget.live_slots.saturating_sub(1);
+            return Err(err);
+        }
+        self.record_installed_slot(
+            task_jit,
+            slot,
+            [0u8; 32],
+            JitTier::Tier1,
+            JitSlotTarget::Wave18Aot(binding),
+            0,
+            0,
+            0.0,
+            CompileSource::MemoryHit(JitTier::Tier1),
+        );
+        Ok(())
+    }
+
+    /// Atomically invalidate and clear all Wave-18 AOT slots matching `build_id` (and
+    /// overlapping `[va_start, va_start + len)` when `len > 0`) on this vCPU, bumping
+    /// the sync generation so all task `Store`s restore their fallback stubs.
+    pub(crate) fn invalidate_wave18_slots(
+        &self,
+        build_id: Option<&str>,
+        va_start: u64,
+        len: u64,
+    ) -> usize {
+        if !self.core.enabled {
+            return 0;
+        }
+        let req_end = va_start.saturating_add(len);
+        let mut cleared_slots = 0usize;
+        let mut released: Vec<(usize, usize)> = Vec::new();
+        {
+            let mut inner = lock_or_recover(&self.core.inner);
+            let slots_to_clear: Vec<u32> = inner
+                .slots
+                .iter()
+                .filter_map(|(&slot, entry)| {
+                    let Some(JitSlotTarget::Wave18Aot(ref binding)) = entry.target else {
+                        return None;
+                    };
+                    if let Some(bid) = build_id
+                        && binding.build_id != bid
+                    {
+                        return None;
+                    }
+                    if len > 0 && !(binding.entry_pc >= va_start && binding.entry_pc < req_end) {
+                        return None;
+                    }
+                    binding.invalidate();
+                    Some(slot)
+                })
+                .collect();
+            for slot in slots_to_clear {
+                if let Some(entry) = inner.slots.get_mut(&slot)
+                    && entry.target.is_some()
+                {
+                    let (_prev_ep, next_ep) = self.core.tracker.clear_slot(slot);
+                    let input_bytes = std::mem::take(&mut entry.input_bytes);
+                    let native_bytes = std::mem::take(&mut entry.charged_native_bytes);
+                    entry.target = None;
+                    entry.epoch = next_ep;
+                    inner.live_slots = inner.live_slots.saturating_sub(1);
+                    inner.stats.freed += 1;
+                    inner.stats.live = inner.live_slots as u64;
+                    released.push((input_bytes, native_bytes));
+                    cleared_slots += 1;
+                }
+            }
+        }
+        if !released.is_empty() {
+            let mut budget = lock_or_recover(&self.core.budget);
+            for (in_b, nat_b) in released {
+                budget.release_slot(in_b, nat_b);
+            }
+        }
+        cleared_slots
+    }
+
     /// Free `slot`, clearing any Super-Module SMC witness global, restoring the saved fallback
     /// table entry, and broadcasting the generation bump.
     pub(crate) fn free<T: 'static>(
@@ -3176,6 +3404,9 @@ impl SharedJitState {
             if let Some(entry) = inner.slots.get_mut(&slot)
                 && entry.target.is_some()
             {
+                if let Some(JitSlotTarget::Wave18Aot(ref binding)) = entry.target {
+                    binding.invalidate();
+                }
                 let (prev_ep, next_ep) = self.core.tracker.clear_slot(slot);
                 let input_bytes = std::mem::take(&mut entry.input_bytes);
                 let native_bytes = std::mem::take(&mut entry.charged_native_bytes);

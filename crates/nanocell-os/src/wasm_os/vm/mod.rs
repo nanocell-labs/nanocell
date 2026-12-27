@@ -223,6 +223,7 @@ pub(crate) fn base_vm_config() -> Config {
     cfg.wasm_relaxed_simd(true);
     cfg.wasm_tail_call(true);
     cfg.wasm_wide_arithmetic(true);
+    cfg.wasm_function_references(true);
     cfg.wasm_branch_hinting(true);
     cfg.epoch_interruption(true);
     // Disable lazy table initialization so indirect calls (`call_indirect` / JIT chaining)
@@ -339,6 +340,8 @@ fn build_vm_engine_for_memory_inner(
         // layout (~500–800 KiB) exceeds the generic 256 KiB default; `max_core_instance_size`
         // in Wasmtime 52 is purely a per-module validation ceiling (0 extra VA reserved).
         pool.max_core_instance_size(2 * 1024 * 1024);
+        // Allow Wave-18 Whole-ELF AOT packs (3 shared memory imports + 1 local 64 KiB BLR
+        // hash-table memory, plus 2 local indirect-call tables) inside pooled VM engines.
         // Guest JIT blocks each instantiate a lightweight core `Instance` sharing `env.memory`
         // and `env.table` (0 pooled memories/tables). On >= 4 GiB hosts, give core-instance
         // metadata generous headroom (up to 16,384 slots) so multi-process workloads (CPython,
@@ -350,15 +353,26 @@ fn build_vm_engine_for_memory_inner(
             base_instances
         };
         pool.total_core_instances(target_instances);
+        #[allow(unused_mut)]
+        let mut min_tables_per_module: u32 = 4;
+        #[allow(unused_mut)]
+        let mut min_memories_per_module: u32 = 4;
         #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
         {
             // Wrapped continuation kernels use 3 tables (`__indirect_function_table`,
             // `$cont_slots`, `$idle_pool`) and 2 memories (`env.memory`, `$kw_cont_keys`).
             // Keep `table_elements` as tuned by `build_pooling_allocation_config` (32,768 on
             // tight containers, 65,536 on medium/large hosts — always >= `WRAPPED_KERNEL_MIN_TABLE_ELEMENTS`).
-            pool.max_tables_per_module(stack_switch::WRAPPED_KERNEL_TABLES_PER_MODULE)
-                .max_memories_per_module(stack_switch::WRAPPED_KERNEL_MEMORIES_PER_MODULE);
+            min_tables_per_module =
+                min_tables_per_module.max(stack_switch::WRAPPED_KERNEL_TABLES_PER_MODULE);
+            min_memories_per_module =
+                min_memories_per_module.max(stack_switch::WRAPPED_KERNEL_MEMORIES_PER_MODULE);
         }
+        // Wave-18 Whole-ELF AOT packs import up to 3 shared memories (`env.memory`,
+        // `env.guest_va`, optional `env.rodata`) plus 1 private 64 KiB BLR hash memory
+        // (4 memories total) and up to 2 local dispatch tables.
+        pool.max_tables_per_module(min_tables_per_module)
+            .max_memories_per_module(min_memories_per_module);
         cfg.async_stack_size(artifacts::pooling_async_stack_size(host_mem_bytes));
         cfg.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pool));
         if let Ok(engine) = Engine::new(&cfg) {
@@ -959,6 +973,7 @@ struct Vcpu {
     started: AtomicBool,
     jit: SharedJitState,
     hw_mmu: Option<HwMmuAperture>,
+    aot_live: Mutex<AotLiveVcpuState>,
     wait_addr: AtomicU64,
     /// `true` while this vCPU is parked inside native [`AtomicWaiter`] (`__ulock_wait` /
     /// `SYS_futex` / striped fallback) rather than Wasmtime's `SharedMemory` waiter table.
@@ -969,10 +984,13 @@ struct Vcpu {
 
 
 mod host_ext;
+mod wave18_aot;
 #[allow(unused_imports)]
 pub(crate) use host_ext::HostExtStatsSnapshot;
 #[allow(unused_imports)]
 use host_ext::*;
+#[allow(unused_imports)]
+use wave18_aot::*;
 
 struct VmState {
     engine: Engine,
@@ -1022,6 +1040,9 @@ struct VmState {
     io_ring_irqs_raised: AtomicU64,
     io_ring_net_drained: AtomicU64,
     elf_buildid: ElfBuildIdState,
+    /// Lazily discovered byte offset of `hw_perm_base` inside `struct kw_cpu` (extracted from
+    /// `kwemu`'s own emitted JIT Wasm `initPtrs` prologue; `0` = not yet observed).
+    hw_perm_base_off: AtomicU32,
     vsock: OnceLock<Arc<VsockHost>>,
     net: OnceLock<Arc<SlirpNetStack>>,
     snapshot_waiter: Mutex<Option<mpsc::SyncSender<Result<VmSnapshot>>>>,
@@ -1203,6 +1224,7 @@ impl HostExtHandler for VmState {
             return Err(-EOPNOTSUPP);
         }
         self.elf_buildid.on_unmap(ev);
+        self.invalidate_wave18_on_unmap(ev);
         Ok(())
     }
 
@@ -2807,6 +2829,7 @@ impl VmInstance {
                     hw_mmu: mem0_backing
                         .as_ref()
                         .and_then(|b| HwMmuAperture::new(&engine, Arc::clone(b))),
+                    aot_live: Mutex::new(AotLiveVcpuState::new()),
                     wait_addr: AtomicU64::new(NO_WAIT),
                     wait_native: AtomicBool::new(false),
                     last_monotonic_ns: AtomicU64::new(0),
@@ -2823,6 +2846,7 @@ impl VmInstance {
             io_ring_irqs_raised: AtomicU64::new(0),
             io_ring_net_drained: AtomicU64::new(0),
             elf_buildid: ElfBuildIdState::new(aot_registry.or_else(jit::aot_pack_registry)),
+            hw_perm_base_off: AtomicU32::new(0),
             vsock: OnceLock::new(),
             net: OnceLock::new(),
             snapshot_waiter: Mutex::new(None),
@@ -2941,6 +2965,7 @@ impl VmInstance {
                         vm.accel.on_snapshot_restore();
                         lock_or_recover(&vm.io_rings).clear();
                         vm.elf_buildid.clear_on_snapshot_restore();
+                        vm.clear_wave18_on_snapshot_restore();
                         vm.dax.on_snapshot_restore(vm.memory_bytes);
                         if let (Some(net), Some(mac)) = (vm.net.get(), snap.net_mac) {
                             net.restore_mac(mac);
@@ -3266,6 +3291,26 @@ impl VmInstance {
                 .state
                 .elf_buildid
                 .aot_pack_invalidations
+                .load(Ordering::Relaxed),
+            aot_live_slots_installed: self
+                .state
+                .elf_buildid
+                .aot_live_slots_installed
+                .load(Ordering::Relaxed),
+            aot_live_calls: self
+                .state
+                .elf_buildid
+                .aot_live_calls
+                .load(Ordering::Relaxed),
+            aot_live_returns: self
+                .state
+                .elf_buildid
+                .aot_live_returns
+                .load(Ordering::Relaxed),
+            aot_live_bailouts: self
+                .state
+                .elf_buildid
+                .aot_live_bailouts
                 .load(Ordering::Relaxed),
             elf_active_mappings: self.state.elf_buildid.active_mapping_count(),
             elf_last_map_event: lock_or_recover(&self.state.elf_buildid.last_map_event).clone(),
