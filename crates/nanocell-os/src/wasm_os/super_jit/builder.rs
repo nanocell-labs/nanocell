@@ -549,7 +549,7 @@ impl SuperJitBuilder {
         st.seen_hashes.insert(wasm_hash);
         st.accumulated_bytes = st.accumulated_bytes.saturating_add(wasm_bytes.len());
         st.accumulated.push(CachedInputEntry {
-            module: InputModule::from_hash_and_bytes(wasm_hash, wasm_bytes.to_vec(), compile_idx),
+            module: InputModule::from_hash_and_bytes(wasm_hash, wasm_bytes, compile_idx),
             last_used_seq: seq,
         });
         st.stats.blocks_recorded += 1;

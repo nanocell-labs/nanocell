@@ -63,7 +63,7 @@ pub(super) struct ParsedModule {
     pub(super) sha256: [u8; 32],
     pub(super) sha256_hex: String,
     pub(super) compile_idx: usize,
-    pub(super) wasm_bytes: Vec<u8>,
+    pub(super) wasm_bytes: Arc<[u8]>,
     pub(super) mem0_ty: Option<MemoryType>,
     pub(super) guest_va_ty: Option<MemoryType>,
     pub(super) table_ty: Option<TableType>,
@@ -492,20 +492,7 @@ pub(super) fn parse_single_module(input: &InputModule, enforce_sandbox_ops: bool
         for op_res in ops {
             let op = op_res?;
             if enforce_sandbox_ops {
-                match op {
-                    Operator::MemoryGrow { .. } => bail!("JIT module forbids memory.grow"),
-                    Operator::TableGrow { .. } => bail!("JIT module forbids table.grow"),
-                    Operator::TableSet { .. }
-                    | Operator::TableCopy { .. }
-                    | Operator::TableInit { .. }
-                    | Operator::TableFill { .. } => {
-                        bail!("JIT module forbids table mutation ops")
-                    }
-                    Operator::MemoryAtomicWait32 { .. } | Operator::MemoryAtomicWait64 { .. } => {
-                        bail!("JIT module forbids memory.atomic.wait")
-                    }
-                    _ => {}
-                }
+                crate::wasm_os::jit::check_forbidden_jit_op(&op)?;
             }
             match op {
                 Operator::Unreachable | Operator::Return => {
@@ -661,196 +648,14 @@ pub(super) fn parse_single_module(input: &InputModule, enforce_sandbox_ops: bool
                     }
                     stack.push(AbsVal::Dyn);
                 }
-                Operator::GlobalGet { .. }
-                | Operator::I32Const { .. }
-                | Operator::F32Const { .. }
-                | Operator::F64Const { .. }
-                | Operator::V128Const { .. }
-                | Operator::MemorySize { .. }
-                | Operator::RefNull { .. }
-                | Operator::RefFunc { .. } => {
-                    stack.push(AbsVal::Dyn);
-                }
-                Operator::GlobalSet { .. } => {
-                    pop1(&mut stack, &frames);
-                }
-                // Stores (including SharedMemory atomic stores) pop 2.
-                Operator::I32Store { .. }
-                | Operator::I64Store { .. }
-                | Operator::F32Store { .. }
-                | Operator::F64Store { .. }
-                | Operator::I32Store8 { .. }
-                | Operator::I32Store16 { .. }
-                | Operator::I64Store8 { .. }
-                | Operator::I64Store16 { .. }
-                | Operator::I64Store32 { .. }
-                | Operator::I32AtomicStore { .. }
-                | Operator::I64AtomicStore { .. }
-                | Operator::I32AtomicStore8 { .. }
-                | Operator::I32AtomicStore16 { .. }
-                | Operator::I64AtomicStore8 { .. }
-                | Operator::I64AtomicStore16 { .. }
-                | Operator::I64AtomicStore32 { .. }
-                | Operator::V128Store { .. }
-                | Operator::V128Store8Lane { .. }
-                | Operator::V128Store16Lane { .. }
-                | Operator::V128Store32Lane { .. }
-                | Operator::V128Store64Lane { .. }
-                | Operator::TableSet { .. } => {
-                    pop1(&mut stack, &frames);
-                    pop1(&mut stack, &frames);
-                }
-                Operator::MemoryCopy { .. }
-                | Operator::MemoryFill { .. }
-                | Operator::TableCopy { .. }
-                | Operator::TableFill { .. } => {
-                    pop1(&mut stack, &frames);
-                    pop1(&mut stack, &frames);
-                    pop1(&mut stack, &frames);
-                }
-                // Wide arithmetic (2 -> 2 or 4 -> 2).
-                Operator::I64Add128 | Operator::I64Sub128 => {
-                    for _ in 0..4 {
+                _ => {
+                    let (pops, pushes) = op_default_stack_arity(&op);
+                    for _ in 0..pops {
                         pop1(&mut stack, &frames);
                     }
-                    stack.push(AbsVal::Dyn);
-                    stack.push(AbsVal::Dyn);
-                }
-                Operator::I64MulWideS | Operator::I64MulWideU => {
-                    pop1(&mut stack, &frames);
-                    pop1(&mut stack, &frames);
-                    stack.push(AbsVal::Dyn);
-                    stack.push(AbsVal::Dyn);
-                }
-                // Ternary SIMD & atomic cmpxchg (3 -> 1).
-                Operator::V128Bitselect
-                | Operator::F32x4RelaxedMadd
-                | Operator::F32x4RelaxedNmadd
-                | Operator::F64x2RelaxedMadd
-                | Operator::F64x2RelaxedNmadd
-                | Operator::I8x16RelaxedLaneselect
-                | Operator::I16x8RelaxedLaneselect
-                | Operator::I32x4RelaxedLaneselect
-                | Operator::I64x2RelaxedLaneselect
-                | Operator::I32x4RelaxedDotI8x16I7x16AddS
-                | Operator::I32AtomicRmwCmpxchg { .. }
-                | Operator::I64AtomicRmwCmpxchg { .. }
-                | Operator::I32AtomicRmw8CmpxchgU { .. }
-                | Operator::I32AtomicRmw16CmpxchgU { .. }
-                | Operator::I64AtomicRmw8CmpxchgU { .. }
-                | Operator::I64AtomicRmw16CmpxchgU { .. }
-                | Operator::I64AtomicRmw32CmpxchgU { .. } => {
-                    pop1(&mut stack, &frames);
-                    pop1(&mut stack, &frames);
-                    pop1(&mut stack, &frames);
-                    stack.push(AbsVal::Dyn);
-                }
-                // Unary loads (including atomic loads), conversions & checks (1 -> 1).
-                Operator::I32Load { .. }
-                | Operator::I64Load { .. }
-                | Operator::F32Load { .. }
-                | Operator::F64Load { .. }
-                | Operator::I32Load8S { .. }
-                | Operator::I32Load8U { .. }
-                | Operator::I32Load16S { .. }
-                | Operator::I32Load16U { .. }
-                | Operator::I64Load8S { .. }
-                | Operator::I64Load8U { .. }
-                | Operator::I64Load16S { .. }
-                | Operator::I64Load16U { .. }
-                | Operator::I64Load32S { .. }
-                | Operator::I64Load32U { .. }
-                | Operator::I32AtomicLoad { .. }
-                | Operator::I64AtomicLoad { .. }
-                | Operator::I32AtomicLoad8U { .. }
-                | Operator::I32AtomicLoad16U { .. }
-                | Operator::I64AtomicLoad8U { .. }
-                | Operator::I64AtomicLoad16U { .. }
-                | Operator::I64AtomicLoad32U { .. }
-                | Operator::V128Load { .. }
-                | Operator::V128Load8x8S { .. }
-                | Operator::V128Load8x8U { .. }
-                | Operator::V128Load16x4S { .. }
-                | Operator::V128Load16x4U { .. }
-                | Operator::V128Load32x2S { .. }
-                | Operator::V128Load32x2U { .. }
-                | Operator::V128Load8Splat { .. }
-                | Operator::V128Load16Splat { .. }
-                | Operator::V128Load32Splat { .. }
-                | Operator::V128Load64Splat { .. }
-                | Operator::V128Load32Zero { .. }
-                | Operator::V128Load64Zero { .. }
-                | Operator::I32Eqz
-                | Operator::I64Eqz
-                | Operator::I32Clz
-                | Operator::I32Ctz
-                | Operator::I32Popcnt
-                | Operator::I64Clz
-                | Operator::I64Ctz
-                | Operator::I64Popcnt
-                | Operator::I32WrapI64
-                | Operator::I64ExtendI32S
-                | Operator::I64ExtendI32U
-                | Operator::I32Extend8S
-                | Operator::I32Extend16S
-                | Operator::I64Extend8S
-                | Operator::I64Extend16S
-                | Operator::I64Extend32S
-                | Operator::F32Abs
-                | Operator::F32Neg
-                | Operator::F32Ceil
-                | Operator::F32Floor
-                | Operator::F32Trunc
-                | Operator::F32Nearest
-                | Operator::F32Sqrt
-                | Operator::F64Abs
-                | Operator::F64Neg
-                | Operator::F64Ceil
-                | Operator::F64Floor
-                | Operator::F64Trunc
-                | Operator::F64Nearest
-                | Operator::F64Sqrt
-                | Operator::I32TruncF32S
-                | Operator::I32TruncF32U
-                | Operator::I32TruncF64S
-                | Operator::I32TruncF64U
-                | Operator::I64TruncF32S
-                | Operator::I64TruncF32U
-                | Operator::I64TruncF64S
-                | Operator::I64TruncF64U
-                | Operator::I32TruncSatF32S
-                | Operator::I32TruncSatF32U
-                | Operator::I32TruncSatF64S
-                | Operator::I32TruncSatF64U
-                | Operator::I64TruncSatF32S
-                | Operator::I64TruncSatF32U
-                | Operator::I64TruncSatF64S
-                | Operator::I64TruncSatF64U
-                | Operator::F32ConvertI32S
-                | Operator::F32ConvertI32U
-                | Operator::F32ConvertI64S
-                | Operator::F32ConvertI64U
-                | Operator::F32DemoteF64
-                | Operator::F64ConvertI32S
-                | Operator::F64ConvertI32U
-                | Operator::F64ConvertI64S
-                | Operator::F64ConvertI64U
-                | Operator::F64PromoteF32
-                | Operator::I32ReinterpretF32
-                | Operator::I64ReinterpretF64
-                | Operator::F32ReinterpretI32
-                | Operator::F64ReinterpretI64
-                | Operator::RefIsNull
-                | Operator::TableGet { .. }
-                | Operator::MemoryGrow { .. } => {
-                    pop1(&mut stack, &frames);
-                    stack.push(AbsVal::Dyn);
-                }
-                // Default binary ops (including atomic RMW add/sub/and/or/xor/xchg: 2 -> 1).
-                _ => {
-                    pop1(&mut stack, &frames);
-                    pop1(&mut stack, &frames);
-                    stack.push(AbsVal::Dyn);
+                    for _ in 0..pushes {
+                        stack.push(AbsVal::Dyn);
+                    }
                 }
             }
         }
@@ -938,7 +743,7 @@ pub(super) fn parse_single_module(input: &InputModule, enforce_sandbox_ops: bool
         sha256: input.sha256,
         sha256_hex: input.sha256_hex(),
         compile_idx: input.compile_idx,
-        wasm_bytes: input.wasm_bytes.clone(),
+        wasm_bytes: Arc::clone(&input.wasm_bytes),
         mem0_ty,
         guest_va_ty,
         table_ty,
@@ -1832,15 +1637,32 @@ pub(super) fn step_stack_origin(
                 stack.push(StackOrigin::Other);
             }
         }
+        _ => {
+            let (pops, pushes) = op_default_stack_arity(op);
+            for _ in 0..pops {
+                pop_origin(stack, frames);
+            }
+            for _ in 0..pushes {
+                stack.push(StackOrigin::Other);
+            }
+        }
+    }
+}
+
+/// Shared `(pops, pushes)` stack arity table for standard Wasm operators used by both
+/// `parse_single_module` (PC-flow analysis) and `step_stack_origin` (pointer-origin tracking).
+pub(super) fn op_default_stack_arity(op: &Operator<'_>) -> (usize, usize) {
+    match *op {
         Operator::GlobalGet { .. }
+        | Operator::I32Const { .. }
+        | Operator::I64Const { .. }
         | Operator::F32Const { .. }
         | Operator::F64Const { .. }
         | Operator::V128Const { .. }
         | Operator::MemorySize { .. }
         | Operator::RefNull { .. }
-        | Operator::RefFunc { .. } => {
-            stack.push(StackOrigin::Other);
-        }
+        | Operator::RefFunc { .. } => (0, 1),
+        Operator::GlobalSet { .. } => (1, 0),
         Operator::I32Store { .. }
         | Operator::I64Store { .. }
         | Operator::F32Store { .. }
@@ -1862,31 +1684,13 @@ pub(super) fn step_stack_origin(
         | Operator::V128Store16Lane { .. }
         | Operator::V128Store32Lane { .. }
         | Operator::V128Store64Lane { .. }
-        | Operator::TableSet { .. } => {
-            pop_origin(stack, frames);
-            pop_origin(stack, frames);
-        }
+        | Operator::TableSet { .. } => (2, 0),
         Operator::MemoryCopy { .. }
         | Operator::MemoryFill { .. }
         | Operator::TableCopy { .. }
-        | Operator::TableFill { .. } => {
-            pop_origin(stack, frames);
-            pop_origin(stack, frames);
-            pop_origin(stack, frames);
-        }
-        Operator::I64Add128 | Operator::I64Sub128 => {
-            for _ in 0..4 {
-                pop_origin(stack, frames);
-            }
-            stack.push(StackOrigin::Other);
-            stack.push(StackOrigin::Other);
-        }
-        Operator::I64MulWideS | Operator::I64MulWideU => {
-            pop_origin(stack, frames);
-            pop_origin(stack, frames);
-            stack.push(StackOrigin::Other);
-            stack.push(StackOrigin::Other);
-        }
+        | Operator::TableFill { .. } => (3, 0),
+        Operator::I64Add128 | Operator::I64Sub128 => (4, 2),
+        Operator::I64MulWideS | Operator::I64MulWideU => (2, 2),
         Operator::V128Bitselect
         | Operator::F32x4RelaxedMadd
         | Operator::F32x4RelaxedNmadd
@@ -1903,12 +1707,7 @@ pub(super) fn step_stack_origin(
         | Operator::I32AtomicRmw16CmpxchgU { .. }
         | Operator::I64AtomicRmw8CmpxchgU { .. }
         | Operator::I64AtomicRmw16CmpxchgU { .. }
-        | Operator::I64AtomicRmw32CmpxchgU { .. } => {
-            pop_origin(stack, frames);
-            pop_origin(stack, frames);
-            pop_origin(stack, frames);
-            stack.push(StackOrigin::Other);
-        }
+        | Operator::I64AtomicRmw32CmpxchgU { .. } => (3, 1),
         Operator::I32Load { .. }
         | Operator::I64Load { .. }
         | Operator::F32Load { .. }
@@ -1951,6 +1750,7 @@ pub(super) fn step_stack_origin(
         | Operator::I64Clz
         | Operator::I64Ctz
         | Operator::I64Popcnt
+        | Operator::I32WrapI64
         | Operator::I64ExtendI32S
         | Operator::I64ExtendI32U
         | Operator::I32Extend8S
@@ -2004,15 +1804,9 @@ pub(super) fn step_stack_origin(
         | Operator::F64ReinterpretI64
         | Operator::RefIsNull
         | Operator::TableGet { .. }
-        | Operator::MemoryGrow { .. } => {
-            pop_origin(stack, frames);
-            stack.push(StackOrigin::Other);
-        }
-        _ => {
-            pop_origin(stack, frames);
-            pop_origin(stack, frames);
-            stack.push(StackOrigin::Other);
-        }
+        | Operator::MemoryGrow { .. } => (1, 1),
+        // Default binary ops (including atomic RMW add/sub/and/or/xor/xchg: 2 -> 1).
+        _ => (2, 1),
     }
 }
 

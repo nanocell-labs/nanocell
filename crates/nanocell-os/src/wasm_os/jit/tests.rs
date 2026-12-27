@@ -13,7 +13,6 @@ impl Drop for ResetDiskCacheGuard {
             let mut mgr = lock_or_recover(disk_jit_cache_manager());
             mgr.configured_root = None;
             mgr.explicitly_disabled = false;
-            mgr.stores.clear();
             mgr.super_builders.drain().map(|(_, b)| b).collect()
         };
         drop(old_builders);
@@ -657,67 +656,33 @@ fn disk_jit_cache_roundtrip_corruption_recovery_and_compat_isolation() {
     let (engine, memory) = new_shared_test_jit_env();
     let tag_primary = engine_compat_tag(&engine);
 
-    // 1. Direct packfile write + reload round-trip.
+    // 1. Direct file-backed `.cwasm` atomic write + reload round-trip.
     let wasm_a = build_const_jit_wasm(7001, false);
     let wasm_b = build_const_jit_wasm(7002, false);
-    let wasm_c = build_const_jit_wasm(7003, false);
     let hash_a: [u8; 32] = Sha256::digest(&wasm_a).into();
     let hash_b: [u8; 32] = Sha256::digest(&wasm_b).into();
-    let hash_c: [u8; 32] = Sha256::digest(&wasm_c).into();
     let cwasm_a = engine.precompile_module(&wasm_a).unwrap();
     let cwasm_b = engine.precompile_module(&wasm_b).unwrap();
-    let cwasm_c = engine.precompile_module(&wasm_c).unwrap();
 
-    {
-        let mut cache = DiskJitCache::open_or_load(dir.path(), &tag_primary);
-        assert!(cache.append(hash_a, &cwasm_a));
-        assert!(!cache.append(hash_a, &cwasm_a), "duplicate hash should be ignored");
-        assert!(cache.append(hash_b, &cwasm_b));
-    }
+    configure_disk_jit_cache(dir.path(), &engine);
+    write_private_cwasm_atomic(&cwasm_file_path_for(dir.path(), &tag_primary, &hash_a), &cwasm_a)
+        .unwrap();
+    write_private_cwasm_atomic(&cwasm_file_path_for(dir.path(), &tag_primary, &hash_b), &cwasm_b)
+        .unwrap();
 
-    // Reload fresh index and verify both entries deserialize and execute cleanly.
-    {
-        let mut reloaded = DiskJitCache::open_or_load(dir.path(), &tag_primary);
-        assert_eq!(reloaded.entries.len(), 2);
-        let bytes_a = reloaded.get_bytes(&hash_a).unwrap();
-        // SAFETY: `bytes_a` came from our just-written packfile for `engine`.
-        let mod_a = unsafe { Module::deserialize(&engine, &bytes_a).unwrap() };
-        let mut store = new_store(&engine);
-        let inst = Instance::new(&mut store, &mod_a, &[]).unwrap();
-        let val = inst
-            .get_typed_func::<(), i32>(&mut store, "f")
-            .unwrap()
-            .call(&mut store, ())
-            .unwrap();
-        assert_eq!(val, 7001);
-    }
+    // Verify file-backed `Module::deserialize_file` loads and executes cleanly.
+    let (mod_a, _, _) = try_load_from_disk_cache(&engine, &hash_a, None).unwrap();
+    let mut store = new_store(&engine);
+    let inst = Instance::new(&mut store, &mod_a, &[]).unwrap();
+    let val = inst
+        .get_typed_func::<(), i32>(&mut store, "f")
+        .unwrap()
+        .call(&mut store, ())
+        .unwrap();
+    assert_eq!(val, 7001);
 
-    // 2. Append a corrupted trailing record (bad checksum + truncated bytes), reload, and
-    //    verify valid entries survive and subsequent appends succeed cleanly.
-    let pack_path = DiskJitCache::packfile_path(dir.path(), &tag_primary);
-    {
-        let mut f = OpenOptions::new().append(true).open(&pack_path).unwrap();
-        // Fake record with bad checksum
-        f.write_all(&[0xAAu8; 32]).unwrap();
-        f.write_all(&16u32.to_le_bytes()).unwrap();
-        f.write_all(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes()).unwrap();
-        f.write_all(&[0x55u8; 10]).unwrap(); // truncated payload
-    }
-    {
-        let mut recovered = DiskJitCache::open_or_load(dir.path(), &tag_primary);
-        assert_eq!(recovered.entries.len(), 2);
-        assert!(recovered.get_bytes(&hash_a).is_some());
-        assert!(recovered.get_bytes(&hash_b).is_some());
-        assert!(recovered.append(hash_c, &cwasm_c));
-    }
-    {
-        let mut reloaded_after_append = DiskJitCache::open_or_load(dir.path(), &tag_primary);
-        assert_eq!(reloaded_after_append.entries.len(), 3);
-        assert!(reloaded_after_append.get_bytes(&hash_c).is_some());
-    }
-
-    // 3. Engine compatibility tag isolation: a differently configured Engine must map to a
-    //    distinct packfile tag and must not read entries from `tag_primary`.
+    // 2. Engine compatibility tag isolation: a differently configured Engine must map to a
+    //    distinct compat tag and must not read entries from `tag_primary`.
     let mut alt_cfg = wasmtime::Config::new();
     alt_cfg.wasm_threads(true);
     alt_cfg.shared_memory(true);
@@ -729,15 +694,14 @@ fn disk_jit_cache_roundtrip_corruption_recovery_and_compat_isolation() {
         tag_primary, tag_alt,
         "different engine configurations must produce distinct compat tags"
     );
-    let alt_cache = DiskJitCache::open_or_load(dir.path(), &tag_alt);
     assert!(
-        alt_cache.entries.is_empty(),
+        try_load_from_disk_cache(&alt_engine, &hash_a, None).is_none(),
         "isolated compat tag must not see entries from another engine"
     );
 
-    // 4. End-to-end `configure_disk_jit_cache` + `SharedJitState::compile` round-trip:
-    //    cold compile -> Tier-1 background persists to disk -> evict from memory cache ->
-    //    second compile hits disk cache without invoking Tier-0!
+    // 3. End-to-end `configure_disk_jit_cache` + `SharedJitState::compile` round-trip:
+    //    cold compile -> Tier-1 background persists `.cwasm` -> evict from memory cache ->
+    //    second compile hits file-backed disk cache without invoking Tier-0!
     configure_disk_jit_cache(dir.path(), &engine);
 
     let e2e_ret = ((std::process::id() as i32).wrapping_mul(17)) ^ 0x2468_1357;
@@ -758,17 +722,13 @@ fn disk_jit_cache_roundtrip_corruption_recovery_and_compat_isolation() {
     }
     assert_eq!(shared1.snapshot().tier1_upgraded, 1);
 
-    // Evict from in-memory global cache and force a fresh reload from disk packfile.
+    // Evict from in-memory global cache and force a fresh reload from `.cwasm` file on disk.
     {
         let mut gcache = lock_or_recover(global_jit_cache());
         if let Some(evicted) = gcache.map.remove(&e2e_hash) {
             gcache.total_native_bytes =
                 gcache.total_native_bytes.saturating_sub(evicted.cached.native_bytes);
         }
-    }
-    {
-        let mut mgr = lock_or_recover(disk_jit_cache_manager());
-        mgr.stores.clear();
     }
     configure_disk_jit_cache(dir.path(), &engine);
 
@@ -972,24 +932,17 @@ fn disk_cache_hit_promotes_to_memory_and_index_handles_bad_magic_and_checksum() 
     let (engine, memory) = new_shared_test_jit_env();
     let tag = engine_compat_tag(&engine);
 
-    // 1. Bad magic header resets packfile so subsequent appends succeed cleanly.
-    let pack_path = DiskJitCache::packfile_path(dir.path(), &tag);
-    fs::write(&pack_path, b"NOTMAGIC_CORRUPT_HEADER").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&pack_path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    // 1. Empty payload rejected; valid atomic `.cwasm` write succeeds.
     let unique_ret = ((std::process::id() as i32).wrapping_mul(41)) ^ 0x6b2c_91d3;
     let wasm = build_const_jit_wasm(unique_ret, false);
     let wasm_hash: [u8; 32] = Sha256::digest(&wasm).into();
     let cwasm = engine.precompile_module(&wasm).unwrap();
-    {
-        let mut cache = DiskJitCache::open_or_load(dir.path(), &tag);
-        assert!(cache.entries.is_empty());
-        assert!(!cache.append(wasm_hash, &[]), "empty payload must be rejected");
-        assert!(cache.append(wasm_hash, &cwasm));
-    }
+    let cwasm_path = cwasm_file_path_for(dir.path(), &tag, &wasm_hash);
+    assert!(
+        write_private_cwasm_atomic(&cwasm_path, &[]).is_err(),
+        "empty payload must be rejected"
+    );
+    write_private_cwasm_atomic(&cwasm_path, &cwasm).unwrap();
 
     // Ensure module starts cold in memory so first compile hits disk cache.
     {
@@ -1015,14 +968,10 @@ fn disk_cache_hit_promotes_to_memory_and_index_handles_bad_magic_and_checksum() 
     assert_eq!(snap1.cache_hits, 1);
     assert_eq!(snap1.tier0_compiled, 0);
 
-    // Remove the packfile AND clear DiskJitCacheManager so any disk lookup would fail.
-    let _ = fs::remove_file(&pack_path);
-    {
-        let mut mgr = lock_or_recover(disk_jit_cache_manager());
-        mgr.stores.clear();
-    }
+    // Remove the `.cwasm` file so any disk lookup would fail.
+    let _ = fs::remove_file(&cwasm_path);
 
-    // Second compile MUST hit memory directly without touching disk or re-verifying checksums.
+    // Second compile MUST hit memory directly without touching disk.
     assert_eq!(
         shared.compile(&mut store, &engine, &memory, None, &mut task_jit, &wasm, 2, 0),
         0
@@ -1035,37 +984,21 @@ fn disk_cache_hit_promotes_to_memory_and_index_handles_bad_magic_and_checksum() 
     );
     assert_eq!(snap2.tier0_compiled, 0);
 
-    // 2. Corrupt payload byte (valid record length, bad FNV-1a checksum): lazy index loads
-    //    header, then `get_bytes` detects mismatch and evicts the corrupt entry from index.
+    // 2. Corrupt `.cwasm` payload on disk must be cleanly rejected by Wasmtime header validation.
     let corrupt_dir = tempfile::tempdir().unwrap();
-    let corrupt_path = DiskJitCache::packfile_path(corrupt_dir.path(), &tag);
+    let corrupt_path = cwasm_file_path_for(corrupt_dir.path(), &tag, &wasm_hash);
+    fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
+    fs::write(&corrupt_path, b"NOTMAGIC_CORRUPT_CWASM_PAYLOAD").unwrap();
+    #[cfg(unix)]
     {
-        let mut cache = DiskJitCache::open_or_load(corrupt_dir.path(), &tag);
-        assert!(cache.append(wasm_hash, &cwasm));
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&corrupt_path, fs::Permissions::from_mode(0o600)).unwrap();
     }
-    {
-        let mut bytes = fs::read(&corrupt_path).unwrap();
-        let payload_start = DISK_JIT_MAGIC.len() + DISK_JIT_RECORD_HEADER_BYTES;
-        bytes[payload_start] ^= 0xFF;
-        fs::write(&corrupt_path, &bytes).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&corrupt_path, fs::Permissions::from_mode(0o600)).unwrap();
-        }
-    }
-    {
-        let mut reloaded = DiskJitCache::open_or_load(corrupt_dir.path(), &tag);
-        assert!(reloaded.entries.contains_key(&wasm_hash));
-        assert!(
-            reloaded.get_bytes(&wasm_hash).is_none(),
-            "corrupted payload checksum must be rejected"
-        );
-        assert!(
-            !reloaded.entries.contains_key(&wasm_hash),
-            "corrupted entry must be evicted from in-memory index on mismatch"
-        );
-    }
+    configure_disk_jit_cache(corrupt_dir.path(), &engine);
+    assert!(
+        try_load_from_disk_cache(&engine, &wasm_hash, None).is_none(),
+        "corrupted .cwasm must be rejected"
+    );
 }
 
 #[test]
@@ -1697,11 +1630,10 @@ fn super_jit_builder_coalesces_warm_reloads_and_smc_invalidates_on_free_and_over
         }
     }
     let tag = engine_compat_tag(&engine);
-    let _ = fs::remove_file(DiskJitCache::packfile_path(dir.path(), &tag));
+    let _ = fs::remove_dir_all(dir.path().join(format!("jit-cwasm-{tag}")));
     {
         let old_builders: Vec<Arc<SuperJitBuilder>> = {
             let mut mgr = lock_or_recover(disk_jit_cache_manager());
-            mgr.stores.clear();
             mgr.super_builders.drain().map(|(_, b)| b).collect()
         };
         drop(old_builders);
@@ -2374,11 +2306,10 @@ fn aot_pack_auto_seeds_super_jit_and_merges_with_live_kwemu_fn_fragments() {
         }
     }
     let tag = engine_compat_tag(&engine);
-    let _ = fs::remove_file(DiskJitCache::packfile_path(dir.path(), &tag));
+    let _ = fs::remove_dir_all(dir.path().join(format!("jit-cwasm-{tag}")));
     {
         let old_builders: Vec<Arc<SuperJitBuilder>> = {
             let mut mgr = lock_or_recover(disk_jit_cache_manager());
-            mgr.stores.clear();
             mgr.super_builders.drain().map(|(_, b)| b).collect()
         };
         drop(old_builders);
@@ -3217,16 +3148,15 @@ fn disk_jit_cache_warm_second_session_100pct_hit_rate_across_kwemu_fn_metadata_a
     assert_eq!(shared1.snapshot().tier1_upgraded, BLOCKS as u64);
 
     // 2. Simulate a brand-new OS process (Session 2): wipe in-memory `GLOBAL_JIT_CACHE` and
-    //    reload `DiskJitCache` from disk.
+    //    reload file-backed `.cwasm` entries from disk.
     {
         let mut gcache = lock_or_recover(global_jit_cache());
         gcache.map.clear();
-        gcache.order.clear();
+        gcache.lru.clear();
         gcache.total_native_bytes = 0;
     }
     {
         let mut mgr = lock_or_recover(disk_jit_cache_manager());
-        mgr.stores.clear();
         mgr.super_builders.clear();
     }
     configure_disk_jit_cache(dir.path(), &engine);
@@ -3287,32 +3217,19 @@ fn disk_jit_cache_warm_second_session_100pct_hit_rate_across_kwemu_fn_metadata_a
     );
     assert_eq!(snap2.tier0_compiled, 0);
 
-    // 3. Verify two concurrent `DiskJitCache` instances appending to the SAME packfile do not
-    //    corrupt `DISK_JIT_MAGIC` and see each other's entries via `refresh_tail_index()`.
+    // 3. Verify two concurrent atomic `.cwasm` writers targeting the SAME directory do not
+    //    corrupt each other and remain immediately visible to sibling sessions.
     let conc_dir = tempfile::tempdir().unwrap();
-    let mut writer_a = DiskJitCache::open_or_load(conc_dir.path(), &tag);
-    let mut writer_b = DiskJitCache::open_or_load(conc_dir.path(), &tag);
     let h_a = [0xAAu8; 32];
     let h_b = [0xBBu8; 32];
-    assert!(writer_a.append(h_a, b"cwasm-payload-from-session-a"));
-    assert!(writer_b.append(h_b, b"cwasm-payload-from-session-b"));
-    // Live cross-session visibility via `refresh_tail_index()` without reopening!
-    assert_eq!(
-        writer_a.get_bytes(&h_b).as_deref(),
-        Some(b"cwasm-payload-from-session-b".as_slice())
-    );
-    // Clean reload from disk sees BOTH entries with zero corruption!
-    let mut reloaded = DiskJitCache::open_or_load(conc_dir.path(), &tag);
-    assert_eq!(
-        reloaded.get_bytes(&h_a).as_deref(),
-        Some(b"cwasm-payload-from-session-a".as_slice())
-    );
-    assert_eq!(
-        reloaded.get_bytes(&h_b).as_deref(),
-        Some(b"cwasm-payload-from-session-b".as_slice())
-    );
+    let p_a = cwasm_file_path_for(conc_dir.path(), &tag, &h_a);
+    let p_b = cwasm_file_path_for(conc_dir.path(), &tag, &h_b);
+    write_private_cwasm_atomic(&p_a, b"cwasm-payload-from-session-a").unwrap();
+    write_private_cwasm_atomic(&p_b, b"cwasm-payload-from-session-b").unwrap();
+    assert_eq!(fs::read(&p_a).unwrap(), b"cwasm-payload-from-session-a");
+    assert_eq!(fs::read(&p_b).unwrap(), b"cwasm-payload-from-session-b");
     eprintln!(
-        "[jit bench] DiskJitCache warm Session-2 hit rate: 100.0% ({}/{BLOCKS} hits across mutated kwemu.fn metadata, 0 tier0 compiles, concurrent multi-session append verified)",
+        "[jit bench] File-backed .cwasm warm Session-2 hit rate: 100.0% ({}/{BLOCKS} hits across mutated kwemu.fn metadata, 0 tier0 compiles)",
         snap2.disk_cache_hits
     );
 }
@@ -3464,7 +3381,7 @@ fn global_jit_cache_enforces_tiny256_tight512_lru_budget_and_file_backed_deseria
         cwasm_path.display()
     );
 
-    // Clear in-memory cache and packfile; Session 2 MUST hit via `Module::deserialize_file`!
+    // Clear in-memory cache; Session 2 MUST hit via `Module::deserialize_file`!
     {
         let mut gcache = lock_or_recover(global_jit_cache());
         if let Some(ev) = gcache.map.remove(&wasm_hash) {
@@ -3473,10 +3390,8 @@ fn global_jit_cache_enforces_tiny256_tight512_lru_budget_and_file_backed_deseria
                 .saturating_sub(ev.cached.native_bytes);
         }
     }
-    let _ = fs::remove_file(DiskJitCache::packfile_path(dir.path(), &tag));
     {
         let mut mgr = lock_or_recover(disk_jit_cache_manager());
-        mgr.stores.clear();
         mgr.super_builders.clear();
     }
     configure_disk_jit_cache(dir.path(), &engine);
