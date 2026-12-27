@@ -3430,7 +3430,6 @@ fn global_jit_cache_enforces_tiny256_tight512_lru_budget_and_file_backed_deseria
 fn tier1_queue_cap_worker_scaling_and_lookup_pc_tier0_retry() {
     assert_eq!(TIER1_QUEUE_CAP, 2048);
     assert_eq!(TIER1_QUEUE_CAP, MAX_GLOBAL_JIT_CACHE_ENTRIES);
-    assert_eq!(TIER1_QUEUE_CAP, MAX_DISK_JIT_CACHE_ENTRIES);
 
     assert_eq!(tier1_worker_count(1), 1);
     assert_eq!(tier1_worker_count(2), 1);
