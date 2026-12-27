@@ -2052,7 +2052,7 @@ fn live_wave18_whole_elf_aot_e2e_bench() {
         },
     )
     .unwrap();
-    let vfs: SharedVfs = nanocell_engine::new_shared_vfs(Box::new(mem));
+    let vfs: SharedVfs = nanocell_common::new_shared_vfs(Box::new(mem));
 
     let sandbox = WasmOsSandbox::new(WasmOsSandboxParams {
         config: WasmOsConfig {
