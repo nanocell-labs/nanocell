@@ -62,6 +62,7 @@ mod wasm_os_main {
         cfg.wasm_relaxed_simd(true);
         cfg.wasm_tail_call(true);
         cfg.wasm_wide_arithmetic(true);
+        cfg.wasm_function_references(true);
         cfg.wasm_branch_hinting(true);
         cfg.epoch_interruption(true);
         cfg.table_lazy_init(false);
@@ -72,7 +73,6 @@ mod wasm_os_main {
         cfg.generate_address_map(false);
         #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
         {
-            cfg.wasm_function_references(true);
             cfg.wasm_exceptions(true);
             cfg.wasm_stack_switching(true);
         }
