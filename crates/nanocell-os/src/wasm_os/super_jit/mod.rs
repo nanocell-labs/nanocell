@@ -26,9 +26,9 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
+use std::fs;
 use std::hash::Hash;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -130,48 +130,23 @@ const SUPER_FILE_PREFIX: &str = "super-jit-";
 // Self-Contained Utility Helpers (Zero Internal Coupling, Cross-Platform)
 // ---------------------------------------------------------------------------
 
-use crate::wasm_os::sync_util::{condvar_wait, condvar_wait_timeout, lock_or_recover};
+use crate::wasm_os::sync_util::{
+    bytes_to_hex, condvar_wait, condvar_wait_timeout, lock_or_recover, open_private_read_file,
+    set_utility_qos_self, sha256_hex, verify_private_regular_file,
+};
 
 /// Encode raw bytes as lowercase hexadecimal.
 pub fn hex_encode(bytes: &[u8]) -> String {
-    const LUT: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(LUT[(b >> 4) as usize] as char);
-        out.push(LUT[(b & 0x0f) as usize] as char);
-    }
-    out
+    bytes_to_hex(bytes)
 }
 
 /// Decode a 64-character lowercase/uppercase SHA-256 hex string into `[u8; 32]`.
 pub fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
-    let raw = hex.as_bytes();
-    if raw.len() != 64 {
-        return None;
-    }
-    let nibble = |c: u8| -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
-    };
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = nibble(raw[i * 2])?;
-        let lo = nibble(raw[i * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
+    crate::wasm_os::sync_util::hex_decode_32(hex)
 }
 
 fn sha256_raw(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex_encode(&sha256_raw(bytes))
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String> {
@@ -203,121 +178,14 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn verify_private_regular_file(path: &Path) -> std::io::Result<bool> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Ok(false);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid || (meta.permissions().mode() & 0o077) != 0 {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn open_private_read_file(path: &Path) -> std::io::Result<File> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "super-jit cache path is not a regular file",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid || (meta.permissions().mode() & 0o077) != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "super-jit cache file owner or permissions are not private",
-            ));
-        }
-    }
-    Ok(file)
-}
-
 fn write_atomic_private(dest: &Path, data: &[u8]) -> Result<()> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let mut tmp_os = dest.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp-{}-{seq}-{nanos:08x}", std::process::id()));
-    let tmp_path = PathBuf::from(tmp_os);
-
-    let write_res = (|| -> Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = opts.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-        }
-        f.write_all(data)?;
-        f.sync_all()?;
-        drop(f);
-        #[cfg(windows)]
-        if dest.exists() {
-            let _ = fs::remove_file(dest);
-        }
-        fs::rename(&tmp_path, dest)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
+    crate::wasm_os::sync_util::write_atomic_private(dest, data, true)?;
+    Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn set_super_jit_background_qos() {
-    // QOS_CLASS_UTILITY (0x11) steers background Super-Module linking/Cranelift onto Apple
-    // Silicon E-cores while avoiding XNU background-priority starvation.
-    const QOS_CLASS_UTILITY: u32 = 0x11;
-    unsafe extern "C" {
-        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-    }
-    // SAFETY: Advisory macOS pthread QoS hint for the current worker thread.
-    unsafe {
-        let _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
-    }
+    set_utility_qos_self();
 }
-
-#[cfg(not(target_os = "macos"))]
-fn set_super_jit_background_qos() {}
 
 // ---------------------------------------------------------------------------
 // `"kwemu.fn"` Custom Section Wire Format & Tiered Function-Size Budget
@@ -664,7 +532,7 @@ impl FnCoalesceRegistry {
 #[derive(Debug, Clone)]
 pub struct InputModule {
     pub sha256: [u8; 32],
-    pub wasm_bytes: Vec<u8>,
+    pub wasm_bytes: Arc<[u8]>,
     pub compile_idx: usize,
     /// When `true`, allows multi-export offline Whole-ELF AOT modules above the 64 KiB
     /// micro-block cap and preserves their named function and global exports.
@@ -672,7 +540,8 @@ pub struct InputModule {
 }
 
 impl InputModule {
-    pub fn from_bytes(wasm_bytes: Vec<u8>, compile_idx: usize) -> Self {
+    pub fn from_bytes(wasm_bytes: impl Into<Arc<[u8]>>, compile_idx: usize) -> Self {
+        let wasm_bytes: Arc<[u8]> = wasm_bytes.into();
         let sha256 = sha256_raw(&wasm_bytes);
         Self {
             sha256,
@@ -682,17 +551,22 @@ impl InputModule {
         }
     }
 
-    pub fn from_hash_and_bytes(sha256: [u8; 32], wasm_bytes: Vec<u8>, compile_idx: usize) -> Self {
+    pub fn from_hash_and_bytes(
+        sha256: [u8; 32],
+        wasm_bytes: impl Into<Arc<[u8]>>,
+        compile_idx: usize,
+    ) -> Self {
         Self {
             sha256,
-            wasm_bytes,
+            wasm_bytes: wasm_bytes.into(),
             compile_idx,
             is_aot_seed: false,
         }
     }
 
     /// Construct an input representing a seeded offline Whole-ELF AOT Wasm module.
-    pub fn from_aot_bytes(wasm_bytes: Vec<u8>, compile_idx: usize) -> Self {
+    pub fn from_aot_bytes(wasm_bytes: impl Into<Arc<[u8]>>, compile_idx: usize) -> Self {
+        let wasm_bytes: Arc<[u8]> = wasm_bytes.into();
         let sha256 = sha256_raw(&wasm_bytes);
         Self {
             sha256,
@@ -706,12 +580,12 @@ impl InputModule {
     /// precomputed SHA-256 digest.
     pub fn from_aot_hash_and_bytes(
         sha256: [u8; 32],
-        wasm_bytes: Vec<u8>,
+        wasm_bytes: impl Into<Arc<[u8]>>,
         compile_idx: usize,
     ) -> Self {
         Self {
             sha256,
-            wasm_bytes,
+            wasm_bytes: wasm_bytes.into(),
             compile_idx,
             is_aot_seed: true,
         }

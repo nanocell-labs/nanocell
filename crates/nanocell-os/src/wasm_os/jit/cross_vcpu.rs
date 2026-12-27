@@ -87,19 +87,26 @@ impl CrossVcpuJitStats {
     }
 }
 
+#[derive(Default)]
+pub(super) struct CrossVcpuPcIndex {
+    pub(super) by_pc: HashMap<GuestCodeKey, CrossVcpuCompiledSlot>,
+    pub(super) pc_order: VecDeque<GuestCodeKey>,
+    pub(super) pc_keys_by_hash: HashMap<[u8; 32], Vec<GuestCodeKey>>,
+}
+
 #[repr(align(128))]
 #[derive(Default)]
 pub(super) struct CrossVcpuShard {
-    pub(super) by_pc: HashMap<GuestCodeKey, CrossVcpuCompiledSlot>,
-    pub(super) pc_order: VecDeque<GuestCodeKey>,
     pub(super) by_hash: HashMap<[u8; 32], CrossVcpuCompiledSlot>,
     pub(super) hash_order: VecDeque<[u8; 32]>,
-    pub(super) pc_keys_by_hash: HashMap<[u8; 32], Vec<GuestCodeKey>>,
+    /// Lazily allocated only if `insert_pc` is ever used (0 heap allocations in production!).
+    pub(super) pc: Option<Box<CrossVcpuPcIndex>>,
 }
 
 impl CrossVcpuShard {
     pub(super) fn insert_pc(&mut self, key: GuestCodeKey, entry: CrossVcpuCompiledSlot) {
-        if let Some(prev) = self.by_pc.get(&key)
+        let pc = self.pc.get_or_insert_with(Default::default);
+        if let Some(prev) = pc.by_pc.get(&key)
             && prev.tier == JitTier::Tier1
             && entry.tier == JitTier::Tier0
             && prev.wasm_hash == entry.wasm_hash
@@ -107,14 +114,14 @@ impl CrossVcpuShard {
         {
             return;
         }
-        let is_new = self.by_pc.insert(key, entry).is_none();
+        let is_new = pc.by_pc.insert(key, entry).is_none();
         if is_new {
-            self.pc_order.push_back(key);
-            while self.by_pc.len() > MAX_CROSS_VCPU_ENTRIES_PER_SHARD {
-                let Some(evict) = self.pc_order.pop_front() else {
+            pc.pc_order.push_back(key);
+            while pc.by_pc.len() > MAX_CROSS_VCPU_ENTRIES_PER_SHARD {
+                let Some(evict) = pc.pc_order.pop_front() else {
                     break;
                 };
-                self.by_pc.remove(&evict);
+                pc.by_pc.remove(&evict);
             }
         }
     }
@@ -135,7 +142,9 @@ impl CrossVcpuShard {
                     break;
                 };
                 self.by_hash.remove(&evict);
-                self.pc_keys_by_hash.remove(&evict);
+                if let Some(pc) = self.pc.as_mut() {
+                    pc.pc_keys_by_hash.remove(&evict);
+                }
             }
         }
     }
@@ -288,7 +297,7 @@ impl SharedCrossVcpuJitIndex {
             code_epoch,
         };
         let shard = read_or_recover(&self.shards[Self::pc_shard_idx(key)]);
-        if let Some(entry) = shard.by_pc.get(&key)
+        if let Some(entry) = shard.pc.as_ref().and_then(|pc| pc.by_pc.get(&key))
             && Engine::same(engine, entry.target.engine())
         {
             self.pc_hits.fetch_add(1, Ordering::Relaxed);
@@ -334,7 +343,8 @@ impl SharedCrossVcpuJitIndex {
         {
             let mut hash_shard = write_or_recover(&self.shards[Self::hash_shard_idx(&hash)]);
             hash_shard.insert_hash(hash, entry);
-            let keys = hash_shard.pc_keys_by_hash.entry(hash).or_default();
+            let pc = hash_shard.pc.get_or_insert_with(Default::default);
+            let keys = pc.pc_keys_by_hash.entry(hash).or_default();
             if !keys.contains(&key) && keys.len() < 16 {
                 keys.push(key);
             }
@@ -363,15 +373,16 @@ impl SharedCrossVcpuJitIndex {
                 self.tier1_upgrades.fetch_add(1, Ordering::Relaxed);
             }
             hash_shard
-                .pc_keys_by_hash
-                .get(&wasm_hash)
+                .pc
+                .as_ref()
+                .and_then(|pc| pc.pc_keys_by_hash.get(&wasm_hash))
                 .cloned()
                 .unwrap_or_default()
         };
 
         for key in linked_pc_keys {
             let mut pc_shard = write_or_recover(&self.shards[Self::pc_shard_idx(key)]);
-            if let Some(entry) = pc_shard.by_pc.get_mut(&key)
+            if let Some(entry) = pc_shard.pc.as_mut().and_then(|pc| pc.by_pc.get_mut(&key))
                 && entry.wasm_hash == wasm_hash
                 && Engine::same(entry.target.engine(), module.engine())
                 && matches!(entry.target, CrossVcpuTarget::Single(..))
@@ -391,7 +402,10 @@ impl SharedCrossVcpuJitIndex {
             code_epoch,
         };
         let mut shard = write_or_recover(&self.shards[Self::pc_shard_idx(key)]);
-        let removed = shard.by_pc.remove(&key).is_some();
+        let removed = shard
+            .pc
+            .as_mut()
+            .is_some_and(|pc| pc.by_pc.remove(&key).is_some());
         if removed {
             self.invalidations.fetch_add(1, Ordering::Relaxed);
         }
@@ -404,9 +418,11 @@ impl SharedCrossVcpuJitIndex {
         let mut count = 0usize;
         for shard_lock in self.shards.iter() {
             let mut shard = write_or_recover(shard_lock);
-            let before = shard.by_pc.len();
-            shard.by_pc.retain(|k, _| k.guest_pc != guest_pc);
-            count += before.saturating_sub(shard.by_pc.len());
+            if let Some(pc) = shard.pc.as_mut() {
+                let before = pc.by_pc.len();
+                pc.by_pc.retain(|k, _| k.guest_pc != guest_pc);
+                count += before.saturating_sub(pc.by_pc.len());
+            }
         }
         if count > 0 {
             self.invalidations
@@ -421,12 +437,12 @@ impl SharedCrossVcpuJitIndex {
         let mut cleared = 0u64;
         for shard_lock in self.shards.iter() {
             let mut shard = write_or_recover(shard_lock);
-            cleared += shard.by_pc.len() as u64 + shard.by_hash.len() as u64;
-            shard.by_pc.clear();
-            shard.pc_order.clear();
+            cleared += shard.by_hash.len() as u64;
             shard.by_hash.clear();
             shard.hash_order.clear();
-            shard.pc_keys_by_hash.clear();
+            if let Some(pc) = shard.pc.take() {
+                cleared += pc.by_pc.len() as u64;
+            }
         }
         if cleared > 0 {
             self.invalidations.fetch_add(cleared, Ordering::Relaxed);
@@ -557,7 +573,7 @@ pub(super) fn resolve_or_compile_jit_module_shared(
         SingleFlightRole::Reentrant => None,
     };
 
-    match resolve_or_compile_jit_module(engine, wasm_hash, wasm_bytes) {
+    match resolve_or_compile_jit_module(engine, wasm_hash, canonical_hash, wasm_bytes) {
         Ok(resolved) => {
             let tier = match resolved.source {
                 CompileSource::MemoryHit(t) => t,

@@ -1,440 +1,16 @@
 use super::*;
+use std::io::Read;
+
+use crate::wasm_os::sync_util::{bytes_to_hex, open_private_read_file, write_atomic_private};
 
 // ---------------------------------------------------------------------------
-// Persistent Disk JIT Cache
+// Persistent File-Backed `.cwasm` Disk JIT Cache
 // ---------------------------------------------------------------------------
-
-pub(super) fn fnv1a_64_record(hash: &[u8; 32], len: u32, payload: &[u8]) -> u64 {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h = OFFSET_BASIS;
-    for &b in hash
-        .iter()
-        .chain(len.to_le_bytes().iter())
-        .chain(payload.iter())
-    {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(PRIME);
-    }
-    h
-}
-
-pub(super) fn open_private_read_file(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "JIT cache path is not a regular file",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid || (meta.permissions().mode() & 0o077) != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "JIT cache file owner or permissions are not private",
-            ));
-        }
-    }
-    Ok(file)
-}
-
-pub(super) fn open_private_append_file(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "JIT cache path is not a regular file",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid || (meta.permissions().mode() & 0o077) != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "JIT cache file owner or permissions are not private",
-            ));
-        }
-    }
-    Ok(file)
-}
-
-pub(super) fn truncate_private_file(path: &Path, new_len: u64) {
-    let mut opts = OpenOptions::new();
-    opts.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    if let Ok(file) = opts.open(path) {
-        let _ = file.set_len(new_len);
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct DiskJitIndexEntry {
-    pub(super) offset: u64,
-    pub(super) len: u32,
-    pub(super) checksum: u64,
-}
-
-pub(super) struct DiskJitCache {
-    pub(super) path: PathBuf,
-    pub(super) read_file: Option<File>,
-    pub(super) entries: HashMap<[u8; 32], DiskJitIndexEntry>,
-    pub(super) file_bytes: usize,
-    pub(super) initialized_header: bool,
-    pub(super) writable: bool,
-}
-
-impl DiskJitCache {
-    pub(super) fn packfile_path(cache_root: &Path, compat_tag: &str) -> PathBuf {
-        cache_root.join(format!("jit-cache-{compat_tag}.bin"))
-    }
-
-    pub(super) fn open_or_load(cache_root: &Path, compat_tag: &str) -> Self {
-        let path = Self::packfile_path(cache_root, compat_tag);
-        let mut file = match open_private_read_file(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Self {
-                    path,
-                    read_file: None,
-                    entries: HashMap::new(),
-                    file_bytes: 0,
-                    initialized_header: false,
-                    writable: true,
-                };
-            }
-            Err(_) => {
-                // Path exists but is not a private regular file (e.g. symlink or loose perms).
-                return Self {
-                    path,
-                    read_file: None,
-                    entries: HashMap::new(),
-                    file_bytes: 0,
-                    initialized_header: false,
-                    writable: false,
-                };
-            }
-        };
-
-        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if file_len == 0 {
-            return Self {
-                path,
-                read_file: Some(file),
-                entries: HashMap::new(),
-                file_bytes: 0,
-                initialized_header: false,
-                writable: true,
-            };
-        }
-
-        let effective_len = file_len.min(MAX_DISK_JIT_CACHE_BYTES as u64);
-        let mut magic = [0u8; 8];
-        if effective_len < DISK_JIT_MAGIC.len() as u64
-            || file.read_exact(&mut magic).is_err()
-            || &magic != DISK_JIT_MAGIC
-        {
-            // Invalid header: reset to empty so future appends write a clean packfile.
-            drop(file);
-            truncate_private_file(&path, 0);
-            return Self {
-                path,
-                read_file: None,
-                entries: HashMap::new(),
-                file_bytes: 0,
-                initialized_header: false,
-                writable: true,
-            };
-        }
-
-        // Lazy header-only scan: seek past payloads so startup is O(entries) instead of reading
-        // and checksumming up to 64 MiB eagerly into RAM. Full FNV-1a checksum is verified on hit.
-        let mut entries = HashMap::new();
-        let mut pos = DISK_JIT_MAGIC.len() as u64;
-        let mut stopped_on_corruption = false;
-        let mut hdr = [0u8; DISK_JIT_RECORD_HEADER_BYTES];
-
-        while pos < effective_len && entries.len() < MAX_DISK_JIT_CACHE_ENTRIES {
-            let Some(hdr_end) = pos.checked_add(DISK_JIT_RECORD_HEADER_BYTES as u64) else {
-                stopped_on_corruption = true;
-                break;
-            };
-            if hdr_end > effective_len || file.read_exact(&mut hdr).is_err() {
-                stopped_on_corruption = true;
-                break;
-            }
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(&hdr[0..32]);
-            let len = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
-            let checksum = u64::from_le_bytes([
-                hdr[36], hdr[37], hdr[38], hdr[39], hdr[40], hdr[41], hdr[42], hdr[43],
-            ]);
-            let payload_len = len as usize;
-            if payload_len == 0 || payload_len > MAX_DISK_JIT_ENTRY_BYTES {
-                stopped_on_corruption = true;
-                break;
-            }
-            let Some(rec_end) = hdr_end.checked_add(u64::from(len)) else {
-                stopped_on_corruption = true;
-                break;
-            };
-            if rec_end > effective_len {
-                stopped_on_corruption = true;
-                break;
-            }
-            if file.seek(SeekFrom::Start(rec_end)).is_err() {
-                stopped_on_corruption = true;
-                break;
-            }
-            entries.insert(
-                hash,
-                DiskJitIndexEntry {
-                    offset: hdr_end,
-                    len,
-                    checksum,
-                },
-            );
-            pos = rec_end;
-        }
-
-        // Trim corrupted/truncated trailing bytes so future appends remain readable on reload.
-        let tracked_file_bytes = if stopped_on_corruption && pos < file_len {
-            truncate_private_file(&path, pos);
-            pos as usize
-        } else if pos < file_len {
-            // File already reached max size/entries cap without corruption; preserve actual
-            // file length so `append` never computes an incorrect payload offset.
-            usize::try_from(file_len).unwrap_or(MAX_DISK_JIT_CACHE_BYTES)
-        } else {
-            pos as usize
-        };
-
-        Self {
-            path,
-            read_file: Some(file),
-            entries,
-            file_bytes: tracked_file_bytes,
-            initialized_header: true,
-            writable: true,
-        }
-    }
-
-    /// Incrementally index any newly appended tail records written by another session/process
-    /// sharing the same packfile on disk without rescanning the entire file.
-    pub(super) fn refresh_tail_index(&mut self) {
-        if self.entries.len() >= MAX_DISK_JIT_CACHE_ENTRIES {
-            return;
-        }
-        let file = match self.read_file.as_mut() {
-            Some(f) => f,
-            None => {
-                let Ok(f) = open_private_read_file(&self.path) else {
-                    return;
-                };
-                self.read_file.insert(f)
-            }
-        };
-        let Ok(file_len) = file.metadata().map(|m| m.len()) else {
-            return;
-        };
-        let effective_len = file_len.min(MAX_DISK_JIT_CACHE_BYTES as u64);
-        if effective_len <= self.file_bytes as u64 {
-            return;
-        }
-
-        let mut pos = self.file_bytes as u64;
-        if !self.initialized_header || pos < DISK_JIT_MAGIC.len() as u64 {
-            if effective_len < DISK_JIT_MAGIC.len() as u64 {
-                return;
-            }
-            let mut magic = [0u8; 8];
-            if file.seek(SeekFrom::Start(0)).is_err()
-                || file.read_exact(&mut magic).is_err()
-                || &magic != DISK_JIT_MAGIC
-            {
-                return;
-            }
-            self.initialized_header = true;
-            pos = DISK_JIT_MAGIC.len() as u64;
-        } else if file.seek(SeekFrom::Start(pos)).is_err() {
-            return;
-        }
-
-        let mut hdr = [0u8; DISK_JIT_RECORD_HEADER_BYTES];
-        while pos < effective_len && self.entries.len() < MAX_DISK_JIT_CACHE_ENTRIES {
-            let Some(hdr_end) = pos.checked_add(DISK_JIT_RECORD_HEADER_BYTES as u64) else {
-                break;
-            };
-            if hdr_end > effective_len || file.read_exact(&mut hdr).is_err() {
-                break;
-            }
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(&hdr[0..32]);
-            let len = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
-            let checksum = u64::from_le_bytes([
-                hdr[36], hdr[37], hdr[38], hdr[39], hdr[40], hdr[41], hdr[42], hdr[43],
-            ]);
-            let payload_len = len as usize;
-            if payload_len == 0 || payload_len > MAX_DISK_JIT_ENTRY_BYTES {
-                break;
-            }
-            let Some(rec_end) = hdr_end.checked_add(u64::from(len)) else {
-                break;
-            };
-            if rec_end > effective_len || file.seek(SeekFrom::Start(rec_end)).is_err() {
-                break;
-            }
-            self.entries.insert(
-                hash,
-                DiskJitIndexEntry {
-                    offset: hdr_end,
-                    len,
-                    checksum,
-                },
-            );
-            pos = rec_end;
-        }
-        self.file_bytes = pos as usize;
-    }
-
-    pub(super) fn get_bytes(&mut self, hash: &[u8; 32]) -> Option<Vec<u8>> {
-        if !self.entries.contains_key(hash) {
-            self.refresh_tail_index();
-        }
-        let entry = *self.entries.get(hash)?;
-        let file = match self.read_file.as_mut() {
-            Some(f) => f,
-            None => {
-                let f = open_private_read_file(&self.path).ok()?;
-                self.read_file.insert(f)
-            }
-        };
-        let mut buf = vec![0u8; entry.len as usize];
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            if file.read_exact_at(&mut buf, entry.offset).is_err() {
-                self.entries.remove(hash);
-                return None;
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            if file.seek(SeekFrom::Start(entry.offset)).is_err()
-                || file.read_exact(&mut buf).is_err()
-            {
-                self.entries.remove(hash);
-                return None;
-            }
-        }
-        if fnv1a_64_record(hash, entry.len, &buf) != entry.checksum {
-            self.entries.remove(hash);
-            return None;
-        }
-        Some(buf)
-    }
-
-    pub(super) fn remove_in_memory(&mut self, hash: &[u8; 32]) {
-        self.entries.remove(hash);
-    }
-
-    pub(super) fn append(&mut self, hash: [u8; 32], cwasm_bytes: &[u8]) -> bool {
-        if !self.writable
-            || self.entries.contains_key(&hash)
-            || self.entries.len() >= MAX_DISK_JIT_CACHE_ENTRIES
-            || cwasm_bytes.is_empty()
-            || cwasm_bytes.len() > MAX_DISK_JIT_ENTRY_BYTES
-        {
-            return false;
-        }
-        let Ok(len_u32) = u32::try_from(cwasm_bytes.len()) else {
-            return false;
-        };
-        if let Some(parent) = self.path.parent()
-            && fs::create_dir_all(parent).is_err()
-        {
-            return false;
-        }
-
-        // Open the append handle FIRST and inspect actual on-disk length so concurrent sessions
-        // sharing the same packfile never emit a duplicate `DISK_JIT_MAGIC` header mid-file or
-        // compute a stale payload offset.
-        let Ok(mut file) = open_private_append_file(&self.path) else {
-            return false;
-        };
-        let current_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let need_header = current_len == 0;
-        let header_bytes = if need_header { DISK_JIT_MAGIC.len() } else { 0 };
-        let record_bytes = DISK_JIT_RECORD_HEADER_BYTES + cwasm_bytes.len();
-        let total_write = header_bytes + record_bytes;
-        let current_usize = usize::try_from(current_len).unwrap_or(MAX_DISK_JIT_CACHE_BYTES);
-        if current_usize.saturating_add(total_write) > MAX_DISK_JIT_CACHE_BYTES {
-            return false;
-        }
-
-        let checksum = fnv1a_64_record(&hash, len_u32, cwasm_bytes);
-        let mut buf = Vec::with_capacity(total_write);
-        if need_header {
-            buf.extend_from_slice(DISK_JIT_MAGIC);
-        }
-        buf.extend_from_slice(&hash);
-        buf.extend_from_slice(&len_u32.to_le_bytes());
-        buf.extend_from_slice(&checksum.to_le_bytes());
-        buf.extend_from_slice(cwasm_bytes);
-
-        if file.write_all(&buf).is_err() {
-            return false;
-        }
-
-        let payload_offset = current_len
-            .saturating_add(header_bytes as u64)
-            .saturating_add(DISK_JIT_RECORD_HEADER_BYTES as u64);
-        self.initialized_header = true;
-        self.file_bytes = current_usize.saturating_add(buf.len());
-        self.entries.insert(
-            hash,
-            DiskJitIndexEntry {
-                offset: payload_offset,
-                len: len_u32,
-                checksum,
-            },
-        );
-        true
-    }
-}
 
 #[derive(Default)]
 pub(super) struct DiskJitCacheManager {
     pub(super) configured_root: Option<PathBuf>,
     pub(super) explicitly_disabled: bool,
-    pub(super) stores: HashMap<String, DiskJitCache>,
     pub(super) super_builders: HashMap<(String, bool), Arc<SuperJitBuilder>>,
 }
 
@@ -474,16 +50,6 @@ impl DiskJitCacheManager {
             let _ = resolve_os_image_cache_dir;
             None
         }
-    }
-
-    pub(super) fn store_for_engine_mut(&mut self, engine: &Engine) -> Option<&mut DiskJitCache> {
-        let root = self.resolve_root()?;
-        let tag = engine_compat_tag(engine);
-        Some(
-            self.stores
-                .entry(tag.clone())
-                .or_insert_with(|| DiskJitCache::open_or_load(&root, &tag)),
-        )
     }
 }
 
@@ -643,15 +209,15 @@ pub(crate) fn super_jit_stats_for(engine: &Engine, has_hw_mmu: bool) -> Option<S
     Some(builder.stats())
 }
 
-/// Configure (and lazily load the index for) the persistent disk JIT packfile cache at
-/// `<effective_root>/jit-cache-<compat_tag>.bin`, keyed by
+/// Configure the persistent file-backed `.cwasm` disk JIT cache root at
+/// `<effective_root>/jit-cwasm-<compat_tag>/<hash>.cwasm`, keyed by
 /// `Engine::precompile_compatibility_hash()`.
 ///
 /// Respects an explicit `NANOCELL_JIT_CACHE_DIR` environment override (`0`/`off`/`false`/`none`
 /// disables disk caching; a non-empty path overrides `cache_root` so benchmarks/sandboxes with
-/// ephemeral temp `cache_root`s can still share a durable persistent JIT packfile).
+/// ephemeral temp `cache_root`s can still share a durable persistent JIT cache).
 #[allow(dead_code)]
-pub(crate) fn configure_disk_jit_cache(cache_root: &Path, engine: &Engine) {
+pub(crate) fn configure_disk_jit_cache(cache_root: &Path, _engine: &Engine) {
     let env_override = std::env::var("NANOCELL_JIT_CACHE_DIR").ok();
     let effective_root: Option<PathBuf> = match env_override.as_deref().map(str::trim) {
         Some(v)
@@ -665,14 +231,12 @@ pub(crate) fn configure_disk_jit_cache(cache_root: &Path, engine: &Engine) {
         Some(v) if !v.is_empty() => Some(expand_tilde(Path::new(v))),
         _ => Some(cache_root.to_path_buf()),
     };
-    let tag = engine_compat_tag(engine);
     let mut old_builders: Vec<Arc<SuperJitBuilder>> = Vec::new();
     {
         let mut mgr = lock_or_recover(disk_jit_cache_manager());
         let Some(root) = effective_root else {
             mgr.explicitly_disabled = true;
             mgr.configured_root = None;
-            mgr.stores.clear();
             old_builders.extend(mgr.super_builders.drain().map(|(_, b)| b));
             drop(mgr);
             drop(old_builders);
@@ -680,13 +244,9 @@ pub(crate) fn configure_disk_jit_cache(cache_root: &Path, engine: &Engine) {
         };
         mgr.explicitly_disabled = false;
         if mgr.configured_root.as_deref() != Some(root.as_path()) {
-            mgr.configured_root = Some(root.clone());
-            mgr.stores.clear();
+            mgr.configured_root = Some(root);
             old_builders.extend(mgr.super_builders.drain().map(|(_, b)| b));
         }
-        mgr.stores
-            .entry(tag.clone())
-            .or_insert_with(|| DiskJitCache::open_or_load(&root, &tag));
     }
     drop(old_builders);
 }
@@ -1179,13 +739,7 @@ pub(super) fn canonical_codegen_wasm_hash(wasm_bytes: &[u8]) -> Option<[u8; 32]>
 }
 
 pub(super) fn hash32_hex(hash: &[u8; 32]) -> String {
-    const LUT: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in hash {
-        out.push(LUT[(b >> 4) as usize] as char);
-        out.push(LUT[(b & 0x0f) as usize] as char);
-    }
-    out
+    bytes_to_hex(hash)
 }
 
 pub(super) fn cwasm_file_path_for(cache_root: &Path, compat_tag: &str, key: &[u8; 32]) -> PathBuf {
@@ -1204,50 +758,15 @@ pub(super) fn write_private_cwasm_atomic(path: &Path, precompiled: &[u8]) -> std
             "cwasm payload size out of bounds",
         ));
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     // Fast path: already exists as a valid private regular file.
     if open_private_read_file(path).is_ok() {
         return Ok(());
     }
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp-{}-{seq}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("jit"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(precompiled)?;
-        f.flush()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
+    match write_atomic_private(path, precompiled, false) {
+        Ok(()) => Ok(()),
+        Err(_) if open_private_read_file(path).is_ok() => Ok(()),
+        Err(e) => Err(e),
     }
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        // Another concurrent writer may have won the rename race; accept if destination is valid.
-        if open_private_read_file(path).is_ok() {
-            return Ok(());
-        }
-        return Err(e);
-    }
-    Ok(())
 }
 
 /// Prefer loading a precompiled JIT module from a file-backed `.cwasm` via
@@ -1309,62 +828,6 @@ pub(super) fn try_load_from_disk_cache(
     wasm_hash: &[u8; 32],
     canonical_hash: Option<&[u8; 32]>,
 ) -> Option<(Module, JitImportLayout, usize)> {
-    // 1. Prefer zero-copy file-backed `Module::deserialize_file` when `.cwasm` exists on disk
-    //    (0 heap read buffer, clean OS-reclaimable file-backed code pages!).
-    if let Some(hit) = try_load_file_backed_cwasm(engine, wasm_hash, canonical_hash) {
-        return Some(hit);
-    }
-
-    // 2. Fallback to append-only packfile `jit-cache-<tag>.bin`.
-    let (matched_key, raw_bytes) = {
-        let mut mgr = lock_or_recover(disk_jit_cache_manager());
-        let store = mgr.store_for_engine_mut(engine)?;
-        if let Some(bytes) = store.get_bytes(wasm_hash) {
-            (*wasm_hash, bytes)
-        } else if let Some(ch) = canonical_hash
-            && ch != wasm_hash
-            && let Some(bytes) = store.get_bytes(ch)
-        {
-            (*ch, bytes)
-        } else {
-            return None;
-        }
-    };
-
-    // Under constrained 256/512 MiB tiers (or whenever file-backed `.cwasm` mmap is preferred),
-    // materialize the packfile entry to a `.cwasm` file and map via `Module::deserialize_file`
-    // so cold code pages are OS-reclaimable instead of pinned anonymous RAM.
-    let module = if global_memory_coordinator().prefer_file_backed_jit_mmap()
-        && let Some(m) = persist_and_load_file_backed_cwasm(engine, &matched_key, &raw_bytes)
-    {
-        FILE_BACKED_CWASM_HITS.fetch_add(1, Ordering::Relaxed);
-        m
-    } else {
-        // Deserialize outside the disk cache lock so concurrent lookups/appends never block.
-        // SAFETY: `raw_bytes` was loaded from a private `0600` owner-verified packfile keyed by
-        // `engine_compat_tag(engine)` and checksum-verified with FNV-1a 64-bit; Wasmtime validates
-        // ELF/header compatibility before mapping executable code.
-        match unsafe { Module::deserialize(engine, &raw_bytes) } {
-            Ok(m) => m,
-            Err(_) => {
-                let mut mgr = lock_or_recover(disk_jit_cache_manager());
-                if let Some(store) = mgr.store_for_engine_mut(engine) {
-                    store.remove_in_memory(&matched_key);
-                }
-                return None;
-            }
-        }
-    };
-    let import_layout = inspect_jit_import_layout(&module).ok()?;
-    let image = module.image_range();
-    let native_bytes = (image.end as usize).saturating_sub(image.start as usize);
-    Some((module, import_layout, native_bytes))
-}
-
-pub(super) fn persist_tier1_to_disk_cache(engine: &Engine, cache_key: [u8; 32], precompiled: &[u8]) {
-    let mut mgr = lock_or_recover(disk_jit_cache_manager());
-    if let Some(store) = mgr.store_for_engine_mut(engine) {
-        store.append(cache_key, precompiled);
-    }
+    try_load_file_backed_cwasm(engine, wasm_hash, canonical_hash)
 }
 
