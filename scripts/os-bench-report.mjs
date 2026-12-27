@@ -184,6 +184,30 @@ export const METRIC_SECTIONS = [
         get: (r) => r?.guest_syscalls?.awk_200k_warm_ms,
         getNative: (n) => n?.awk_200k_ms,
       },
+      {
+        id: "cpu_sha256_4m_ms",
+        label: "CPU `SHA-256` 4 MiB (guest median)",
+        unit: "ms",
+        higherIsBetter: false,
+        get: (r) => r?.cpu_compute?.cpu_sha256_4m?.guest_elapsed_ms?.median_ms,
+        getNative: (n) => n?.cpu_sha256_4m_ms,
+      },
+      {
+        id: "cpu_json_parse_ms",
+        label: "CPU `JSON parse` 4×256 KiB (guest median)",
+        unit: "ms",
+        higherIsBetter: false,
+        get: (r) => r?.cpu_compute?.cpu_json_parse?.guest_elapsed_ms?.median_ms,
+        getNative: (n) => n?.cpu_json_parse_ms,
+      },
+      {
+        id: "cpu_fp64_dgemm_ms",
+        label: "CPU `FP64 DGEMM` 128×128 (guest median)",
+        unit: "ms",
+        higherIsBetter: false,
+        get: (r) => r?.cpu_compute?.cpu_fp64_dgemm?.guest_elapsed_ms?.median_ms,
+        getNative: (n) => n?.cpu_fp64_dgemm_ms,
+      },
     ],
   },
   {
@@ -629,6 +653,273 @@ static double bench_copy_file_range_16m(const char *src_path, const char *dst_pa
     return rem == 0 ? ms : -1.0;
 }
 
+/* ============================================================================
+ * Pure CPU-Compute Reference Benchmarks (Algorithmically Identical to Guest ELFs)
+ * ============================================================================ */
+
+#define EXPECTED_SHA256_CK 0xa0261adde64e2d16ULL
+#define EXPECTED_JSON_CK   0x087cccbc383503b3ULL
+#define EXPECTED_DGEMM_CK  0xc1bdce7f8c872325ULL
+
+static const uint32_t SHA256_K[64] = {
+    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+    0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+    0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+    0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+    0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+    0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+    0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+    0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
+};
+
+static inline uint32_t ror32(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32U - n));
+}
+
+__attribute__((noinline))
+static void fill_sha256_buf(uint32_t *buf, size_t total_words) {
+    for (size_t i = 0; i < total_words; i++) {
+        buf[i] = ((uint32_t)i * 0x9E3779B1U) ^ 0xA5A55A5AU;
+    }
+}
+
+static double bench_cpu_sha256_4m(uint64_t *out_ck) {
+    const size_t num_blocks = 65536;
+    const size_t total_words = num_blocks * 16;
+    uint32_t *buf = (uint32_t *)malloc(total_words * sizeof(uint32_t));
+    if (!buf) return -1.0;
+    fill_sha256_buf(buf, total_words);
+
+    uint32_t h[8] = {
+        0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U,
+    };
+    uint32_t w[64];
+
+    uint64_t t0 = now_ns();
+    for (size_t blk = 0; blk < num_blocks; blk++) {
+        const uint32_t *src = buf + blk * 16;
+        for (int i = 0; i < 16; i++) {
+            w[i] = __builtin_bswap32(src[i]);
+        }
+        for (int i = 16; i < 64; i++) {
+            uint32_t x = w[i - 15];
+            uint32_t s0 = ror32(x, 7) ^ ror32(x, 18) ^ (x >> 3);
+            uint32_t y = w[i - 2];
+            uint32_t s1 = ror32(y, 17) ^ ror32(y, 19) ^ (y >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+        uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t s1 = ror32(e, 6) ^ ror32(e, 11) ^ ror32(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t temp1 = hh + s1 + ch + SHA256_K[i] + w[i];
+            uint32_t s0 = ror32(a, 2) ^ ror32(a, 13) ^ ror32(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t temp2 = s0 + maj;
+            hh = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    double ms = (double)(now_ns() - t0) / 1e6;
+    free(buf);
+
+    uint64_t p0 = ((uint64_t)h[0] << 32) | (uint64_t)h[1];
+    uint64_t p1 = ((uint64_t)h[2] << 32) | (uint64_t)h[3];
+    uint64_t p2 = ((uint64_t)h[4] << 32) | (uint64_t)h[5];
+    uint64_t p3 = ((uint64_t)h[6] << 32) | (uint64_t)h[7];
+    uint64_t ck = p0 ^ p1 ^ p2 ^ p3;
+    *out_ck = ck;
+    if (ck != EXPECTED_SHA256_CK) {
+        fprintf(stderr, "cpu_sha256_4m checksum mismatch: got %016llx expected %016llx\n",
+                (unsigned long long)ck, (unsigned long long)EXPECTED_SHA256_CK);
+        return -1.0;
+    }
+    return ms;
+}
+
+__attribute__((noinline))
+static size_t fill_json_buf(uint8_t *buf, size_t num_records) {
+    char *p = (char *)buf;
+    *p++ = '[';
+    for (size_t r = 0; r < num_records; r++) {
+        if (r > 0) *p++ = ',';
+        const char *ok = (r % 3 == 0) ? "true" : (r % 3 == 1) ? "false" : "null";
+        if ((r & 1U) == 0) {
+            p += sprintf(p, "{\"id\":%zu,\"v\":%zu,\"ok\":%s,\"s\":\"k_%zu\\\"z\",\"a\":[%zu,%zu]}\n",
+                         r, r * 17 + 3, ok, r, r & 63U, (r * 7) & 255U);
+        } else {
+            p += sprintf(p, "{\"id\":%zu,\"v\":-%zu,\"ok\":%s,\"s\":\"k_%zu\\\"z\",\"a\":[%zu,%zu]}\n",
+                         r, r * 13 + 7, ok, r, r & 63U, (r * 7) & 255U);
+        }
+    }
+    *p++ = ']';
+    return (size_t)(p - (char *)buf);
+}
+
+static const uint8_t *json_parse_string(const uint8_t *p, const uint8_t *end, uint64_t *out_hash) {
+    p++; /* skip opening '"' */
+    uint64_t sh = 0;
+    while (p < end) {
+        uint8_t b = *p++;
+        if (b == '"') break;
+        if (b == '\\') {
+            if (p < end) {
+                uint8_t eb = *p++;
+                sh = sh * 31ULL + (uint64_t)eb + 256ULL;
+            }
+        } else {
+            sh = sh * 31ULL + (uint64_t)b;
+        }
+    }
+    *out_hash = sh;
+    return p;
+}
+
+static const uint8_t *json_parse_int(const uint8_t *p, const uint8_t *end, uint64_t *out_val) {
+    int neg = 0;
+    if (p < end && *p == '-') {
+        neg = 1;
+        p++;
+    }
+    uint64_t n = 0;
+    while (p < end) {
+        uint8_t d = (uint8_t)(*p - (uint8_t)'0');
+        if (d > 9U) break;
+        n = n * 10ULL + (uint64_t)d;
+        p++;
+    }
+    *out_val = neg ? (0ULL - n) : n;
+    return p;
+}
+
+static double bench_cpu_json_parse(uint64_t *out_ck) {
+    const size_t num_records = 4096;
+    const size_t passes = 4;
+    uint8_t *buf = (uint8_t *)malloc(512 * 1024);
+    if (!buf) return -1.0;
+    size_t len = fill_json_buf(buf, num_records);
+    const uint8_t *end = buf + len;
+
+    uint64_t t0 = now_ns();
+    uint64_t acc = 0x123456789ABCDEF0ULL;
+    uint64_t tokens = 0;
+    for (size_t pass = 0; pass < passes; pass++) {
+        const uint8_t *p = buf;
+        while (p < end) {
+            uint8_t c = *p;
+            if (c == ' ' || c == '\n' || c == '\t' || c == '\r') {
+                p++;
+                continue;
+            }
+            uint64_t val = 0;
+            if (c == '"') {
+                p = json_parse_string(p, end, &val);
+            } else if (c == '-' || (uint8_t)(c - (uint8_t)'0') <= 9U) {
+                p = json_parse_int(p, end, &val);
+            } else if (c == 't') {
+                p += 4;
+                val = 0x74727565ULL;
+            } else if (c == 'f') {
+                p += 5;
+                val = 0x66616c73ULL;
+            } else if (c == 'n') {
+                p += 4;
+                val = 0x6e756c6cULL;
+            } else if (c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',') {
+                p++;
+                val = (uint64_t)c;
+            } else {
+                free(buf);
+                return -1.0;
+            }
+            acc = (acc * 131ULL) ^ val;
+            tokens++;
+        }
+    }
+    double ms = (double)(now_ns() - t0) / 1e6;
+    free(buf);
+
+    uint64_t ck = acc ^ (tokens << 32) ^ (uint64_t)len;
+    *out_ck = ck;
+    if (ck != EXPECTED_JSON_CK) {
+        fprintf(stderr, "cpu_json_parse checksum mismatch: got %016llx expected %016llx\n",
+                (unsigned long long)ck, (unsigned long long)EXPECTED_JSON_CK);
+        return -1.0;
+    }
+    return ms;
+}
+
+__attribute__((noinline))
+static void fill_dgemm_mats(double *a, double *bt, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        for (size_t k = 0; k < n; k++) {
+            int64_t v = (int64_t)((i * 7 + k * 13) % 17) - 8;
+            a[i * n + k] = (double)v * 0.25;
+        }
+    }
+    for (size_t j = 0; j < n; j++) {
+        for (size_t k = 0; k < n; k++) {
+            int64_t v = (int64_t)((j * 11 + k * 5) % 17) - 8;
+            bt[j * n + k] = (double)v * 0.25;
+        }
+    }
+}
+
+static double bench_cpu_fp64_dgemm(uint64_t *out_ck) {
+    const size_t n = 128;
+    double *a = (double *)malloc(n * n * sizeof(double));
+    double *bt = (double *)malloc(n * n * sizeof(double));
+    double *c = (double *)malloc(n * n * sizeof(double));
+    if (!a || !bt || !c) {
+        free(a); free(bt); free(c);
+        return -1.0;
+    }
+    fill_dgemm_mats(a, bt, n);
+
+    uint64_t t0 = now_ns();
+    for (size_t i = 0; i < n; i++) {
+        const double *a_row = a + i * n;
+        for (size_t j = 0; j < n; j++) {
+            const double *bt_row = bt + j * n;
+            double acc = 0.0;
+            for (size_t k = 0; k < n; k++) {
+                acc += a_row[k] * bt_row[k];
+            }
+            c[i * n + j] = acc;
+        }
+    }
+    double ms = (double)(now_ns() - t0) / 1e6;
+
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (size_t idx = 0; idx < n * n; idx++) {
+        uint64_t bits = 0;
+        memcpy(&bits, &c[idx], sizeof(bits));
+        h ^= bits;
+        h *= 0x00000100000001B3ULL;
+    }
+    free(a);
+    free(bt);
+    free(c);
+
+    *out_ck = h;
+    if (h != EXPECTED_DGEMM_CK) {
+        fprintf(stderr, "cpu_fp64_dgemm checksum mismatch: got %016llx expected %016llx\n",
+                (unsigned long long)h, (unsigned long long)EXPECTED_DGEMM_CK);
+        return -1.0;
+    }
+    return ms;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     const char *src = argv[1];
@@ -638,8 +929,16 @@ int main(int argc, char **argv) {
     double p = bench_pipe(10000);
     double m = bench_mmap_fault(8, 4 * 1024 * 1024);
     double f = bench_copy_file_range_16m(src, dst);
-    printf("%.6f %.6f %.6f %.6f %.6f\n", g, c, p, m, f);
-    return 0;
+    uint64_t ck_sha = 0, ck_json = 0, ck_dgemm = 0;
+    double s = bench_cpu_sha256_4m(&ck_sha);
+    double j = bench_cpu_json_parse(&ck_json);
+    double d = bench_cpu_fp64_dgemm(&ck_dgemm);
+    printf("%.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %016llx %016llx %016llx\n",
+           g, c, p, m, f, s, j, d,
+           (unsigned long long)ck_sha,
+           (unsigned long long)ck_json,
+           (unsigned long long)ck_dgemm);
+    return (s < 0.0 || j < 0.0 || d < 0.0) ? 1 : 0;
 }
 `;
 
@@ -675,6 +974,9 @@ function runNativeSyscallMicrobench(tmpDir, rounds) {
       pipe_pingpong_10k_ms: null,
       mmap_4m_fault_8x_ms: null,
       copy_file_range_16m_ms: round3(median(cfrSamples)),
+      cpu_sha256_4m_ms: null,
+      cpu_json_parse_ms: null,
+      cpu_fp64_dgemm_ms: null,
     };
   }
 
@@ -685,14 +987,29 @@ function runNativeSyscallMicrobench(tmpDir, rounds) {
   const pipeSamples = [];
   const mmapSamples = [];
   const cfrSamples = [];
+  const shaSamples = [];
+  const jsonSamples = [];
+  const dgemmSamples = [];
+  let cpuChecksums = null;
   for (let i = 0; i < rounds; i++) {
     const out = execFileSync(binPath, [srcPath, dstPath], { encoding: "utf8" }).trim();
-    const parts = out.split(/\s+/).map(Number);
+    const tokens = out.split(/\s+/);
+    const parts = tokens.slice(0, 8).map(Number);
     if (parts[0] >= 0) getpidSamples.push(parts[0]);
     if (parts[1] >= 0) clkSamples.push(parts[1]);
     if (parts[2] >= 0) pipeSamples.push(parts[2]);
     if (parts[3] >= 0) mmapSamples.push(parts[3]);
     if (parts[4] >= 0) cfrSamples.push(parts[4]);
+    if (parts[5] >= 0) shaSamples.push(parts[5]);
+    if (parts[6] >= 0) jsonSamples.push(parts[6]);
+    if (parts[7] >= 0) dgemmSamples.push(parts[7]);
+    if (tokens.length >= 11) {
+      cpuChecksums = {
+        cpu_sha256_4m: tokens[8],
+        cpu_json_parse: tokens[9],
+        cpu_fp64_dgemm: tokens[10],
+      };
+    }
   }
   return {
     getpid_50k_ms: round3(median(getpidSamples)),
@@ -700,6 +1017,10 @@ function runNativeSyscallMicrobench(tmpDir, rounds) {
     pipe_pingpong_10k_ms: round3(median(pipeSamples)),
     mmap_4m_fault_8x_ms: round3(median(mmapSamples)),
     copy_file_range_16m_ms: round3(median(cfrSamples)),
+    cpu_sha256_4m_ms: round3(median(shaSamples)),
+    cpu_json_parse_ms: round3(median(jsonSamples)),
+    cpu_fp64_dgemm_ms: round3(median(dgemmSamples)),
+    cpu_checksums: cpuChecksums,
   };
 }
 
