@@ -108,6 +108,183 @@ fn no_budget_enabled() -> bool {
     parse_env_bool(std::env::var("NANOCELL_OS_NO_BUDGET").ok().as_deref(), false)
 }
 
+/// Optional directory path for dumping guest-emitted `kwemu` JIT `.wasm` modules alongside
+/// a `manifest.jsonl` sidecar for offline Wasm / Cranelift codegen diagnostics.
+///
+/// Unset by default; resolved once via [`OnceLock`] so the disabled hot path is a single
+/// relaxed `Option::is_none()` check with zero runtime overhead.
+pub const ENV_DUMP_HOT_WASM: &str = "NANOCELL_OS_DUMP_HOT_WASM";
+const MAX_DUMPED_HOT_WASM_MODULES: usize = 500;
+
+fn parse_dump_hot_wasm_dir(val: Option<&str>) -> Option<PathBuf> {
+    let trimmed = val?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(expand_tilde(Path::new(trimmed)))
+}
+
+#[inline]
+fn dump_hot_wasm_dir() -> Option<&'static PathBuf> {
+    static DUMP_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DUMP_DIR
+        .get_or_init(|| parse_dump_hot_wasm_dir(std::env::var(ENV_DUMP_HOT_WASM).ok().as_deref()))
+        .as_ref()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HotWasmDumpMeta {
+    pc: u64,
+    is_region: bool,
+    is_ro_sealed: bool,
+    member_count: usize,
+}
+
+fn extract_hot_wasm_dump_meta(wasm_bytes: &[u8]) -> HotWasmDumpMeta {
+    use crate::wasm_os::super_jit::{FnFragmentMeta, KWEMU_FN_SECTION_NAME};
+    use wasmparser::{Parser, Payload};
+
+    let mut pc = 0u64;
+    let mut is_region = false;
+    let mut is_ro_sealed = false;
+    let mut member_count = 0usize;
+    let mut defined_funcs = 0usize;
+    let mut saw_fn_meta = false;
+
+    for payload in Parser::new(0).parse_all(wasm_bytes) {
+        let Ok(payload) = payload else {
+            break;
+        };
+        match payload {
+            Payload::FunctionSection(reader) => {
+                defined_funcs = reader.count() as usize;
+            }
+            Payload::CustomSection(reader) => match reader.name() {
+                name if name == KWEMU_FN_SECTION_NAME => {
+                    if let Ok(meta) = FnFragmentMeta::parse_payload(reader.data()) {
+                        saw_fn_meta = true;
+                        pc = if meta.entry_pc != 0 {
+                            meta.entry_pc
+                        } else {
+                            meta.fn_entry_pc
+                        };
+                        member_count = meta.member_pcs.len().max(1);
+                        is_region = meta.member_pcs.len() > 1 || meta.is_fragment();
+                        is_ro_sealed |= meta.is_ro_sealed();
+                    }
+                }
+                "kwemu.ro" if reader.data().first().copied().unwrap_or(0) != 0 => {
+                    is_ro_sealed = true;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    if !saw_fn_meta {
+        member_count = defined_funcs.max(1);
+        is_region = defined_funcs > 1;
+    }
+
+    HotWasmDumpMeta {
+        pc,
+        is_region,
+        is_ro_sealed,
+        member_count,
+    }
+}
+
+#[derive(Default)]
+struct HotWasmDumpState {
+    seen_hashes: HashSet<[u8; 32]>,
+    dumped_count: usize,
+    dir_created: bool,
+}
+
+fn dump_hot_wasm_to_dir(
+    dir: &Path,
+    state: &mut HotWasmDumpState,
+    slot: u32,
+    wasm_bytes: &[u8],
+    compile_us: u64,
+    max_modules: usize,
+) -> Option<PathBuf> {
+    if wasm_bytes.is_empty() || state.dumped_count >= max_modules {
+        return None;
+    }
+    let wasm_hash: [u8; 32] = Sha256::digest(wasm_bytes).into();
+    if !state.seen_hashes.insert(wasm_hash) {
+        return None;
+    }
+    if !state.dir_created {
+        if fs::create_dir_all(dir).is_err() {
+            state.seen_hashes.remove(&wasm_hash);
+            return None;
+        }
+        state.dir_created = true;
+    }
+
+    let meta = extract_hot_wasm_dump_meta(wasm_bytes);
+    let base_filename = format!("slot_{slot}_pc_{:x}_{}B.wasm", meta.pc, wasm_bytes.len());
+    let (filename, wasm_path) = {
+        let candidate = dir.join(&base_filename);
+        if candidate.exists() {
+            let short = &hash32_hex(&wasm_hash)[..8];
+            let unique = format!(
+                "slot_{slot}_pc_{:x}_{}B_{short}.wasm",
+                meta.pc,
+                wasm_bytes.len()
+            );
+            let path = dir.join(&unique);
+            (unique, path)
+        } else {
+            (base_filename, candidate)
+        }
+    };
+    if fs::write(&wasm_path, wasm_bytes).is_err() {
+        state.seen_hashes.remove(&wasm_hash);
+        return None;
+    }
+
+    state.dumped_count += 1;
+    let manifest_path = dir.join("manifest.jsonl");
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(manifest_path)
+    {
+        let _ = writeln!(
+            file,
+            r#"{{"slot":{slot},"pc":"0x{:x}","wasm_bytes":{},"compile_us":{compile_us},"is_region":{},"is_ro_sealed":{},"member_count":{},"file":"{filename}"}}"#,
+            meta.pc,
+            wasm_bytes.len(),
+            meta.is_region,
+            meta.is_ro_sealed,
+            meta.member_count,
+        );
+    }
+    Some(wasm_path)
+}
+
+#[inline]
+fn maybe_dump_hot_wasm(slot: u32, wasm_bytes: &[u8], started_at: Instant) {
+    let Some(dir) = dump_hot_wasm_dir() else {
+        return;
+    };
+    static STATE: OnceLock<Mutex<HotWasmDumpState>> = OnceLock::new();
+    let compile_us = started_at.elapsed().as_micros() as u64;
+    let mut state = lock_or_recover(STATE.get_or_init(|| Mutex::new(HotWasmDumpState::default())));
+    let _ = dump_hot_wasm_to_dir(
+        dir,
+        &mut state,
+        slot,
+        wasm_bytes,
+        compile_us,
+        MAX_DUMPED_HOT_WASM_MODULES,
+    );
+}
+
 fn fast_fp_enabled() -> bool {
     parse_env_bool(std::env::var("NANOCELL_OS_FAST_FP").ok().as_deref(), false)
 }
@@ -2584,7 +2761,10 @@ impl SharedJitState {
         })();
 
         match res {
-            Ok(()) => 0,
+            Ok(()) => {
+                maybe_dump_hot_wasm(slot, wasm_bytes, t0);
+                0
+            }
             Err(_) => {
                 if reserved_slot
                     || reserved_input_bytes > 0
@@ -3241,7 +3421,10 @@ impl SharedJitState {
         .await;
 
         match res {
-            Ok(()) => 0,
+            Ok(()) => {
+                maybe_dump_hot_wasm(slot, wasm_bytes, t0);
+                0
+            }
             Err(_) => {
                 if reserved_slot
                     || reserved_input_bytes > 0

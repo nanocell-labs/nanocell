@@ -3657,3 +3657,90 @@ fn tier1_queue_cap_worker_scaling_and_lookup_pc_tier0_retry() {
         .expect("by_pc entry must remain present");
     assert_eq!(promoted_async.tier, JitTier::Tier1);
 }
+
+#[test]
+fn dump_hot_wasm_env_parsing_and_safe_dumping() {
+    use crate::wasm_os::super_jit::{
+        FN_FLAG_FRAGMENT, FN_FLAG_RO_SEALED, FnFragmentMeta, KWEMU_FN_VERSION,
+        append_fn_meta_section,
+    };
+
+    assert_eq!(ENV_DUMP_HOT_WASM, "NANOCELL_OS_DUMP_HOT_WASM");
+    assert_eq!(parse_dump_hot_wasm_dir(None), None);
+    assert_eq!(parse_dump_hot_wasm_dir(Some("")), None);
+    assert_eq!(parse_dump_hot_wasm_dir(Some("   \t\n ")), None);
+    assert_eq!(
+        parse_dump_hot_wasm_dir(Some(" /tmp/nanocell-hot-wat ")),
+        Some(PathBuf::from("/tmp/nanocell-hot-wat"))
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dump_dir = tmp.path().join("hot-wat");
+    let mut state = HotWasmDumpState::default();
+
+    // 1. Plain single-block Wasm module without `kwemu.fn` custom section.
+    let base_wasm = build_const_jit_wasm(7, false);
+    let dumped_plain = dump_hot_wasm_to_dir(&dump_dir, &mut state, 12, &base_wasm, 345, 2)
+        .expect("first module must dump");
+    assert_eq!(
+        dumped_plain.file_name().and_then(|n| n.to_str()),
+        Some(format!("slot_12_pc_0_{}B.wasm", base_wasm.len()).as_str())
+    );
+    assert_eq!(fs::read(&dumped_plain).unwrap(), base_wasm);
+
+    // 2. Identical Wasm bytes are deduplicated cleanly.
+    assert!(
+        dump_hot_wasm_to_dir(&dump_dir, &mut state, 13, &base_wasm, 111, 2).is_none(),
+        "duplicate module hash must not be dumped twice"
+    );
+
+    // 3. Region module carrying `kwemu.fn` + `kwemu.ro` metadata.
+    let meta = FnFragmentMeta {
+        version: KWEMU_FN_VERSION,
+        flags: FN_FLAG_FRAGMENT | FN_FLAG_RO_SEALED,
+        fn_entry_pc: 0x0040_1000,
+        entry_pc: 0x0040_1080,
+        insn_count: 64,
+        member_pcs: vec![0x0040_1080, 0x0040_10a0, 0x0040_10c0],
+        internal_exit_pcs: vec![0x0040_1100],
+        explicit_section: true,
+    };
+    let region_wasm = append_fn_meta_section(&base_wasm, &meta).expect("append kwemu.fn");
+    let dumped_region = dump_hot_wasm_to_dir(&dump_dir, &mut state, 42, &region_wasm, 987, 2)
+        .expect("region module must dump");
+    assert_eq!(
+        dumped_region.file_name().and_then(|n| n.to_str()),
+        Some(format!("slot_42_pc_401080_{}B.wasm", region_wasm.len()).as_str())
+    );
+    assert_eq!(fs::read(&dumped_region).unwrap(), region_wasm);
+
+    // 4. Cap enforcement prevents unbounded disk growth.
+    let third_wasm = build_const_jit_wasm(99, false);
+    assert!(
+        dump_hot_wasm_to_dir(&dump_dir, &mut state, 43, &third_wasm, 50, 2).is_none(),
+        "dumping must stop once max_modules cap is reached"
+    );
+
+    // 5. Verify `manifest.jsonl` records exact structured JSONL fields.
+    let manifest_raw = fs::read_to_string(dump_dir.join("manifest.jsonl")).unwrap();
+    let lines: Vec<serde_json::Value> = manifest_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSONL line"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["slot"], 12);
+    assert_eq!(lines[0]["pc"], "0x0");
+    assert_eq!(lines[0]["wasm_bytes"], base_wasm.len());
+    assert_eq!(lines[0]["compile_us"], 345);
+    assert_eq!(lines[0]["is_region"], false);
+    assert_eq!(lines[0]["is_ro_sealed"], false);
+    assert_eq!(lines[0]["member_count"], 1);
+
+    assert_eq!(lines[1]["slot"], 42);
+    assert_eq!(lines[1]["pc"], "0x401080");
+    assert_eq!(lines[1]["wasm_bytes"], region_wasm.len());
+    assert_eq!(lines[1]["compile_us"], 987);
+    assert_eq!(lines[1]["is_region"], true);
+    assert_eq!(lines[1]["is_ro_sealed"], true);
+    assert_eq!(lines[1]["member_count"], 3);
+}
