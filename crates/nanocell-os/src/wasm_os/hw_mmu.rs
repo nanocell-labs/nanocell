@@ -1079,11 +1079,13 @@ impl HwMmuAperture {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     fn mapped_range_count(&self) -> usize {
         count_coalesced_va_runs(&lock_or_recover(&self.state).shadow)
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     fn shadow_interval_count(&self) -> usize {
         lock_or_recover(&self.state).shadow.len()
     }
@@ -2052,17 +2054,17 @@ mod os {
             // SAFETY: `GetModuleHandleA` and `GetProcAddress` are standard Win32 dynamic
             // symbol lookups into `kernelbase.dll` (loaded in every Win32 process).
             unsafe {
-                let kb = GetModuleHandleA(b"kernelbase.dll\0".as_ptr());
+                let kb = GetModuleHandleA(c"kernelbase.dll".as_ptr().cast());
                 if kb.is_null() {
                     return None;
                 }
-                let va2 = GetProcAddress(kb, b"VirtualAlloc2\0".as_ptr());
-                let mv3 = GetProcAddress(kb, b"MapViewOfFile3\0".as_ptr());
-                let umx = GetProcAddress(kb, b"UnmapViewOfFileEx\0".as_ptr());
+                let va2 = GetProcAddress(kb, c"VirtualAlloc2".as_ptr().cast());
+                let mv3 = GetProcAddress(kb, c"MapViewOfFile3".as_ptr().cast());
+                let umx = GetProcAddress(kb, c"UnmapViewOfFileEx".as_ptr().cast());
                 if va2.is_null() || mv3.is_null() || umx.is_null() {
                     return None;
                 }
-                let dvm = GetProcAddress(kb, b"DiscardVirtualMemory\0".as_ptr());
+                let dvm = GetProcAddress(kb, c"DiscardVirtualMemory".as_ptr().cast());
                 let discard_virtual_memory = if dvm.is_null() {
                     None
                 } else {
@@ -2092,8 +2094,8 @@ mod os {
         }
     }
 
-    /// Return Windows' hardware-MMU mapping granularity (`Some(65536)`) when `VirtualAlloc2`
-    /// + `MapViewOfFile3` + `UnmapViewOfFileEx` are available on Windows 10 1803+ / 11 /
+    /// Return Windows' hardware-MMU mapping granularity (`Some(65536)`) when `VirtualAlloc2`,
+    /// `MapViewOfFile3`, and `UnmapViewOfFileEx` are available on Windows 10 1803+ / 11 /
     /// Server 2019+. Because `default_hw_mmu_enabled_for_page_size(Some(65536))` returns
     /// `false`, Windows defaults safely to the software D-TLB until benchmarked, while
     /// `NANOCELL_OS_HW_MMU=1` activates the real Windows hardware MMU backend.

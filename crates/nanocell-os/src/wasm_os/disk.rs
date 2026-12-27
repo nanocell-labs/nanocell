@@ -241,6 +241,7 @@ fn acquire_os_lock_file(
     })
     .map_err(|e| LockAcquireError::Fatal(e.into()))?;
 
+    #[cfg_attr(not(unix), allow(clippy::never_loop))]
     for _attempt in 0..4 {
         let mut file = OpenOptions::new()
             .read(true)

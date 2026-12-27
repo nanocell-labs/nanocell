@@ -1113,6 +1113,7 @@ mod tests {
                 .unwrap();
         }
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut rules = vec![
             (tmp.path().join(".").join("secrets"), FsAccessLevel::Deny),
             (tmp.path().join("secrets"), FsAccessLevel::Rw),

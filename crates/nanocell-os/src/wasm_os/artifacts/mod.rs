@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -924,6 +925,7 @@ struct TempBundleBuffer {
 
 impl TempBundleBuffer {
     fn read_from_file(path: &Path, max_bytes: u64) -> Result<Self> {
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut f = File::open(path)?;
         let meta = f.metadata()?;
         if meta.len() > max_bytes {
