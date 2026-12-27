@@ -313,7 +313,23 @@ pub(crate) fn read_frame_into_interruptible(
     deadline: Option<Instant>,
     abort_flag: Option<&Arc<AtomicBool>>,
 ) -> io::Result<ReadFrameIntoOutcome> {
-    match stream.read_frame_kwtty_interruptible(payload, deadline, abort_flag, false)? {
+    read_frame_into_interruptible_burst(stream, payload, deadline, abort_flag, false)
+}
+
+pub(crate) fn read_frame_into_interruptible_burst(
+    stream: &VsockStream,
+    payload: &mut Vec<u8>,
+    deadline: Option<Instant>,
+    abort_flag: Option<&Arc<AtomicBool>>,
+    burst_hint: bool,
+) -> io::Result<ReadFrameIntoOutcome> {
+    match stream.read_frame_kwtty_interruptible_burst(
+        payload,
+        deadline,
+        abort_flag,
+        false,
+        burst_hint,
+    )? {
         KwttyReadOutcome::Frame(ftype, flags) => Ok(ReadFrameIntoOutcome::Frame(ftype, flags)),
         KwttyReadOutcome::TxCreditAvailable => unreachable!("wake_on_tx_credit is false"),
         KwttyReadOutcome::TimedOut { mid_frame } => {
@@ -623,6 +639,7 @@ pub(crate) fn exec_subprocess(
     let mut timed_out = false;
     let mut aborted = false;
     let mut loop_err: Option<wasmtime::Error> = None;
+    let mut rx_burst_active = stdin_slice.is_some();
 
     loop {
         let tx_pending = !tx_closed && tx_pos < tx_buf.len();
@@ -632,6 +649,7 @@ pub(crate) fn exec_subprocess(
                     tx_queue_full = out.queue_full;
                     if out.queued > 0 {
                         tx_pos += out.queued;
+                        rx_burst_active = true;
                         if !tx_queue_full {
                             continue;
                         }
@@ -652,21 +670,27 @@ pub(crate) fn exec_subprocess(
         } else {
             deadline
         };
-        match stream.read_frame_kwtty_interruptible(
+        match stream.read_frame_kwtty_interruptible_burst(
             &mut frame_buf,
             read_deadline,
             opts.abort_flag.as_ref(),
             wake_on_tx_credit,
+            rx_burst_active,
         ) {
-            Ok(KwttyReadOutcome::TxCreditAvailable) => continue,
+            Ok(KwttyReadOutcome::TxCreditAvailable) => {
+                rx_burst_active = true;
+                continue;
+            }
             Ok(KwttyReadOutcome::TimedOut { mid_frame: false })
                 if tx_queue_full && deadline.is_none_or(|dl| Instant::now() < dl) =>
             {
                 tx_queue_full = false;
+                rx_burst_active = false;
                 continue;
             }
             Ok(KwttyReadOutcome::Frame(ftype, flags)) => match ftype {
                 FRAME_DATA => {
+                    rx_burst_active = !frame_buf.is_empty();
                     if !frame_buf.is_empty() {
                         if let Some(cb) = &opts.on_stdout_chunk {
                             cb(&frame_buf);
@@ -677,6 +701,7 @@ pub(crate) fn exec_subprocess(
                     }
                 }
                 FRAME_STDERR => {
+                    rx_burst_active = !frame_buf.is_empty();
                     if !frame_buf.is_empty() {
                         if let Some(cb) = &opts.on_stderr_chunk {
                             cb(&frame_buf);
@@ -1036,16 +1061,19 @@ impl WarmShellSession {
         let mut out_done = false;
         let mut err_done = false;
         let mut parsed_exit_code: Option<i32> = None;
+        let mut rx_burst_active = false;
 
         while !(out_done && err_done) {
-            match read_frame_into_interruptible(
+            match read_frame_into_interruptible_burst(
                 &self.stream,
                 &mut self.frame_buf,
                 deadline,
                 opts.abort_flag,
+                rx_burst_active,
             ) {
                 Ok(ReadFrameIntoOutcome::Frame(ftype, flags)) => match ftype {
                     FRAME_DATA => {
+                        rx_burst_active = !self.frame_buf.is_empty();
                         if out_done || self.frame_buf.is_empty() {
                             continue;
                         }

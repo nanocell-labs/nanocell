@@ -221,6 +221,10 @@ struct ConnHandle {
     tx_lock: Mutex<()>,
     inner: Mutex<ConnInner>,
     cv: Condvar,
+    /// Monotonic lock-free sequence counter bumped (`Release`) whenever guest packets, peer
+    /// credit updates, shutdown, or reset arrive on this connection (used by bounded adaptive
+    /// microsecond spin-polling before parking on `cv`).
+    rx_seq: AtomicU64,
     inline: Option<Mutex<Option<InlineConnState>>>,
 }
 
@@ -258,6 +262,7 @@ impl ConnHandle {
                 waiters: 0,
             }),
             cv: Condvar::new(),
+            rx_seq: AtomicU64::new(0),
             inline: inline.map(|s| Mutex::new(Some(s))),
         }
     }
@@ -1747,6 +1752,7 @@ impl VsockHost {
                     }
                     _ => {}
                 }
+                conn.rx_seq.fetch_add(1, Ordering::Release);
                 conn.notify_waiters(&c);
             } else {
                 match h.op {
@@ -1813,6 +1819,7 @@ impl VsockHost {
                         forget = true;
                     }
                 }
+                conn.rx_seq.fetch_add(1, Ordering::Release);
                 conn.notify_waiters(&c);
             }
         }
@@ -2131,6 +2138,7 @@ impl VsockStream {
     /// When `wake_on_tx_credit` is `true` and no complete frame is buffered yet, returns
     /// [`KwttyReadOutcome::TxCreditAvailable`] as soon as peer TX credit becomes non-zero so
     /// single-threaded `kwtty` stdin/stdout streaming never spawns an OS thread or deadlocks.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn read_frame_kwtty_interruptible(
         &self,
         payload: &mut Vec<u8>,
@@ -2138,13 +2146,42 @@ impl VsockStream {
         abort_flag: Option<&Arc<AtomicBool>>,
         wake_on_tx_credit: bool,
     ) -> io::Result<KwttyReadOutcome> {
+        self.read_frame_kwtty_interruptible_burst(
+            payload,
+            deadline,
+            abort_flag,
+            wake_on_tx_credit,
+            false,
+        )
+    }
+
+    /// Burst-aware variant of [`Self::read_frame_kwtty_interruptible`]:
+    /// - Coalesces consecutive buffered `FRAME_DATA` (`ftype = 2, flags = 0`) or `FRAME_STDERR`
+    ///   (`ftype = 8, flags = 0`) frames up to 64 KiB under a single `conn.inner` lock.
+    /// - When `burst_hint` is `true` (active streaming burst) and `adaptive_poll_us > 0`, runs a
+    ///   bounded microsecond spin-poll on lock-free `rx_seq` before parking on the condvar, then
+    ///   drops immediately to `Condvar` wait when idle (0.0% idle CPU, zero lost wakeups).
+    pub(crate) fn read_frame_kwtty_interruptible_burst(
+        &self,
+        payload: &mut Vec<u8>,
+        deadline: Option<Instant>,
+        abort_flag: Option<&Arc<AtomicBool>>,
+        wake_on_tx_credit: bool,
+        burst_hint: bool,
+    ) -> io::Result<KwttyReadOutcome> {
         const POLL_SLICE: Duration = Duration::from_millis(50);
+        const MAX_COALESCE_BYTES: usize = 65_536;
+        const KWTTY_FRAME_DATA: u8 = 2;
+        const KWTTY_FRAME_STDERR: u8 = 8;
+
         let mut hdr = [0u8; 4];
         let mut hdr_filled = 0usize;
         let mut body_len: Option<usize> = None;
         let mut body_filled = 0usize;
         let mut need_credit_update = false;
         let mut last_credit_req: Option<Instant> = None;
+        let adaptive_poll_us = io_ring::adaptive_poll_us_from_env();
+        let mut can_spin_poll = burst_hint && adaptive_poll_us > 0;
 
         let result = {
             let mut c = lock_or_recover(&self.lease.conn.inner);
@@ -2161,6 +2198,7 @@ impl VsockStream {
                     let total = 4 + len;
                     if c.rx_buf.len() >= total {
                         payload.clear();
+                        let mut total_drained = total;
                         if len > 0 {
                             payload.reserve(len);
                             let (front, back) = c.rx_buf.as_slices();
@@ -2176,7 +2214,49 @@ impl VsockStream {
                             }
                         }
                         c.rx_buf.drain(..total);
-                        c.fwd_cnt = c.fwd_cnt.wrapping_add(total as u32);
+
+                        // Coalesce adjacent buffered bulk stream frames of the exact same type
+                        // (`FRAME_DATA` or `FRAME_STDERR`, `flags == 0`) under the SAME lock.
+                        if hdr[1] == 0
+                            && (hdr[0] == KWTTY_FRAME_DATA || hdr[0] == KWTTY_FRAME_STDERR)
+                        {
+                            while c.rx_buf.len() >= 4 && payload.len() < MAX_COALESCE_BYTES {
+                                let mut nhdr = [0u8; 4];
+                                let (front, back) = c.rx_buf.as_slices();
+                                let nn1 = 4.min(front.len());
+                                nhdr[..nn1].copy_from_slice(&front[..nn1]);
+                                if nn1 < 4 {
+                                    nhdr[nn1..4].copy_from_slice(&back[..4 - nn1]);
+                                }
+                                if nhdr[0] != hdr[0] || nhdr[1] != 0 {
+                                    break;
+                                }
+                                let nlen = u16::from_le_bytes([nhdr[2], nhdr[3]]) as usize;
+                                let ntotal = 4 + nlen;
+                                if c.rx_buf.len() < ntotal
+                                    || payload.len().saturating_add(nlen) > MAX_COALESCE_BYTES
+                                {
+                                    break;
+                                }
+                                if nlen > 0 {
+                                    let (front, back) = c.rx_buf.as_slices();
+                                    if front.len() >= ntotal {
+                                        payload.extend_from_slice(&front[4..ntotal]);
+                                    } else if front.len() <= 4 {
+                                        let back_off = 4 - front.len();
+                                        payload.extend_from_slice(&back[back_off..back_off + nlen]);
+                                    } else {
+                                        let f_take = front.len() - 4;
+                                        payload.extend_from_slice(&front[4..]);
+                                        payload.extend_from_slice(&back[..nlen - f_take]);
+                                    }
+                                }
+                                c.rx_buf.drain(..ntotal);
+                                total_drained += ntotal;
+                            }
+                        }
+
+                        c.fwd_cnt = c.fwd_cnt.wrapping_add(total_drained as u32);
                         let in_flight = c.rx_cnt.wrapping_sub(c.sent_fwd);
                         let freed = c.fwd_cnt.wrapping_sub(c.sent_fwd);
                         need_credit_update = c.state == ConnState::Established
@@ -2191,6 +2271,7 @@ impl VsockStream {
 
                 // Drain any buffered header bytes first.
                 if hdr_filled < 4 && !c.rx_buf.is_empty() {
+                    can_spin_poll = adaptive_poll_us > 0;
                     let want = 4 - hdr_filled;
                     let take = want.min(c.rx_buf.len());
                     let (front, back) = c.rx_buf.as_slices();
@@ -2229,6 +2310,7 @@ impl VsockStream {
                 if let Some(len) = body_len
                     && !c.rx_buf.is_empty()
                 {
+                    can_spin_poll = adaptive_poll_us > 0;
                     let want = len - body_filled;
                     let take = want.min(c.rx_buf.len());
                     let (front, back) = c.rx_buf.as_slices();
@@ -2328,6 +2410,35 @@ impl VsockStream {
                         mid_frame: hdr_filled > 0 || body_filled > 0,
                     });
                 }
+
+                // Bounded adaptive microsecond spin-poll on lock-free `rx_seq` during active
+                // streaming bursts before parking on `Condvar` (avoids OS futex/ulock round-trip
+                // latency between back-to-back vsock packets while keeping idle CPU at 0.0%).
+                if can_spin_poll {
+                    can_spin_poll = false;
+                    let seen_seq = self.lease.conn.rx_seq.load(Ordering::Acquire);
+                    drop(c);
+                    let spin_dl = now + Duration::from_micros(adaptive_poll_us);
+                    let spin_limit = deadline.map_or(spin_dl, |dl| dl.min(spin_dl));
+                    loop {
+                        let mut woke = false;
+                        for _ in 0..16u32 {
+                            if self.lease.conn.rx_seq.load(Ordering::Acquire) != seen_seq
+                                || abort_flag.is_some_and(|f| f.load(Ordering::Relaxed))
+                            {
+                                woke = true;
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                        if woke || Instant::now() >= spin_limit {
+                            break;
+                        }
+                    }
+                    c = lock_or_recover(&self.lease.conn.inner);
+                    continue;
+                }
+
                 let max_slice = if (wake_on_tx_credit && hdr_filled == 0 && body_len.is_none())
                     || abort_flag.is_some()
                 {
@@ -2691,6 +2802,7 @@ pub(crate) struct IoRingVsockStats {
 #[allow(dead_code)]
 pub(crate) struct IoRingVsockAdapter {
     host: Arc<VsockHost>,
+    poller: io_ring::AdaptiveRingPoller,
     tx_pkts: AtomicU64,
     tx_bytes: AtomicU64,
     rx_pkts: AtomicU64,
@@ -2706,8 +2818,16 @@ pub(crate) struct IoRingVsockAdapter {
 #[allow(dead_code)]
 impl IoRingVsockAdapter {
     pub(crate) fn new(host: Arc<VsockHost>) -> Self {
+        Self::with_poll_config(host, io_ring::AdaptivePollConfig::from_env())
+    }
+
+    pub(crate) fn with_poll_config(
+        host: Arc<VsockHost>,
+        poll_cfg: io_ring::AdaptivePollConfig,
+    ) -> Self {
         Self {
             host,
+            poller: io_ring::AdaptiveRingPoller::new(poll_cfg),
             tx_pkts: AtomicU64::new(0),
             tx_bytes: AtomicU64::new(0),
             rx_pkts: AtomicU64::new(0),
@@ -2726,6 +2846,11 @@ impl IoRingVsockAdapter {
         &self.host
     }
 
+    #[inline]
+    pub(crate) fn adaptive_poll_stats(&self) -> io_ring::AdaptivePollStats {
+        self.poller.stats()
+    }
+
     /// Drain up to `max_batch` vsock TX/RX SQEs in one-shot `kick()` mode, coalescing
     /// per-packet host vsock IRQs on the draining thread across the entire batch.
     pub(crate) fn drain_ring(
@@ -2736,6 +2861,23 @@ impl IoRingVsockAdapter {
         self.kicks.fetch_add(1, Ordering::Relaxed);
         let _coalesce = RingIrqCoalesceGuard::enter(&self.host, &self.coalesced_host_irqs);
         let report = ring.drain_vsock_batch(self, max_batch);
+        drop(_coalesce);
+        self.record_report(report);
+        report
+    }
+
+    /// Drain vsock TX/RX SQE bursts with bounded adaptive microsecond spin-polling when
+    /// `allow_spin` is `true` (e.g. multi-vCPU VMs or dedicated host pollers), keeping
+    /// `RING_F_HOST_POLLING` set across back-to-back bursts while coalescing host IRQs.
+    pub(crate) fn drain_ring_adaptive(
+        &self,
+        ring: &io_ring::SharedIoRing<'_>,
+        max_batch: u32,
+        allow_spin: bool,
+    ) -> io_ring::KickReport {
+        self.kicks.fetch_add(1, Ordering::Relaxed);
+        let _coalesce = RingIrqCoalesceGuard::enter(&self.host, &self.coalesced_host_irqs);
+        let report = ring.drain_vsock_batch_adaptive(self, &self.poller, max_batch, allow_spin);
         drop(_coalesce);
         self.record_report(report);
         report
@@ -4644,6 +4786,44 @@ mod tests {
         {
             KwttyReadOutcome::TxCreditAvailable => {}
             _ => panic!("expected TxCreditAvailable when peer credit > 0"),
+        }
+
+        // 4. Bulk frame coalescing merges adjacent FRAME_DATA frames under one lock while
+        //    preserving exact boundary before FRAME_EXIT (ftype=4).
+        let mut coalesced_stream = Vec::new();
+        for part in [b"chunk-1|".as_slice(), b"chunk-2|".as_slice(), b"chunk-3".as_slice()] {
+            coalesced_stream.push(2u8);
+            coalesced_stream.push(0u8);
+            coalesced_stream.extend_from_slice(&(part.len() as u16).to_le_bytes());
+            coalesced_stream.extend_from_slice(part);
+        }
+        coalesced_stream.extend_from_slice(&[4u8, 0, 3, 0, 0, 0, 0]); // FRAME_EXIT code=0
+        host.driver_send(&rw.encode(&coalesced_stream));
+        match stream
+            .read_frame_kwtty_interruptible_burst(
+                &mut buf,
+                Some(Instant::now() + Duration::from_secs(1)),
+                None,
+                false,
+                true,
+            )
+            .unwrap()
+        {
+            KwttyReadOutcome::Frame(2, 0) => assert_eq!(buf, b"chunk-1|chunk-2|chunk-3"),
+            _ => panic!("expected coalesced FRAME_DATA"),
+        }
+        match stream
+            .read_frame_kwtty_interruptible_burst(
+                &mut buf,
+                Some(Instant::now() + Duration::from_secs(1)),
+                None,
+                false,
+                true,
+            )
+            .unwrap()
+        {
+            KwttyReadOutcome::Frame(4, 0) => assert_eq!(buf, &[0, 0, 0]),
+            _ => panic!("expected intact FRAME_EXIT after coalesced FRAME_DATA"),
         }
 
         host.shutdown();

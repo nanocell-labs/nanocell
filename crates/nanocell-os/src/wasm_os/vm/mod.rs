@@ -1177,7 +1177,7 @@ impl HostExtHandler for VmState {
             }
             accel::KW_IO_RING_ID_VSOCK => {
                 if let Some(vsock) = self.io_ring_vsock.get() {
-                    vsock.drain_ring(&ring, IO_RING_MAX_BATCH)
+                    vsock.drain_ring_adaptive(&ring, IO_RING_MAX_BATCH, self.cpus.len() > 1)
                 } else {
                     ring.drain_mixed_batch::<IoRingBlockAdapter, VmNetRingAdapter<'_>, IoRingVsockAdapter>(
                         None,
@@ -2525,13 +2525,30 @@ impl VmInstance {
         let host_ext_cfg = HostExtConfig::from_env();
 
         let mut dax_blk_files: HashMap<u32, Arc<File>> = HashMap::new();
-        if host_ext_cfg.dax_ro_mode != DaxRoMode::Disabled
-            && let Some(ref distro_path) = params.artifacts.distro_file_path
-            && params.disks.first().is_some_and(|d| d.read_only())
-            && let Ok(handle) = dax_ro::DaxFileHandle::open_shared(distro_path)
-            && !handle.is_empty()
-        {
-            dax_blk_files.insert(0, Arc::clone(handle.file()));
+        let dax_erofs_enabled =
+            host_ext_cfg.dax_ro_mode != DaxRoMode::Disabled && dax_ro::dax_erofs_enabled_from_env();
+        if dax_erofs_enabled {
+            // Attach local read-only EROFS disks (e.g. `ReadOnlyFileDisk::open_shared`) directly
+            // into `VmDaxState` reusing their deduplicated `Arc<File>` (zero extra open/stat,
+            // automatic safe fallback for `LazyRangeDisk` and unsupported filesystems).
+            for (dev_idx, disk) in params.disks.iter().enumerate() {
+                if let Ok(blk_dev) = u32::try_from(dev_idx)
+                    && let Some(file) = disk.dax_ro_backing_file()
+                {
+                    dax_blk_files.insert(blk_dev, file);
+                }
+            }
+            if !dax_blk_files.contains_key(&0)
+                && let Some(ref distro_path) = params.artifacts.distro_file_path
+                && params
+                    .disks
+                    .first()
+                    .is_some_and(|d| d.read_only() && d.supports_dax_ro())
+                && let Ok(handle) = dax_ro::DaxFileHandle::open_shared(distro_path)
+                && !handle.is_empty()
+            {
+                dax_blk_files.insert(0, Arc::clone(handle.file()));
+            }
         }
         let dax_planned = match host_ext_cfg.dax_ro_mode {
             DaxRoMode::Disabled => None,
