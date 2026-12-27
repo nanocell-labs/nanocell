@@ -1,4 +1,8 @@
 use super::*;
+use crate::wasm_os::intrinsics::{
+    self, IntrinsicId, NativeIntrinsicRegistry, global_intrinsic_registry,
+    native_intrinsics_enabled_from_env, parse_build_id_hex,
+};
 
 pub(super) const MAX_REGISTERED_IO_RINGS: usize = 32;
 pub(super) const MAX_TRACKED_ELF_MAPPINGS: usize = 2048;
@@ -117,6 +121,7 @@ impl IoRingNetBackend for VmNetRingAdapter<'_> {
 #[derive(Clone)]
 pub(super) struct TrackedElfMapping {
     pub(super) build_id_hex: Option<String>,
+    pub(super) build_id_bytes: Option<[u8; 32]>,
     pub(super) load_bias: u64,
     pub(super) text_start: u64,
     pub(super) text_len: u64,
@@ -132,8 +137,18 @@ pub(super) struct MatchedElfForPc {
     pub(super) pack: Arc<LoadedAotPack>,
 }
 
+#[derive(Clone)]
+pub(super) struct MatchedIntrinsicForPc {
+    pub(super) build_id_hex: String,
+    pub(super) build_id_bytes: [u8; 32],
+    pub(super) load_bias: u64,
+    pub(super) intrinsic_id: IntrinsicId,
+}
+
 pub(super) struct ElfBuildIdState {
     pub(super) aot_registry: RwLock<Option<Arc<BuildIdAotRegistry>>>,
+    pub(super) intrinsic_registry: RwLock<Option<Arc<NativeIntrinsicRegistry>>>,
+    pub(super) native_intrinsics_enabled_flag: AtomicBool,
     pub(super) mappings: RwLock<(rustc_hash::FxHashMap<u64, Vec<TrackedElfMapping>>, usize)>,
     pub(super) has_matched_packs_flag: AtomicBool,
     pub(super) map_events: AtomicU64,
@@ -146,6 +161,10 @@ pub(super) struct ElfBuildIdState {
     pub(super) aot_live_calls: AtomicU64,
     pub(super) aot_live_returns: AtomicU64,
     pub(super) aot_live_bailouts: AtomicU64,
+    pub(super) intrinsic_slots_installed: AtomicU64,
+    pub(super) intrinsic_calls: AtomicU64,
+    pub(super) intrinsic_returns: AtomicU64,
+    pub(super) intrinsic_bailouts: AtomicU64,
     pub(super) last_map_event: Mutex<Option<KwElfNotifyEvent>>,
     pub(super) last_matched_build_id: Mutex<Option<String>>,
     pub(super) last_matched_load_bias: Mutex<Option<u64>>,
@@ -155,6 +174,8 @@ impl ElfBuildIdState {
     pub(super) fn new(aot_registry: Option<Arc<BuildIdAotRegistry>>) -> Self {
         Self {
             aot_registry: RwLock::new(aot_registry),
+            intrinsic_registry: RwLock::new(None),
+            native_intrinsics_enabled_flag: AtomicBool::new(native_intrinsics_enabled_from_env()),
             mappings: RwLock::new((rustc_hash::FxHashMap::default(), 0)),
             has_matched_packs_flag: AtomicBool::new(false),
             map_events: AtomicU64::new(0),
@@ -167,10 +188,127 @@ impl ElfBuildIdState {
             aot_live_calls: AtomicU64::new(0),
             aot_live_returns: AtomicU64::new(0),
             aot_live_bailouts: AtomicU64::new(0),
+            intrinsic_slots_installed: AtomicU64::new(0),
+            intrinsic_calls: AtomicU64::new(0),
+            intrinsic_returns: AtomicU64::new(0),
+            intrinsic_bailouts: AtomicU64::new(0),
             last_map_event: Mutex::new(None),
             last_matched_build_id: Mutex::new(None),
             last_matched_load_bias: Mutex::new(None),
         }
+    }
+
+    #[inline]
+    pub(super) fn native_intrinsics_enabled(&self) -> bool {
+        self.native_intrinsics_enabled_flag.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn set_native_intrinsics_enabled(&self, enabled: bool) {
+        self.native_intrinsics_enabled_flag
+            .store(enabled, Ordering::Release);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn set_intrinsic_registry(&self, reg: Option<Arc<NativeIntrinsicRegistry>>) {
+        *write_or_recover(&self.intrinsic_registry) = reg;
+    }
+
+    #[inline]
+    pub(super) fn record_intrinsic_slot_installed(&self) {
+        self.intrinsic_slots_installed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_intrinsic_call(&self) {
+        self.intrinsic_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_intrinsic_return(&self) {
+        self.intrinsic_returns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_intrinsic_bailout(&self) {
+        self.intrinsic_bailouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Look up an active ELF mapping covering `entry_pc` whose `(build_id, entry_pc - load_bias)`
+    /// is registered in either this VM's [`NativeIntrinsicRegistry`] or the process-wide
+    /// [`global_intrinsic_registry`]. Works even when no `.aot` Wasm pack exists for that ELF.
+    pub(super) fn find_intrinsic_mapping_for_pc(
+        &self,
+        entry_pc: u64,
+    ) -> Option<MatchedIntrinsicForPc> {
+        if !self.native_intrinsics_enabled() {
+            return None;
+        }
+        let local_reg = read_or_recover(&self.intrinsic_registry).clone();
+        let global_reg = global_intrinsic_registry();
+        let local_nonempty = local_reg.as_ref().is_some_and(|r| !r.is_empty());
+        let global_nonempty = !global_reg.is_empty();
+        if !local_nonempty && !global_nonempty {
+            return None;
+        }
+
+        let guard = read_or_recover(&self.mappings);
+        for entries in guard.0.values() {
+            for m in entries {
+                let Some(build_id_bytes) = m.build_id_bytes else {
+                    continue;
+                };
+                let seg_end = m.text_start.saturating_add(m.text_len);
+                if !(entry_pc >= m.text_start && entry_pc < seg_end) {
+                    continue;
+                }
+                let Some(vaddr_offset) = entry_pc.checked_sub(m.load_bias) else {
+                    continue;
+                };
+                let matched = local_reg
+                    .as_ref()
+                    .and_then(|r| r.lookup(build_id_bytes, vaddr_offset))
+                    .or_else(|| global_reg.lookup(build_id_bytes, vaddr_offset));
+                if let Some(intrinsic_id) = matched {
+                    let build_id_hex = m.build_id_hex.clone().unwrap_or_else(|| {
+                        intrinsics::normalize_build_id_bytes(&build_id_bytes)
+                            .map(|b| crate::wasm_os::sync_util::bytes_to_hex(&b))
+                            .unwrap_or_default()
+                    });
+                    return Some(MatchedIntrinsicForPc {
+                        build_id_hex,
+                        build_id_bytes,
+                        load_bias: m.load_bias,
+                        intrinsic_id,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Hot-path multi-process isolation check (~5 ns) verifying that `mm_pgd` currently owns an
+    /// active mapping for `(build_id_bytes, load_bias)` covering `entry_pc`.
+    #[inline]
+    pub(super) fn is_intrinsic_mapping_active_for_pgd(
+        &self,
+        mm_pgd: u64,
+        build_id_bytes: [u8; 32],
+        load_bias: u64,
+        entry_pc: u64,
+    ) -> bool {
+        let guard = read_or_recover(&self.mappings);
+        let Some(entries) = guard.0.get(&mm_pgd) else {
+            return false;
+        };
+        entries.iter().any(|m| {
+            let seg_end = m.text_start.saturating_add(m.text_len);
+            m.build_id_bytes == Some(build_id_bytes)
+                && m.load_bias == load_bias
+                && entry_pc >= m.text_start
+                && entry_pc < seg_end
+        })
     }
 
     #[inline]
@@ -300,6 +438,7 @@ impl ElfBuildIdState {
         *lock_or_recover(&self.last_map_event) = Some(ev.clone());
 
         let build_id_hex = ev.build_id_hex();
+        let build_id_bytes = build_id_hex.as_deref().and_then(parse_build_id_hex);
         if build_id_hex.is_some() {
             self.build_id_events.fetch_add(1, Ordering::Relaxed);
         }
@@ -335,6 +474,7 @@ impl ElfBuildIdState {
         *total = total.saturating_sub(before - entry.len());
         entry.push(TrackedElfMapping {
             build_id_hex,
+            build_id_bytes,
             load_bias: ev.load_bias,
             text_start: ev.text_start,
             text_len: ev.text_len,
@@ -643,6 +783,10 @@ pub(crate) struct HostExtStatsSnapshot {
     pub aot_live_calls: u64,
     pub aot_live_returns: u64,
     pub aot_live_bailouts: u64,
+    pub intrinsic_slots_installed: u64,
+    pub intrinsic_calls: u64,
+    pub intrinsic_returns: u64,
+    pub intrinsic_bailouts: u64,
     pub elf_active_mappings: usize,
     pub elf_last_map_event: Option<KwElfNotifyEvent>,
     pub elf_last_matched_build_id: Option<String>,
