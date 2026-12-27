@@ -428,46 +428,18 @@ impl CowBackingImage {
         dst_ptr: *mut u8,
         memory_bytes: usize,
     ) -> Result<()> {
-        use std::os::unix::io::AsRawFd;
-
         if memory_bytes != self.memory_bytes {
             bail!(
                 "CoW mmap length mismatch (requested={memory_bytes}, backing={})",
                 self.memory_bytes
             );
         }
-        let page = host_page_size()
-            .map_err(|e| format_err!("failed to query host page size for CoW mmap: {e}"))?;
-        if dst_ptr.is_null()
-            || !(dst_ptr as usize).is_multiple_of(page)
-            || memory_bytes == 0
-            || !memory_bytes.is_multiple_of(page)
-        {
-            bail!(
-                "CoW mmap requires non-null page-aligned target (ptr={dst_ptr:p}, len={memory_bytes}, page={page})"
-            );
+        // SAFETY: Caller guarantees exclusive access to `[dst_ptr, dst_ptr + memory_bytes)` and
+        // `self.file` is a valid open read-only FD of exact length `self.memory_bytes`.
+        unsafe {
+            crate::wasm_os::sync_util::mmap_private_fixed_file(&self.file, dst_ptr, memory_bytes)
         }
-
-        // SAFETY: Caller guarantees exclusive access to the existing valid mapping at `dst_ptr`
-        // for `memory_bytes` bytes; `self.file` is a valid open read-only FD of exact length
-        // `self.memory_bytes`.
-        let mapped = unsafe {
-            libc::mmap(
-                dst_ptr as *mut libc::c_void,
-                memory_bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_FIXED,
-                self.file.as_raw_fd(),
-                0,
-            )
-        };
-        if mapped == libc::MAP_FAILED || mapped != dst_ptr as *mut libc::c_void {
-            return Err(format_err!(
-                "mmap(MAP_PRIVATE|MAP_FIXED) from pinned CoW FD failed: {}",
-                io::Error::last_os_error()
-            ));
-        }
-        Ok(())
+        .map_err(|e| format_err!("mmap(MAP_PRIVATE|MAP_FIXED) from pinned CoW FD failed: {e}"))
     }
 
     /// Overlay this sparse raw snapshot image onto a freshly allocated Wasmtime 52
@@ -1590,7 +1562,7 @@ impl<T: PooledVm> VmForkPool<T> {
             template,
             config,
             factory,
-            MemoryPressureCoordinator::from_env(),
+            Arc::clone(crate::wasm_os::mem_pressure::global_memory_coordinator()),
         )
     }
 

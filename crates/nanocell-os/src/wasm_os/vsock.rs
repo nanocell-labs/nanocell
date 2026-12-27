@@ -519,9 +519,30 @@ impl VsockHost {
     /// # Contract
     /// `write_pkt` executes while `self.state` is locked and **must not** re-enter `VsockHost`
     /// (e.g. only copy bytes into guest linear memory via lock-free atomic/slice writes).
-    pub(crate) fn driver_recv_into(&self, max: usize, write_pkt: impl FnOnce(&[u8])) -> i32 {
+    fn driver_recv_inner(
+        &self,
+        max_cap: usize,
+        reject_if_larger: bool,
+        empty_ret: i32,
+        write_pkt: impl FnOnce(&[u8]),
+    ) -> i32 {
         let (full_len, backlog) = {
             let mut st = lock_or_recover(&self.state);
+            if reject_if_larger {
+                let Some(front_len) = st
+                    .staged_rx
+                    .as_ref()
+                    .or_else(|| st.ctrl_to_guest.front())
+                    .or_else(|| st.to_guest.front())
+                    .map(Vec::len)
+                else {
+                    self.sync_rx_len(&st);
+                    return empty_ret;
+                };
+                if front_len > max_cap {
+                    return -io_ring::EMSGSIZE;
+                }
+            }
             let mut pkt = if let Some(staged) = st.staged_rx.take() {
                 staged
             } else if let Some(ctrl) = st.ctrl_to_guest.pop_front() {
@@ -529,7 +550,7 @@ impl VsockHost {
             } else {
                 let Some(data) = st.to_guest.pop_front() else {
                     self.sync_rx_len(&st);
-                    return 0;
+                    return empty_ret;
                 };
                 if st.tx_waiters == 1 {
                     self.tx_cv.notify_one();
@@ -559,8 +580,7 @@ impl VsockHost {
                 Vec::new()
             };
             let full_len = pkt.len();
-            let n = full_len.min(max);
-            write_pkt(&pkt[..n]);
+            write_pkt(&pkt[..full_len.min(max_cap)]);
             Self::recycle_pkt(&mut st.pkt_pool, pkt);
             (full_len, backlog)
         };
@@ -569,6 +589,10 @@ impl VsockHost {
             self.flush_inline_conn(&conn);
         }
         full_len as i32
+    }
+
+    pub(crate) fn driver_recv_into(&self, max: usize, write_pkt: impl FnOnce(&[u8])) -> i32 {
+        self.driver_recv_inner(max, false, 0, write_pkt)
     }
 
     /// Lock-free length peek of the front host-to-guest packet (`0` when empty).
@@ -595,67 +619,7 @@ impl VsockHost {
         if self.next_rx_len.load(Ordering::Acquire) == 0 {
             return -io_ring::EAGAIN;
         }
-        let (pkt_len, backlog) = {
-            let mut st = lock_or_recover(&self.state);
-            let front_len = st
-                .staged_rx
-                .as_ref()
-                .or_else(|| st.ctrl_to_guest.front())
-                .or_else(|| st.to_guest.front())
-                .map(Vec::len);
-            let Some(len) = front_len else {
-                self.sync_rx_len(&st);
-                return -io_ring::EAGAIN;
-            };
-            if len > max_cap {
-                return -io_ring::EMSGSIZE;
-            }
-            let mut pkt = if let Some(staged) = st.staged_rx.take() {
-                staged
-            } else if let Some(ctrl) = st.ctrl_to_guest.pop_front() {
-                ctrl
-            } else {
-                let Some(data) = st.to_guest.pop_front() else {
-                    self.sync_rx_len(&st);
-                    return -io_ring::EAGAIN;
-                };
-                if st.tx_waiters == 1 {
-                    self.tx_cv.notify_one();
-                } else if st.tx_waiters > 1 {
-                    self.tx_cv.notify_all();
-                }
-                data
-            };
-            self.sync_rx_len(&st);
-            if pkt.len() >= VSOCK_HEADER_SIZE {
-                let src_port = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
-                let dst_port = u32::from_le_bytes([pkt[20], pkt[21], pkt[22], pkt[23]]);
-                let op = u16::from_le_bytes([pkt[30], pkt[31]]);
-                if matches!(op, OP_RW | OP_CREDIT_UPDATE | OP_RESPONSE | OP_SHUTDOWN)
-                    && let Some(conn) = st.conns.get(&(src_port, dst_port))
-                    && (conn.inline.is_none() || op != OP_RW)
-                {
-                    let mut c = lock_or_recover(&conn.inner);
-                    let latest_fwd = c.fwd_cnt;
-                    c.sent_fwd = latest_fwd;
-                    pkt[40..44].copy_from_slice(&latest_fwd.to_le_bytes());
-                }
-            }
-            let backlog = if !st.inline_tx_backlog.is_empty() {
-                std::mem::take(&mut st.inline_tx_backlog)
-            } else {
-                Vec::new()
-            };
-            let full_len = pkt.len();
-            write_pkt(&pkt);
-            Self::recycle_pkt(&mut st.pkt_pool, pkt);
-            (full_len, backlog)
-        };
-
-        for conn in backlog {
-            self.flush_inline_conn(&conn);
-        }
-        pkt_len as i32
+        self.driver_recv_inner(max_cap, true, -io_ring::EAGAIN, write_pkt)
     }
 
     #[cfg(test)]
@@ -672,6 +636,63 @@ impl VsockHost {
         })
     }
 
+    fn validate_guest_header(
+        &self,
+        hdr: &[u8; VSOCK_HEADER_SIZE],
+        payload_len: usize,
+    ) -> Option<VsockHeader> {
+        let h = VsockHeader::decode(hdr)?;
+        let expected_cid = self.guest_cid.load(Ordering::Acquire);
+        if h.src_cid != expected_cid
+            || h.dst_cid != VSOCK_HOST_CID
+            || (h.len as usize) != payload_len
+        {
+            return None;
+        }
+        if h.pkt_type != TYPE_STREAM {
+            self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
+            return None;
+        }
+        Some(h)
+    }
+
+    fn try_register_guest_conn(
+        &self,
+        h: VsockHeader,
+        inline_state: Option<InlineConnState>,
+    ) -> Option<Arc<ConnHandle>> {
+        let key = (h.dst_port, h.src_port);
+        let conn = Arc::new(ConnHandle::with_inline(
+            h.dst_port,
+            h.src_port,
+            ConnState::Established,
+            true,
+            inline_state,
+        ));
+        {
+            let mut c = lock_or_recover(&conn.inner);
+            c.peer_buf_alloc = h.buf_alloc;
+            c.peer_fwd_cnt = h.fwd_cnt;
+        }
+        {
+            let mut st = lock_or_recover(&self.state);
+            prune_stale_closing_conns(&mut st);
+            let guest_conns = st.conns.values().filter(|c| c.guest_initiated).count();
+            if st.closed
+                || st.conns.len() >= MAX_TOTAL_CONNS
+                || guest_conns >= MAX_GUEST_CONNS
+                || st.conns.contains_key(&key)
+            {
+                drop(st);
+                conn.close_inline();
+                self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
+                return None;
+            }
+            st.conns.insert(key, Arc::clone(&conn));
+        }
+        Some(conn)
+    }
+
     /// Zero-extra-copy slice ingress for callers (such as [`IoRingVsockAdapter`]) that already
     /// hold the guest payload in a contiguous `&[u8]` slice, avoiding a redundant copy into
     /// `InlineConnState::rx_pkt_scratch`.
@@ -680,25 +701,12 @@ impl VsockHost {
         hdr: &[u8; VSOCK_HEADER_SIZE],
         payload: &[u8],
     ) -> i32 {
-        let Some(h) = VsockHeader::decode(hdr) else {
+        let Some(h) = self.validate_guest_header(hdr, payload.len()) else {
             return 0;
         };
-        let expected_cid = self.guest_cid.load(Ordering::Acquire);
-        if h.src_cid != expected_cid
-            || h.dst_cid != VSOCK_HOST_CID
-            || (h.len as usize) != payload.len()
-        {
-            return 0;
-        }
-        if h.pkt_type != TYPE_STREAM {
-            self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
-            return 0;
-        }
-
-        let key = (h.dst_port, h.src_port);
         let existing = {
             let st = lock_or_recover(&self.state);
-            st.conns.get(&key).cloned()
+            st.conns.get(&(h.dst_port, h.src_port)).cloned()
         };
         if let Some(conn) = existing {
             if h.op == OP_REQUEST {
@@ -725,20 +733,9 @@ impl VsockHost {
         payload_len: usize,
         read_payload: impl FnOnce(&mut [u8]),
     ) -> i32 {
-        let Some(h) = VsockHeader::decode(hdr) else {
+        let Some(h) = self.validate_guest_header(hdr, payload_len) else {
             return 0;
         };
-        let expected_cid = self.guest_cid.load(Ordering::Acquire);
-        if h.src_cid != expected_cid
-            || h.dst_cid != VSOCK_HOST_CID
-            || (h.len as usize) != payload_len
-        {
-            return 0;
-        }
-        if h.pkt_type != TYPE_STREAM {
-            self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
-            return 0;
-        }
 
         let key = (h.dst_port, h.src_port);
         let (existing, listener, inline_listener) = {
@@ -773,12 +770,10 @@ impl VsockHost {
         }
 
         if let Some(inline_listener) = inline_listener {
-            let Some(port_permit) = inline_listener.workers.acquire(inline_listener.max_conns)
-            else {
-                self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
-                return 0;
-            };
-            let Some(permit) = self.handlers.acquire(MAX_TOTAL_HANDLERS) else {
+            let (Some(port_permit), Some(permit)) = (
+                inline_listener.workers.acquire(inline_listener.max_conns),
+                self.handlers.acquire(MAX_TOTAL_HANDLERS),
+            ) else {
                 self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
                 return 0;
             };
@@ -796,35 +791,9 @@ impl VsockHost {
                 _port_permit: port_permit,
                 _global_permit: permit,
             };
-            let conn = Arc::new(ConnHandle::with_inline(
-                h.dst_port,
-                h.src_port,
-                ConnState::Established,
-                true,
-                Some(inline_state),
-            ));
-            {
-                let mut c = lock_or_recover(&conn.inner);
-                c.peer_buf_alloc = h.buf_alloc;
-                c.peer_fwd_cnt = h.fwd_cnt;
+            if let Some(conn) = self.try_register_guest_conn(h, Some(inline_state)) {
+                let _ = self.send_conn_packet(&conn, OP_RESPONSE, 0, &[]);
             }
-            {
-                let mut st = lock_or_recover(&self.state);
-                prune_stale_closing_conns(&mut st);
-                let guest_conns = st.conns.values().filter(|c| c.guest_initiated).count();
-                if st.closed
-                    || st.conns.len() >= MAX_TOTAL_CONNS
-                    || guest_conns >= MAX_GUEST_CONNS
-                    || st.conns.contains_key(&key)
-                {
-                    drop(st);
-                    conn.close_inline();
-                    self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
-                    return 0;
-                }
-                st.conns.insert(key, Arc::clone(&conn));
-            }
-            let _ = self.send_conn_packet(&conn, OP_RESPONSE, 0, &[]);
             return 0;
         }
 
@@ -832,42 +801,16 @@ impl VsockHost {
             self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
             return 0;
         };
-
-        let Some(port_permit) = listener.workers.acquire(listener.max_conns) else {
+        let (Some(port_permit), Some(permit)) = (
+            listener.workers.acquire(listener.max_conns),
+            self.handlers.acquire(MAX_TOTAL_HANDLERS),
+        ) else {
             self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
             return 0;
         };
-        let Some(permit) = self.handlers.acquire(MAX_TOTAL_HANDLERS) else {
-            self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
+        let Some(conn) = self.try_register_guest_conn(h, None) else {
             return 0;
         };
-
-        let conn = Arc::new(ConnHandle::new(
-            h.dst_port,
-            h.src_port,
-            ConnState::Established,
-            true,
-        ));
-        {
-            let mut c = lock_or_recover(&conn.inner);
-            c.peer_buf_alloc = h.buf_alloc;
-            c.peer_fwd_cnt = h.fwd_cnt;
-        }
-        {
-            let mut st = lock_or_recover(&self.state);
-            prune_stale_closing_conns(&mut st);
-            let guest_conns = st.conns.values().filter(|c| c.guest_initiated).count();
-            if st.closed
-                || st.conns.len() >= MAX_TOTAL_CONNS
-                || guest_conns >= MAX_GUEST_CONNS
-                || st.conns.contains_key(&key)
-            {
-                drop(st);
-                self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
-                return 0;
-            }
-            st.conns.insert(key, Arc::clone(&conn));
-        }
         if !self.send_conn_packet(&conn, OP_RESPONSE, 0, &[]) {
             return 0;
         }
@@ -1334,6 +1277,70 @@ impl VsockHost {
     }
 
     /// Push buffered reply bytes from an inline connection into `to_guest` without blocking.
+    /// Reserve up to `available.min(max_payload)` bytes of peer TX credit for an inline reply.
+    /// Returns `Ok(Some((chunk_len, fwd_cnt)))`, `Ok(None)` when peer credit is 0 (caller should
+    /// request credit), or `Err(())` when the connection is no longer writable.
+    fn reserve_inline_tx_credit(
+        &self,
+        conn: &ConnHandle,
+        available: usize,
+        max_payload: usize,
+        exact: bool,
+    ) -> Result<Option<(usize, u32)>, ()> {
+        let mut c = lock_or_recover(&conn.inner);
+        if c.state != ConnState::Established || c.peer_shut_rcv {
+            return Err(());
+        }
+        let credit = ConnHandle::peer_credit(&c) as usize;
+        if credit == 0 {
+            return Ok(None);
+        }
+        if exact && credit < available {
+            return Ok(None);
+        }
+        let n = credit.min(max_payload).min(available);
+        c.tx_cnt = c.tx_cnt.wrapping_add(n as u32);
+        let latest_fwd = c.fwd_cnt;
+        c.sent_fwd = latest_fwd;
+        Ok(Some((n, latest_fwd)))
+    }
+
+    /// Enqueue a host-to-guest packet built by `take_pkt` (which receives a pooled `Vec<u8>`)
+    /// onto `self.state.to_guest`, rolling back `conn.inner.tx_cnt` and recording `conn` on
+    /// `inline_tx_backlog` if the queue is full. Returns `Ok(true)` if queued, `Ok(false)` if
+    /// queue full, or `Err(())` if the host is closed.
+    fn enqueue_inline_tx_pkt(
+        &self,
+        conn: &Arc<ConnHandle>,
+        chunk_len: usize,
+        take_pkt: impl FnOnce(Option<Vec<u8>>) -> Vec<u8>,
+    ) -> Result<bool, ()> {
+        let needed = VSOCK_HEADER_SIZE + chunk_len;
+        let queued = {
+            let mut st = lock_or_recover(&self.state);
+            if st.closed {
+                return Err(());
+            }
+            if st.to_guest.can_push(needed) {
+                let pooled = st.pkt_pool.pop();
+                let pkt = take_pkt(pooled);
+                let _ = st.to_guest.push(pkt);
+                self.sync_rx_len(&st);
+                true
+            } else {
+                if !st.inline_tx_backlog.iter().any(|x| Arc::ptr_eq(x, conn)) {
+                    st.inline_tx_backlog.push(Arc::clone(conn));
+                }
+                false
+            }
+        };
+        if !queued {
+            let mut c = lock_or_recover(&conn.inner);
+            c.tx_cnt = c.tx_cnt.wrapping_sub(chunk_len as u32);
+        }
+        Ok(queued)
+    }
+
     /// Lock ordering: caller already holds `conn.inline`; this acquires `conn.inner` and
     /// `self.state` separately (never nested in reverse).
     fn flush_inline_state(
@@ -1354,128 +1361,84 @@ impl VsockHost {
             let mut pos = VSOCK_HEADER_SIZE;
             let total = ist.reply_scratch.len();
             if reply_len <= max_payload {
-                let single_fit = {
-                    let mut c = lock_or_recover(&conn.inner);
-                    if c.state != ConnState::Established || c.peer_shut_rcv {
+                match self.reserve_inline_tx_credit(conn, reply_len, max_payload, true) {
+                    Err(()) => {
                         ist.reply_scratch.clear();
                         return (pushed_any, true);
                     }
-                    let credit = ConnHandle::peer_credit(&c) as usize;
-                    if credit >= reply_len {
-                        c.tx_cnt = c.tx_cnt.wrapping_add(reply_len as u32);
-                        let latest_fwd = c.fwd_cnt;
-                        c.sent_fwd = latest_fwd;
-                        Some(latest_fwd)
-                    } else if credit == 0 {
-                        need_credit_req = true;
-                        None
-                    } else {
-                        None
-                    }
-                };
-                if let Some(fwd_cnt) = single_fit {
-                    let guest_cid = self.guest_cid.load(Ordering::Acquire);
-                    let hdr = VsockHeader {
-                        src_cid: VSOCK_HOST_CID,
-                        dst_cid: guest_cid,
-                        src_port: conn.local_port,
-                        dst_port: conn.remote_port,
-                        len: reply_len as u32,
-                        pkt_type: TYPE_STREAM,
-                        op: OP_RW,
-                        flags: 0,
-                        buf_alloc: DEFAULT_BUF_ALLOC,
-                        fwd_cnt,
-                    };
-                    hdr.write_header_into(&mut ist.reply_scratch[..VSOCK_HEADER_SIZE], reply_len);
-                    let queued = {
-                        let mut st = lock_or_recover(&self.state);
-                        if st.closed {
-                            ist.reply_scratch.clear();
-                            return (pushed_any, true);
-                        }
-                        if st.to_guest.can_push(total) {
-                            let replacement = st
-                                .pkt_pool
-                                .pop()
-                                .unwrap_or_else(|| Vec::with_capacity(8192));
-                            let pkt = std::mem::replace(&mut ist.reply_scratch, replacement);
-                            let _ = st.to_guest.push(pkt);
-                            self.sync_rx_len(&st);
-                            true
-                        } else {
-                            if !st.inline_tx_backlog.iter().any(|x| Arc::ptr_eq(x, conn)) {
-                                st.inline_tx_backlog.push(Arc::clone(conn));
+                    Ok(Some((_, fwd_cnt))) => {
+                        let hdr = VsockHeader {
+                            src_cid: VSOCK_HOST_CID,
+                            dst_cid: self.guest_cid.load(Ordering::Acquire),
+                            src_port: conn.local_port,
+                            dst_port: conn.remote_port,
+                            len: reply_len as u32,
+                            pkt_type: TYPE_STREAM,
+                            op: OP_RW,
+                            flags: 0,
+                            buf_alloc: DEFAULT_BUF_ALLOC,
+                            fwd_cnt,
+                        };
+                        hdr.write_header_into(
+                            &mut ist.reply_scratch[..VSOCK_HEADER_SIZE],
+                            reply_len,
+                        );
+                        match self.enqueue_inline_tx_pkt(conn, reply_len, |pooled| {
+                            let replacement = pooled.unwrap_or_else(|| Vec::with_capacity(8192));
+                            std::mem::replace(&mut ist.reply_scratch, replacement)
+                        }) {
+                            Err(()) => {
+                                ist.reply_scratch.clear();
+                                return (pushed_any, true);
                             }
-                            false
+                            Ok(true) => {
+                                pushed_any = true;
+                                pos = total;
+                            }
+                            Ok(false) => queue_full = true,
                         }
-                    };
-                    if queued {
-                        pushed_any = true;
-                        pos = total;
-                    } else {
-                        let mut c = lock_or_recover(&conn.inner);
-                        c.tx_cnt = c.tx_cnt.wrapping_sub(reply_len as u32);
-                        queue_full = true;
                     }
+                    Ok(None) => {}
                 }
             }
             while pos < total && !need_credit_req && !queue_full {
-                let (chunk_len, fwd_cnt) = {
-                    let mut c = lock_or_recover(&conn.inner);
-                    if c.state != ConnState::Established || c.peer_shut_rcv {
+                let (chunk_len, fwd_cnt) =
+                    match self.reserve_inline_tx_credit(conn, total - pos, max_payload, false) {
+                        Err(()) => {
+                            ist.reply_scratch.clear();
+                            return (pushed_any, true);
+                        }
+                        Ok(None) => {
+                            need_credit_req = true;
+                            break;
+                        }
+                        Ok(Some(res)) => res,
+                    };
+                match self.enqueue_inline_tx_pkt(conn, chunk_len, |pooled| {
+                    let mut pkt =
+                        pooled.unwrap_or_else(|| Vec::with_capacity(VSOCK_HEADER_SIZE + chunk_len));
+                    self.encode_conn_packet_into(
+                        &mut pkt,
+                        conn,
+                        OP_RW,
+                        0,
+                        fwd_cnt,
+                        &ist.reply_scratch[pos..pos + chunk_len],
+                    );
+                    pkt
+                }) {
+                    Err(()) => {
                         ist.reply_scratch.clear();
                         return (pushed_any, true);
                     }
-                    let credit = ConnHandle::peer_credit(&c) as usize;
-                    if credit == 0 {
-                        need_credit_req = true;
+                    Ok(true) => {
+                        pushed_any = true;
+                        pos += chunk_len;
+                    }
+                    Ok(false) => {
+                        queue_full = true;
                         break;
                     }
-                    let n = credit.min(max_payload).min(total - pos);
-                    c.tx_cnt = c.tx_cnt.wrapping_add(n as u32);
-                    let latest_fwd = c.fwd_cnt;
-                    c.sent_fwd = latest_fwd;
-                    (n, latest_fwd)
-                };
-                let queued = {
-                    let mut st = lock_or_recover(&self.state);
-                    if st.closed {
-                        ist.reply_scratch.clear();
-                        return (pushed_any, true);
-                    }
-                    let needed = VSOCK_HEADER_SIZE + chunk_len;
-                    if st.to_guest.can_push(needed) {
-                        let mut pkt = st
-                            .pkt_pool
-                            .pop()
-                            .unwrap_or_else(|| Vec::with_capacity(needed));
-                        self.encode_conn_packet_into(
-                            &mut pkt,
-                            conn,
-                            OP_RW,
-                            0,
-                            fwd_cnt,
-                            &ist.reply_scratch[pos..pos + chunk_len],
-                        );
-                        let _ = st.to_guest.push(pkt);
-                        self.sync_rx_len(&st);
-                        true
-                    } else {
-                        if !st.inline_tx_backlog.iter().any(|x| Arc::ptr_eq(x, conn)) {
-                            st.inline_tx_backlog.push(Arc::clone(conn));
-                        }
-                        false
-                    }
-                };
-                if queued {
-                    pushed_any = true;
-                    pos += chunk_len;
-                } else {
-                    let mut c = lock_or_recover(&conn.inner);
-                    c.tx_cnt = c.tx_cnt.wrapping_sub(chunk_len as u32);
-                    queue_full = true;
-                    break;
                 }
             }
             if pos < total {
@@ -1488,69 +1451,55 @@ impl VsockHost {
             }
             ist.reply_scratch.clear();
             while !ist.pending_tx.is_empty() {
-                let (chunk_len, fwd_cnt) = {
-                    let mut c = lock_or_recover(&conn.inner);
-                    if c.state != ConnState::Established || c.peer_shut_rcv {
+                let (chunk_len, fwd_cnt) = match self.reserve_inline_tx_credit(
+                    conn,
+                    ist.pending_tx.len(),
+                    max_payload,
+                    false,
+                ) {
+                    Err(()) => {
                         ist.pending_tx.clear();
                         return (pushed_any, true);
                     }
-                    let credit = ConnHandle::peer_credit(&c) as usize;
-                    if credit == 0 {
+                    Ok(None) => {
                         need_credit_req = true;
                         break;
                     }
-                    let n = credit.min(max_payload).min(ist.pending_tx.len());
-                    c.tx_cnt = c.tx_cnt.wrapping_add(n as u32);
-                    let latest_fwd = c.fwd_cnt;
-                    c.sent_fwd = latest_fwd;
-                    (n, latest_fwd)
+                    Ok(Some(res)) => res,
                 };
-                let queued = {
-                    let mut st = lock_or_recover(&self.state);
-                    if st.closed {
+                match self.enqueue_inline_tx_pkt(conn, chunk_len, |pooled| {
+                    let mut pkt =
+                        pooled.unwrap_or_else(|| Vec::with_capacity(VSOCK_HEADER_SIZE + chunk_len));
+                    let (front, back) = ist.pending_tx.as_slices();
+                    if front.len() >= chunk_len {
+                        self.encode_conn_packet_into(
+                            &mut pkt,
+                            conn,
+                            OP_RW,
+                            0,
+                            fwd_cnt,
+                            &front[..chunk_len],
+                        );
+                    } else {
+                        self.encode_conn_packet_into(&mut pkt, conn, OP_RW, 0, fwd_cnt, &[]);
+                        pkt[24..28].copy_from_slice(&(chunk_len as u32).to_le_bytes());
+                        pkt.extend_from_slice(front);
+                        pkt.extend_from_slice(&back[..chunk_len - front.len()]);
+                    }
+                    pkt
+                }) {
+                    Err(()) => {
                         ist.pending_tx.clear();
                         return (pushed_any, true);
                     }
-                    let needed = VSOCK_HEADER_SIZE + chunk_len;
-                    if st.to_guest.can_push(needed) {
-                        let mut pkt = st
-                            .pkt_pool
-                            .pop()
-                            .unwrap_or_else(|| Vec::with_capacity(needed));
-                        let (front, back) = ist.pending_tx.as_slices();
-                        if front.len() >= chunk_len {
-                            self.encode_conn_packet_into(
-                                &mut pkt,
-                                conn,
-                                OP_RW,
-                                0,
-                                fwd_cnt,
-                                &front[..chunk_len],
-                            );
-                        } else {
-                            self.encode_conn_packet_into(&mut pkt, conn, OP_RW, 0, fwd_cnt, &[]);
-                            pkt[24..28].copy_from_slice(&(chunk_len as u32).to_le_bytes());
-                            pkt.extend_from_slice(front);
-                            pkt.extend_from_slice(&back[..chunk_len - front.len()]);
-                        }
-                        let _ = st.to_guest.push(pkt);
-                        self.sync_rx_len(&st);
-                        true
-                    } else {
-                        if !st.inline_tx_backlog.iter().any(|x| Arc::ptr_eq(x, conn)) {
-                            st.inline_tx_backlog.push(Arc::clone(conn));
-                        }
-                        false
+                    Ok(true) => {
+                        ist.pending_tx.drain(..chunk_len);
+                        pushed_any = true;
                     }
-                };
-                if queued {
-                    ist.pending_tx.drain(..chunk_len);
-                    pushed_any = true;
-                } else {
-                    let mut c = lock_or_recover(&conn.inner);
-                    c.tx_cnt = c.tx_cnt.wrapping_sub(chunk_len as u32);
-                    queue_full = true;
-                    break;
+                    Ok(false) => {
+                        queue_full = true;
+                        break;
+                    }
                 }
             }
         }
@@ -1590,156 +1539,9 @@ impl VsockHost {
     }
 
     fn handle_inline_packet_slice(&self, conn: &Arc<ConnHandle>, h: VsockHeader, payload: &[u8]) {
-        let mut send_credit_update = false;
-        let mut send_rst = false;
-        let mut forget = false;
-        let mut close_inline = false;
-        let mut run_data = false;
-
-        {
-            let mut c = lock_or_recover(&conn.inner);
-            c.peer_buf_alloc = h.buf_alloc;
-            c.peer_fwd_cnt = h.fwd_cnt;
-
-            if c.state == ConnState::Closing {
-                match h.op {
-                    OP_RST | OP_SHUTDOWN => {
-                        c.state = ConnState::Closed;
-                        forget = true;
-                        close_inline = true;
-                    }
-                    _ => {}
-                }
-            } else {
-                match h.op {
-                    OP_RW => {
-                        if c.state == ConnState::Established && !payload.is_empty() {
-                            c.rx_cnt = c.rx_cnt.wrapping_add(payload.len() as u32);
-                            c.fwd_cnt = c.fwd_cnt.wrapping_add(payload.len() as u32);
-                            run_data = true;
-                        }
-                    }
-                    OP_SHUTDOWN => {
-                        if (h.flags & SHUTDOWN_SEND) != 0 {
-                            c.peer_shut_send = true;
-                        }
-                        if (h.flags & SHUTDOWN_RCV) != 0 {
-                            c.peer_shut_rcv = true;
-                        }
-                        if c.peer_shut_send && c.peer_shut_rcv {
-                            c.state = ConnState::Closed;
-                            send_rst = true;
-                            forget = true;
-                            close_inline = true;
-                        } else if c.peer_shut_send {
-                            close_inline = true;
-                        }
-                    }
-                    OP_RST => {
-                        if !(c.peer_shut_send && (c.shut_sent & SHUTDOWN_SEND) != 0) {
-                            c.error = Some(io::ErrorKind::ConnectionReset);
-                        }
-                        c.state = ConnState::Closed;
-                        forget = true;
-                        close_inline = true;
-                    }
-                    OP_CREDIT_REQUEST => {
-                        send_credit_update = true;
-                    }
-                    OP_CREDIT_UPDATE => {}
-                    _ => {
-                        c.state = ConnState::Closed;
-                        c.error = Some(io::ErrorKind::ConnectionReset);
-                        send_rst = true;
-                        forget = true;
-                        close_inline = true;
-                    }
-                }
-            }
-        }
-
-        if run_data {
-            let mut do_reset = false;
-            let mut do_graceful_close = false;
-            let mut pushed_reply = false;
-
-            if let Some(ref m) = conn.inline {
-                let mut guard = lock_or_recover(m);
-                if let Some(ref mut ist) = *guard {
-                    ist.reply_scratch.clear();
-                    ist.reply_scratch.resize(VSOCK_HEADER_SIZE, 0);
-                    let action = ist.handler.on_data(payload, &mut ist.reply_scratch);
-                    match action {
-                        InlineAction::Continue => {
-                            let (pushed, done_close) = self.flush_inline_state(conn, ist);
-                            pushed_reply = pushed;
-                            if done_close {
-                                if let Some(mut finished) = guard.take() {
-                                    finished.handler.on_close();
-                                }
-                                do_graceful_close = true;
-                            }
-                        }
-                        InlineAction::Close => {
-                            ist.close_after_drain = true;
-                            let (pushed, done_close) = self.flush_inline_state(conn, ist);
-                            pushed_reply = pushed;
-                            if done_close {
-                                if let Some(mut finished) = guard.take() {
-                                    finished.handler.on_close();
-                                }
-                                do_graceful_close = true;
-                            }
-                        }
-                        InlineAction::Reset => {
-                            if let Some(mut finished) = guard.take() {
-                                finished.handler.on_close();
-                            }
-                            do_reset = true;
-                        }
-                    }
-                }
-            }
-
-            if do_reset {
-                self.reset_conn(conn);
-                return;
-            }
-            if do_graceful_close {
-                self.close_inline_graceful(conn);
-                return;
-            }
-            if !pushed_reply {
-                let need_update = {
-                    let c = lock_or_recover(&conn.inner);
-                    let freed = c.fwd_cnt.wrapping_sub(c.sent_fwd);
-                    c.state == ConnState::Established && freed >= DEFAULT_BUF_ALLOC / 4
-                };
-                if need_update {
-                    let _ = self.send_conn_packet(conn, OP_CREDIT_UPDATE, 0, &[]);
-                }
-            }
-            return;
-        }
-
-        if h.op == OP_CREDIT_UPDATE && !close_inline {
-            self.flush_inline_conn(conn);
-        }
-
-        if close_inline {
-            conn.close_inline();
-            if !forget && !send_rst {
-                self.close_inline_graceful(conn);
-            }
-        }
-        if forget {
-            self.forget(conn);
-        }
-        if send_rst {
-            self.send_conn_packet(conn, OP_RST, 0, &[]);
-        } else if send_credit_update {
-            self.send_conn_packet(conn, OP_CREDIT_UPDATE, 0, &[]);
-        }
+        self.handle_inline_packet_inner(conn, h, payload.len(), |ist| {
+            ist.handler.on_data(payload, &mut ist.reply_scratch)
+        });
     }
 
     fn handle_inline_packet_with(
@@ -1748,6 +1550,36 @@ impl VsockHost {
         h: VsockHeader,
         payload_len: usize,
         read_payload: impl FnOnce(&mut [u8]),
+    ) {
+        self.handle_inline_packet_inner(conn, h, payload_len, |ist| {
+            if payload_len <= 4096 {
+                let mut stack_buf = [0u8; 4096];
+                read_payload(&mut stack_buf[..payload_len]);
+                ist.handler
+                    .on_data(&stack_buf[..payload_len], &mut ist.reply_scratch)
+            } else {
+                if ist.rx_pkt_scratch.len() < payload_len {
+                    ist.rx_pkt_scratch.resize(payload_len, 0);
+                }
+                read_payload(&mut ist.rx_pkt_scratch[..payload_len]);
+                let act = ist
+                    .handler
+                    .on_data(&ist.rx_pkt_scratch[..payload_len], &mut ist.reply_scratch);
+                if ist.rx_pkt_scratch.capacity() > 256 * 1024 {
+                    ist.rx_pkt_scratch.clear();
+                    ist.rx_pkt_scratch.shrink_to(65_536);
+                }
+                act
+            }
+        });
+    }
+
+    fn handle_inline_packet_inner(
+        &self,
+        conn: &Arc<ConnHandle>,
+        h: VsockHeader,
+        payload_len: usize,
+        dispatch_data: impl FnOnce(&mut InlineConnState) -> InlineAction,
     ) {
         let mut send_credit_update = false;
         let mut send_rst = false;
@@ -1761,13 +1593,10 @@ impl VsockHost {
             c.peer_fwd_cnt = h.fwd_cnt;
 
             if c.state == ConnState::Closing {
-                match h.op {
-                    OP_RST | OP_SHUTDOWN => {
-                        c.state = ConnState::Closed;
-                        forget = true;
-                        close_inline = true;
-                    }
-                    _ => {}
+                if matches!(h.op, OP_RST | OP_SHUTDOWN) {
+                    c.state = ConnState::Closed;
+                    forget = true;
+                    close_inline = true;
                 }
             } else {
                 match h.op {
@@ -1802,9 +1631,7 @@ impl VsockHost {
                         forget = true;
                         close_inline = true;
                     }
-                    OP_CREDIT_REQUEST => {
-                        send_credit_update = true;
-                    }
+                    OP_CREDIT_REQUEST => send_credit_update = true,
                     OP_CREDIT_UPDATE => {}
                     _ => {
                         c.state = ConnState::Closed;
@@ -1829,39 +1656,11 @@ impl VsockHost {
                     // stamped in-place and swapped straight into `to_guest` with zero memcpy.
                     ist.reply_scratch.clear();
                     ist.reply_scratch.resize(VSOCK_HEADER_SIZE, 0);
-                    let action = if payload_len <= 4096 {
-                        let mut stack_buf = [0u8; 4096];
-                        read_payload(&mut stack_buf[..payload_len]);
-                        ist.handler
-                            .on_data(&stack_buf[..payload_len], &mut ist.reply_scratch)
-                    } else {
-                        if ist.rx_pkt_scratch.len() < payload_len {
-                            ist.rx_pkt_scratch.resize(payload_len, 0);
-                        }
-                        read_payload(&mut ist.rx_pkt_scratch[..payload_len]);
-                        let act = ist.handler.on_data(
-                            &ist.rx_pkt_scratch[..payload_len],
-                            &mut ist.reply_scratch,
-                        );
-                        if ist.rx_pkt_scratch.capacity() > 256 * 1024 {
-                            ist.rx_pkt_scratch.clear();
-                            ist.rx_pkt_scratch.shrink_to(65_536);
-                        }
-                        act
-                    };
-                    match action {
-                        InlineAction::Continue => {
-                            let (pushed, done_close) = self.flush_inline_state(conn, ist);
-                            pushed_reply = pushed;
-                            if done_close {
-                                if let Some(mut finished) = guard.take() {
-                                    finished.handler.on_close();
-                                }
-                                do_graceful_close = true;
+                    match dispatch_data(ist) {
+                        action @ (InlineAction::Continue | InlineAction::Close) => {
+                            if matches!(action, InlineAction::Close) {
+                                ist.close_after_drain = true;
                             }
-                        }
-                        InlineAction::Close => {
-                            ist.close_after_drain = true;
                             let (pushed, done_close) = self.flush_inline_state(conn, ist);
                             pushed_reply = pushed;
                             if done_close {

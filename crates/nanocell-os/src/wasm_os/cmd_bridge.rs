@@ -3,7 +3,6 @@
 //! [`HostCommandHandler`].
 
 use std::collections::BTreeSet;
-use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -11,7 +10,10 @@ use std::time::{Duration, Instant};
 use nanocell_common::{HostCommandHandler, HostCommandRequest};
 use wasmtime::{Result, bail};
 
-use crate::wasm_os::kwtty::{KwttyExecOptions, encode_frame, exec_subprocess};
+use crate::wasm_os::kwtty::{
+    KwttyExecOptions, ReadFrameIntoOutcome, encode_frame, exec_subprocess,
+    read_frame_into_interruptible,
+};
 use crate::wasm_os::sync_util::{lock_or_recover, read_or_recover, write_or_recover};
 use crate::wasm_os::vsock::{VsockHost, VsockStream, WriteInterruptibleOutcome};
 
@@ -34,7 +36,6 @@ const MAX_CMD_ENVS: usize = 1024;
 const MAX_CMD_HANDSHAKE_BYTES: usize = 1024 * 1024;
 const MAX_CMD_CONNS: usize = 16;
 const MAX_CMD_EXEC_TIMEOUT: Duration = Duration::from_secs(300);
-const CMD_POLL_SLICE: Duration = Duration::from_millis(50);
 
 /// Commands that must NEVER be shadowed inside the Linux guest by host-command shims.
 const EXCLUDED_GUEST_COMMANDS: &[&str] = &[
@@ -169,16 +170,22 @@ impl CmdBridgeServer {
             Some(dl) => dl.min(default_handshake_dl),
             None => default_handshake_dl,
         });
+        let mut frame_buf = Vec::new();
         let start = loop {
-            let (ftype, flags, payload) =
-                match read_cmd_frame_interruptible(&stream, handshake_dl, abort_flag.as_ref()) {
-                    Ok(CmdFrameOutcome::Frame(ftype, flags, payload)) => (ftype, flags, payload),
-                    Ok(CmdFrameOutcome::Aborted | CmdFrameOutcome::TimedOut) | Err(_) => {
-                        stream.reset();
-                        return;
-                    }
-                };
-            handshake_bytes = handshake_bytes.saturating_add(payload.len() + 4);
+            let (ftype, flags) = match read_frame_into_interruptible(
+                &stream,
+                &mut frame_buf,
+                handshake_dl,
+                abort_flag.as_ref(),
+            ) {
+                Ok(ReadFrameIntoOutcome::Frame(ftype, flags)) => (ftype, flags),
+                Ok(ReadFrameIntoOutcome::Aborted { .. } | ReadFrameIntoOutcome::TimedOut { .. })
+                | Err(_) => {
+                    stream.reset();
+                    return;
+                }
+            };
+            handshake_bytes = handshake_bytes.saturating_add(frame_buf.len() + 4);
             if handshake_bytes > MAX_CMD_HANDSHAKE_BYTES {
                 stream.reset();
                 return;
@@ -189,14 +196,14 @@ impl CmdBridgeServer {
                         stream.reset();
                         return;
                     }
-                    argv.push(String::from_utf8_lossy(&payload).into_owned());
+                    argv.push(String::from_utf8_lossy(&frame_buf).into_owned());
                 }
                 CMD_ENV => {
                     if env.len() >= MAX_CMD_ENVS {
                         stream.reset();
                         return;
                     }
-                    let kv = String::from_utf8_lossy(&payload);
+                    let kv = String::from_utf8_lossy(&frame_buf);
                     if let Some((k, v)) = kv.split_once('=')
                         && !k.is_empty()
                     {
@@ -204,7 +211,7 @@ impl CmdBridgeServer {
                     }
                 }
                 CMD_START => {
-                    break payload;
+                    break std::mem::take(&mut frame_buf);
                 }
                 _ if (flags & 1) != 0 => {
                     stream.reset();
@@ -266,24 +273,30 @@ impl CmdBridgeServer {
                     return;
                 }
             }
-            match read_cmd_frame_interruptible(&stream, stdin_dl, abort_flag.as_ref()) {
-                Ok(CmdFrameOutcome::Frame(CMD_EOF, _, _)) => break,
-                Ok(CmdFrameOutcome::Frame(CMD_DATA, _, chunk)) => {
-                    if stdin_bytes.len().saturating_add(chunk.len()) > MAX_CMD_STDIN_BYTES {
+            match read_frame_into_interruptible(
+                &stream,
+                &mut frame_buf,
+                stdin_dl,
+                abort_flag.as_ref(),
+            ) {
+                Ok(ReadFrameIntoOutcome::Frame(CMD_EOF, _)) => break,
+                Ok(ReadFrameIntoOutcome::Frame(CMD_DATA, _)) => {
+                    if stdin_bytes.len().saturating_add(frame_buf.len()) > MAX_CMD_STDIN_BYTES {
                         send_error_and_close(
                             &stream,
                             "host command stdin exceeds 8 MiB limit",
                         );
                         return;
                     }
-                    stdin_bytes.extend_from_slice(&chunk);
+                    stdin_bytes.extend_from_slice(&frame_buf);
                 }
-                Ok(CmdFrameOutcome::Frame(_, flags, _)) if (flags & 1) != 0 => {
+                Ok(ReadFrameIntoOutcome::Frame(_, flags)) if (flags & 1) != 0 => {
                     stream.reset();
                     return;
                 }
-                Ok(CmdFrameOutcome::Frame(_, _, _)) => continue,
-                Ok(CmdFrameOutcome::Aborted | CmdFrameOutcome::TimedOut) | Err(_) => {
+                Ok(ReadFrameIntoOutcome::Frame(_, _)) => continue,
+                Ok(ReadFrameIntoOutcome::Aborted { .. } | ReadFrameIntoOutcome::TimedOut { .. })
+                | Err(_) => {
                     stream.reset();
                     return;
                 }
@@ -390,72 +403,6 @@ pub(crate) fn is_valid_bridge_command(name: &str) -> bool {
         .iter()
         .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'));
     first_ok && rest_ok
-}
-
-enum CmdFrameOutcome {
-    Frame(u8, u8, Vec<u8>),
-    TimedOut,
-    Aborted,
-}
-
-fn read_exact_interruptible(
-    stream: &VsockStream,
-    mut buf: &mut [u8],
-    deadline: Option<Instant>,
-    abort_flag: Option<&Arc<AtomicBool>>,
-) -> io::Result<Result<(), bool>> {
-    while !buf.is_empty() {
-        if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-            return Ok(Err(true));
-        }
-        let now = Instant::now();
-        if let Some(dl) = deadline
-            && now >= dl
-        {
-            return Ok(Err(false));
-        }
-        let slice_dl = match (deadline, abort_flag) {
-            (Some(dl), Some(_)) => Some(dl.min(now + CMD_POLL_SLICE)),
-            (Some(dl), None) => Some(dl),
-            (None, Some(_)) => Some(now + CMD_POLL_SLICE),
-            (None, None) => None,
-        };
-        match stream.read_chunk(buf, slice_dl) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "vsock unexpected EOF",
-                ));
-            }
-            Ok(n) => buf = &mut buf[n..],
-            Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(Ok(()))
-}
-
-fn read_cmd_frame_interruptible(
-    stream: &VsockStream,
-    deadline: Option<Instant>,
-    abort_flag: Option<&Arc<AtomicBool>>,
-) -> io::Result<CmdFrameOutcome> {
-    let mut hdr = [0u8; 4];
-    match read_exact_interruptible(stream, &mut hdr, deadline, abort_flag)? {
-        Ok(()) => {}
-        Err(true) => return Ok(CmdFrameOutcome::Aborted),
-        Err(false) => return Ok(CmdFrameOutcome::TimedOut),
-    }
-    let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
-    let mut payload = vec![0u8; len];
-    if len > 0 {
-        match read_exact_interruptible(stream, &mut payload, deadline, abort_flag)? {
-            Ok(()) => {}
-            Err(true) => return Ok(CmdFrameOutcome::Aborted),
-            Err(false) => return Ok(CmdFrameOutcome::TimedOut),
-        }
-    }
-    Ok(CmdFrameOutcome::Frame(hdr[0], hdr[1], payload))
 }
 
 fn send_error_and_close(stream: &VsockStream, msg: &str) {

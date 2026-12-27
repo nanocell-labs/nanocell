@@ -1,12 +1,13 @@
 use super::*;
+use nanocell_engine::strip_host_brackets;
 
-// ==================== Async HTTPS Downloader (hyper + tokio-rustls) ====================
+// ==================== Shared Async HTTP/HTTPS Client (hyper + tokio-rustls) ====================
 
-pub(super) trait AsyncStream: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {}
+trait AsyncStream: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {}
 impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {}
 
 /// Minimal adapter bridging Tokio `AsyncRead`/`AsyncWrite` to Hyper 1's `hyper::rt` traits.
-pub(super) struct TokioIo<T>(T);
+struct TokioIo<T>(T);
 
 impl<T: AsyncRead + Unpin> hyper::rt::Read for TokioIo<T> {
     fn poll_read(
@@ -49,19 +50,18 @@ impl<T: AsyncWrite + Unpin> hyper::rt::Write for TokioIo<T> {
     }
 }
 
-pub(super) fn strip_ipv6_brackets(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host)
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let bare = strip_host_brackets(host).to_ascii_lowercase();
+    bare == "localhost" || bare == "127.0.0.1" || bare == "::1"
 }
 
 pub(super) fn should_bypass_proxy_with_list(host: &str, raw: &str) -> bool {
     if raw.trim().is_empty() {
         return false;
     }
-    let h = strip_ipv6_brackets(host.trim()).to_ascii_lowercase();
+    let h = strip_host_brackets(host.trim()).to_ascii_lowercase();
     for item in raw.split(',') {
-        let token = strip_ipv6_brackets(item.trim()).to_ascii_lowercase();
+        let token = strip_host_brackets(item.trim()).to_ascii_lowercase();
         if token.is_empty() {
             continue;
         }
@@ -76,16 +76,18 @@ pub(super) fn should_bypass_proxy_with_list(host: &str, raw: &str) -> bool {
     false
 }
 
-pub(super) fn should_bypass_proxy(host: &str) -> bool {
-    let raw = std::env::var("NO_PROXY")
+pub(super) fn resolve_proxy_for(
+    url: &url::Url,
+    bypass_loopback: bool,
+) -> Option<ParsedHttpProxy> {
+    let host = url.host_str()?;
+    if bypass_loopback && is_loopback_host(host) {
+        return None;
+    }
+    let no_proxy = std::env::var("NO_PROXY")
         .or_else(|_| std::env::var("no_proxy"))
         .unwrap_or_default();
-    should_bypass_proxy_with_list(host, &raw)
-}
-
-pub(super) fn resolve_proxy_for(url: &url::Url) -> Option<ParsedHttpProxy> {
-    let host = url.host_str()?;
-    if should_bypass_proxy(host) {
+    if should_bypass_proxy_with_list(host, &no_proxy) {
         return None;
     }
     let raw = if url.scheme() == "https" {
@@ -102,49 +104,78 @@ pub(super) fn resolve_proxy_for(url: &url::Url) -> Option<ParsedHttpProxy> {
     parse_http_proxy(raw.trim()).ok()
 }
 
-pub(super) async fn send_http_request(
+pub(crate) struct HttpRequestOptions<'a> {
+    pub method: &'a str,
+    pub range_header: Option<&'a str>,
+    pub user_agent: &'a str,
+    pub timeout: Duration,
+    pub bypass_loopback_proxy: bool,
+}
+
+/// Shared HTTP/1.1 + rustls + HTTP-proxy CONNECT client with caller-supplied URL & redirect
+/// validation, reused by both artifact downloads and lazy EROFS range fetches.
+pub(crate) async fn send_http_request<V, R>(
     raw_url: &str,
-    method: &str,
-    extra_headers: &[(&str, &str)],
-) -> Result<http::Response<hyper::body::Incoming>> {
-    let mut current = validate_remote_url(raw_url)?;
+    opts: HttpRequestOptions<'_>,
+    validate_url: V,
+    validate_redirect: R,
+) -> std::io::Result<http::Response<hyper::body::Incoming>>
+where
+    V: Fn(&str) -> std::io::Result<url::Url>,
+    R: Fn(bool, &str) -> std::io::Result<url::Url>,
+{
+    let mut current = validate_url(raw_url)?;
     let initial_was_https = current.scheme() == "https";
-    for _redirect in 0..=MAX_REDIRECTS {
+
+    for _ in 0..=MAX_REDIRECTS {
         let use_tls = current.scheme() == "https";
         let host = current
             .host_str()
-            .ok_or_else(|| format_err!("URL missing host: {current}"))?
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("URL missing host: {current}"),
+                )
+            })?
             .to_string();
-        let connect_host = strip_ipv6_brackets(&host);
-        let port = current.port_or_known_default().unwrap_or(if use_tls {
-            443
-        } else {
-            80
-        });
+        let connect_host = strip_host_brackets(&host);
+        let port = current
+            .port_or_known_default()
+            .unwrap_or(if use_tls { 443 } else { 80 });
         let authority = format!("{host}:{port}");
-        let proxy = resolve_proxy_for(&current);
+        let proxy = resolve_proxy_for(&current, opts.bypass_loopback_proxy);
 
         let connect_fut = async {
             let stream: Box<dyn AsyncStream> = match (&proxy, use_tls) {
                 (Some(p), true) => {
                     let tcp = establish_http_connect_tunnel(p, &authority)
                         .await
-                        .map_err(|e| format_err!("HTTP proxy CONNECT to {authority} failed: {e}"))?;
+                        .map_err(|e| {
+                            std::io::Error::other(format!("HTTP proxy CONNECT to {authority} failed: {e}"))
+                        })?;
                     let connector = build_tls_connector()
-                        .map_err(|e| format_err!("TLS connector init failed: {e}"))?;
-                    let server_name = tls_server_name_from_host(&host)
-                        .map_err(|e| format_err!("invalid TLS server name {host:?}: {e}"))?;
+                        .map_err(|e| std::io::Error::other(format!("TLS connector init failed: {e}")))?;
+                    let server_name = tls_server_name_from_host(&host).map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("invalid TLS server name {host:?}: {e}"),
+                        )
+                    })?;
                     Box::new(connector.connect(server_name, tcp).await?)
                 }
                 (Some(p), false) => Box::new(
-                    TcpStream::connect((strip_ipv6_brackets(p.host.as_str()), p.port)).await?,
+                    TcpStream::connect((strip_host_brackets(p.host.as_str()), p.port)).await?,
                 ),
                 (None, true) => {
                     let tcp = TcpStream::connect((connect_host, port)).await?;
                     let connector = build_tls_connector()
-                        .map_err(|e| format_err!("TLS connector init failed: {e}"))?;
-                    let server_name = tls_server_name_from_host(&host)
-                        .map_err(|e| format_err!("invalid TLS server name {host:?}: {e}"))?;
+                        .map_err(|e| std::io::Error::other(format!("TLS connector init failed: {e}")))?;
+                    let server_name = tls_server_name_from_host(&host).map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("invalid TLS server name {host:?}: {e}"),
+                        )
+                    })?;
                     Box::new(connector.connect(server_name, tcp).await?)
                 }
                 (None, false) => Box::new(TcpStream::connect((connect_host, port)).await?),
@@ -152,13 +183,19 @@ pub(super) async fn send_http_request(
 
             let (sender, conn) = hyper::client::conn::http1::Builder::new()
                 .handshake(TokioIo(stream))
-                .await?;
-            Ok::<_, wasmtime::Error>((sender, conn))
+                .await
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::ConnectionReset, e.to_string()))?;
+            Ok::<_, std::io::Error>((sender, conn))
         };
 
-        let (mut sender, conn) = tokio::time::timeout(HTTP_TIMEOUT, connect_fut)
+        let (mut sender, conn) = tokio::time::timeout(opts.timeout, connect_fut)
             .await
-            .map_err(|_| format_err!("timed out connecting to {current}"))??;
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("timed out connecting to {current}"),
+                )
+            })??;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -176,21 +213,33 @@ pub(super) async fn send_http_request(
             None => host.clone(),
         };
         let mut req_builder = Request::builder()
-            .method(method)
+            .method(opts.method)
             .uri(target_uri)
             .header("Host", host_header)
-            .header("User-Agent", "nanocell-os/0.3")
+            .header("User-Agent", opts.user_agent)
             .header("Connection", "close");
-        for &(k, v) in extra_headers {
-            req_builder = req_builder.header(k, v);
+        if let Some(range) = opts.range_header {
+            req_builder = req_builder.header("Range", range);
         }
-        if let Some(auth) = proxy.as_ref().filter(|_| !use_tls).and_then(|p| p.basic_auth.as_deref()) {
+        if let Some(auth) = proxy
+            .as_ref()
+            .filter(|_| !use_tls)
+            .and_then(|p| p.basic_auth.as_deref())
+        {
             req_builder = req_builder.header("Proxy-Authorization", auth);
         }
-        let req = req_builder.body(Empty::<Bytes>::new())?;
-        let resp = tokio::time::timeout(HTTP_TIMEOUT, sender.send_request(req))
+        let req = req_builder
+            .body(Empty::<Bytes>::new())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        let resp = tokio::time::timeout(opts.timeout, sender.send_request(req))
             .await
-            .map_err(|_| format_err!("HTTP request to {current} timed out"))??;
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("HTTP request to {current} timed out"),
+                )
+            })?
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::ConnectionReset, e.to_string()))?;
 
         let status = resp.status();
         if status.is_redirection()
@@ -199,19 +248,45 @@ pub(super) async fn send_http_request(
                 .get(http::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
         {
-            let next = current
-                .join(loc)
-                .map_err(|e| format_err!("invalid redirect location {loc:?}: {e}"))?;
-            current = validate_redirect_url(initial_was_https, next.as_str())?;
+            let next = current.join(loc).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid redirect location {loc:?}: {e}"),
+                )
+            })?;
+            current = validate_redirect(initial_was_https, next.as_str())?;
             continue;
         }
         return Ok(resp);
     }
-    bail!("too many redirects requesting {raw_url}")
+    Err(std::io::Error::other(format!(
+        "too many redirects requesting {raw_url}"
+    )))
+}
+
+async fn send_artifact_http_request(
+    raw_url: &str,
+    method: &str,
+    range_header: Option<&str>,
+) -> Result<http::Response<hyper::body::Incoming>> {
+    send_http_request(
+        raw_url,
+        HttpRequestOptions {
+            method,
+            range_header,
+            user_agent: "nanocell-os/0.3",
+            timeout: HTTP_TIMEOUT,
+            bypass_loopback_proxy: false,
+        },
+        |u| validate_remote_url(u).map_err(std::io::Error::other),
+        |https, next| validate_redirect_url(https, next).map_err(std::io::Error::other),
+    )
+    .await
+    .map_err(|e| format_err!("{e}"))
 }
 
 pub(super) async fn open_http_get(raw_url: &str) -> Result<http::Response<hyper::body::Incoming>> {
-    let resp = send_http_request(raw_url, "GET", &[]).await?;
+    let resp = send_artifact_http_request(raw_url, "GET", None).await?;
     let status = resp.status();
     if status != StatusCode::OK {
         bail!("GET {raw_url} failed with HTTP {status}");
@@ -229,7 +304,7 @@ pub(super) async fn probe_http_range_support(
     raw_url: &str,
     expected_size: Option<u64>,
 ) -> Result<Option<u64>> {
-    let resp = send_http_request(raw_url, "HEAD", &[]).await?;
+    let resp = send_artifact_http_request(raw_url, "HEAD", None).await?;
     let status = resp.status();
     if status.is_success() {
         let accepts_bytes = resp
@@ -258,7 +333,7 @@ pub(super) async fn probe_http_range_support(
     }
 
     if status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_IMPLEMENTED {
-        let range_resp = send_http_request(raw_url, "GET", &[("Range", "bytes=0-0")]).await?;
+        let range_resp = send_artifact_http_request(raw_url, "GET", Some("bytes=0-0")).await?;
         if range_resp.status() == StatusCode::PARTIAL_CONTENT
             && let Some(cr) = range_resp
                 .headers()
@@ -303,63 +378,47 @@ pub(super) async fn download_file_verified(
     expected_size: Option<u64>,
     max_bytes: u64,
 ) -> Result<()> {
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let mut rand = [0u8; 6];
-    fill_random_best_effort(&mut rand);
-    let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
-    let mut tmp_os = dest.as_os_str().to_os_string();
-    tmp_os.push(format!(".part-{}-{hex}", std::process::id()));
-    let tmp_path = PathBuf::from(tmp_os);
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
 
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".nanocell-part-")
+        .tempfile_in(parent)?;
     let limit = expected_size.unwrap_or(max_bytes).min(max_bytes);
-    let res = async {
-        let mut resp = open_http_get(url).await?;
-        let mut out = File::create(&tmp_path)?;
-        let mut hasher = Sha256::new();
-        let mut written = 0u64;
+    let mut resp = open_http_get(url).await?;
+    let mut hasher = Sha256::new();
+    let mut written = 0u64;
 
-        while let Some(frame) = tokio::time::timeout(HTTP_TIMEOUT, resp.body_mut().frame())
-            .await
-            .map_err(|_| format_err!("timed out downloading {url}"))?
-        {
-            let frame = frame?;
-            if let Some(chunk) = frame.data_ref() {
-                written = written.saturating_add(chunk.len() as u64);
-                if written > limit {
-                    bail!("{url}: download exceeded size limit ({limit} bytes)");
-                }
-                out.write_all(chunk)?;
-                hasher.update(chunk);
+    while let Some(frame) = tokio::time::timeout(HTTP_TIMEOUT, resp.body_mut().frame())
+        .await
+        .map_err(|_| format_err!("timed out downloading {url}"))?
+    {
+        let frame = frame?;
+        if let Some(chunk) = frame.data_ref() {
+            written = written.saturating_add(chunk.len() as u64);
+            if written > limit {
+                bail!("{url}: download exceeded size limit ({limit} bytes)");
             }
+            tmp.as_file_mut().write_all(chunk)?;
+            hasher.update(chunk);
         }
-        out.sync_all()?;
-        drop(out);
-
-        if let Some(exp) = expected_size
-            && written != exp
-        {
-            bail!("{url}: downloaded {written} bytes, expected {exp}");
-        }
-        let got: String = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if !got.eq_ignore_ascii_case(expected_sha256) {
-            bail!("{url}: SHA-256 mismatch (got {got}, expected {expected_sha256})");
-        }
-        fs::rename(&tmp_path, dest)?;
-        Ok(())
     }
-    .await;
+    tmp.as_file_mut().sync_all()?;
 
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+    if let Some(exp) = expected_size
+        && written != exp
+    {
+        bail!("{url}: downloaded {written} bytes, expected {exp}");
     }
-    res
+    let got = bytes_to_hex(&hasher.finalize());
+    if !got.eq_ignore_ascii_case(expected_sha256) {
+        bail!("{url}: SHA-256 mismatch (got {got}, expected {expected_sha256})");
+    }
+    tmp.persist(dest)
+        .map_err(|e| format_err!("persist {}: {}", dest.display(), e.error))?;
+    Ok(())
 }
 

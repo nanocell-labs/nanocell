@@ -226,176 +226,122 @@ pub struct P9ProfileSnapshot {
     pub vsock_write_ns: u64,
 }
 
-#[derive(Default)]
+#[repr(usize)]
+#[derive(Clone, Copy)]
+enum P9Metric {
+    WalkCount,
+    WalkNs,
+    GetattrCount,
+    GetattrNs,
+    LopenCount,
+    LopenNs,
+    LcreateCount,
+    LcreateNs,
+    ReadCount,
+    ReadNs,
+    ReadBytes,
+    WriteCount,
+    WriteNs,
+    WriteBytes,
+    ReaddirCount,
+    ReaddirNs,
+    ClunkCount,
+    ClunkNs,
+    CopyRangeCount,
+    CopyRangeBytes,
+    ReadSmallCount,
+    ReadSmallNs,
+    ReadSmallBytes,
+    WriteSmallCount,
+    WriteSmallNs,
+    WriteSmallBytes,
+    ReaddirplusCount,
+    ReaddirplusNs,
+    ClunkBatchCount,
+    ClunkBatchNs,
+    ClunkBatchFids,
+    OtherCount,
+    OtherNs,
+    VsockWriteNs,
+    Len,
+}
+
 struct P9ProfileCounters {
     enabled: AtomicBool,
     negotiated_msize: std::sync::atomic::AtomicU32,
-    walk_count: AtomicU64,
-    walk_ns: AtomicU64,
-    getattr_count: AtomicU64,
-    getattr_ns: AtomicU64,
-    lopen_count: AtomicU64,
-    lopen_ns: AtomicU64,
-    lcreate_count: AtomicU64,
-    lcreate_ns: AtomicU64,
-    read_count: AtomicU64,
-    read_ns: AtomicU64,
-    read_bytes: AtomicU64,
-    write_count: AtomicU64,
-    write_ns: AtomicU64,
-    write_bytes: AtomicU64,
-    readdir_count: AtomicU64,
-    readdir_ns: AtomicU64,
-    clunk_count: AtomicU64,
-    clunk_ns: AtomicU64,
-    copy_range_count: AtomicU64,
-    copy_range_bytes: AtomicU64,
-    read_small_count: AtomicU64,
-    read_small_ns: AtomicU64,
-    read_small_bytes: AtomicU64,
-    write_small_count: AtomicU64,
-    write_small_ns: AtomicU64,
-    write_small_bytes: AtomicU64,
-    readdirplus_count: AtomicU64,
-    readdirplus_ns: AtomicU64,
-    clunk_batch_count: AtomicU64,
-    clunk_batch_ns: AtomicU64,
-    clunk_batch_fids: AtomicU64,
-    other_count: AtomicU64,
-    other_ns: AtomicU64,
-    vsock_write_ns: AtomicU64,
+    metrics: [AtomicU64; P9Metric::Len as usize],
+}
+
+impl Default for P9ProfileCounters {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            negotiated_msize: std::sync::atomic::AtomicU32::new(0),
+            metrics: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
 }
 
 impl P9ProfileCounters {
+    #[inline]
+    fn add(&self, m: P9Metric, delta: u64) {
+        self.metrics[m as usize].fetch_add(delta, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn get(&self, m: P9Metric) -> u64 {
+        self.metrics[m as usize].load(Ordering::Relaxed)
+    }
+
     fn reset(&self) {
-        self.walk_count.store(0, Ordering::Relaxed);
-        self.walk_ns.store(0, Ordering::Relaxed);
-        self.getattr_count.store(0, Ordering::Relaxed);
-        self.getattr_ns.store(0, Ordering::Relaxed);
-        self.lopen_count.store(0, Ordering::Relaxed);
-        self.lopen_ns.store(0, Ordering::Relaxed);
-        self.lcreate_count.store(0, Ordering::Relaxed);
-        self.lcreate_ns.store(0, Ordering::Relaxed);
-        self.read_count.store(0, Ordering::Relaxed);
-        self.read_ns.store(0, Ordering::Relaxed);
-        self.read_bytes.store(0, Ordering::Relaxed);
-        self.write_count.store(0, Ordering::Relaxed);
-        self.write_ns.store(0, Ordering::Relaxed);
-        self.write_bytes.store(0, Ordering::Relaxed);
-        self.readdir_count.store(0, Ordering::Relaxed);
-        self.readdir_ns.store(0, Ordering::Relaxed);
-        self.clunk_count.store(0, Ordering::Relaxed);
-        self.clunk_ns.store(0, Ordering::Relaxed);
-        self.copy_range_count.store(0, Ordering::Relaxed);
-        self.copy_range_bytes.store(0, Ordering::Relaxed);
-        self.read_small_count.store(0, Ordering::Relaxed);
-        self.read_small_ns.store(0, Ordering::Relaxed);
-        self.read_small_bytes.store(0, Ordering::Relaxed);
-        self.write_small_count.store(0, Ordering::Relaxed);
-        self.write_small_ns.store(0, Ordering::Relaxed);
-        self.write_small_bytes.store(0, Ordering::Relaxed);
-        self.readdirplus_count.store(0, Ordering::Relaxed);
-        self.readdirplus_ns.store(0, Ordering::Relaxed);
-        self.clunk_batch_count.store(0, Ordering::Relaxed);
-        self.clunk_batch_ns.store(0, Ordering::Relaxed);
-        self.clunk_batch_fids.store(0, Ordering::Relaxed);
-        self.other_count.store(0, Ordering::Relaxed);
-        self.other_ns.store(0, Ordering::Relaxed);
-        self.vsock_write_ns.store(0, Ordering::Relaxed);
+        for c in &self.metrics {
+            c.store(0, Ordering::Relaxed);
+        }
     }
 
     fn record(&self, mtype: u8, handle_ns: u64, write_ns: u64, io_bytes: u64) {
-        self.vsock_write_ns.fetch_add(write_ns, Ordering::Relaxed);
-        match mtype {
-            TWALK => {
-                self.walk_count.fetch_add(1, Ordering::Relaxed);
-                self.walk_ns.fetch_add(handle_ns, Ordering::Relaxed);
-            }
-            TGETATTR => {
-                self.getattr_count.fetch_add(1, Ordering::Relaxed);
-                self.getattr_ns.fetch_add(handle_ns, Ordering::Relaxed);
-            }
-            TLOPEN => {
-                self.lopen_count.fetch_add(1, Ordering::Relaxed);
-                self.lopen_ns.fetch_add(handle_ns, Ordering::Relaxed);
-            }
-            TLCREATE => {
-                self.lcreate_count.fetch_add(1, Ordering::Relaxed);
-                self.lcreate_ns.fetch_add(handle_ns, Ordering::Relaxed);
-            }
-            TREAD => {
-                self.read_count.fetch_add(1, Ordering::Relaxed);
-                self.read_ns.fetch_add(handle_ns, Ordering::Relaxed);
-                self.read_bytes.fetch_add(io_bytes, Ordering::Relaxed);
-            }
-            TWRITE => {
-                self.write_count.fetch_add(1, Ordering::Relaxed);
-                self.write_ns.fetch_add(handle_ns, Ordering::Relaxed);
-                self.write_bytes.fetch_add(io_bytes, Ordering::Relaxed);
-            }
-            TREADDIR => {
-                self.readdir_count.fetch_add(1, Ordering::Relaxed);
-                self.readdir_ns.fetch_add(handle_ns, Ordering::Relaxed);
-            }
-            TCLUNK => {
-                self.clunk_count.fetch_add(1, Ordering::Relaxed);
-                self.clunk_ns.fetch_add(handle_ns, Ordering::Relaxed);
-            }
-            TCOPY_FILE_RANGE => {
-                self.copy_range_count.fetch_add(1, Ordering::Relaxed);
-                self.copy_range_bytes.fetch_add(io_bytes, Ordering::Relaxed);
-                self.other_count.fetch_add(1, Ordering::Relaxed);
-                self.other_ns.fetch_add(handle_ns, Ordering::Relaxed);
-            }
-            TREAD_SMALL => {
-                self.read_small_count.fetch_add(1, Ordering::Relaxed);
-                self.read_small_ns.fetch_add(handle_ns, Ordering::Relaxed);
-                self.read_small_bytes.fetch_add(io_bytes, Ordering::Relaxed);
-                self.other_count.fetch_add(1, Ordering::Relaxed);
-                self.other_ns.fetch_add(handle_ns, Ordering::Relaxed);
-            }
-            TWRITE_SMALL => {
-                self.write_small_count.fetch_add(1, Ordering::Relaxed);
-                self.write_small_ns.fetch_add(handle_ns, Ordering::Relaxed);
-                self.write_small_bytes.fetch_add(io_bytes, Ordering::Relaxed);
-                self.other_count.fetch_add(1, Ordering::Relaxed);
-                self.other_ns.fetch_add(handle_ns, Ordering::Relaxed);
-            }
-            TREADDIRPLUS => {
-                self.readdirplus_count.fetch_add(1, Ordering::Relaxed);
-                self.readdirplus_ns.fetch_add(handle_ns, Ordering::Relaxed);
-                self.other_count.fetch_add(1, Ordering::Relaxed);
-                self.other_ns.fetch_add(handle_ns, Ordering::Relaxed);
-            }
-            TCLUNK_BATCH => {
-                self.clunk_batch_count.fetch_add(1, Ordering::Relaxed);
-                self.clunk_batch_ns.fetch_add(handle_ns, Ordering::Relaxed);
-                self.clunk_batch_fids.fetch_add(io_bytes, Ordering::Relaxed);
-                self.other_count.fetch_add(1, Ordering::Relaxed);
-                self.other_ns.fetch_add(handle_ns, Ordering::Relaxed);
-            }
-            _ => {
-                self.other_count.fetch_add(1, Ordering::Relaxed);
-                self.other_ns.fetch_add(handle_ns, Ordering::Relaxed);
-            }
+        use P9Metric::*;
+        self.add(VsockWriteNs, write_ns);
+        let (cnt, ns, extra, also_other) = match mtype {
+            TWALK => (WalkCount, Some(WalkNs), None, false),
+            TGETATTR => (GetattrCount, Some(GetattrNs), None, false),
+            TLOPEN => (LopenCount, Some(LopenNs), None, false),
+            TLCREATE => (LcreateCount, Some(LcreateNs), None, false),
+            TREAD => (ReadCount, Some(ReadNs), Some(ReadBytes), false),
+            TWRITE => (WriteCount, Some(WriteNs), Some(WriteBytes), false),
+            TREADDIR => (ReaddirCount, Some(ReaddirNs), None, false),
+            TCLUNK => (ClunkCount, Some(ClunkNs), None, false),
+            TCOPY_FILE_RANGE => (CopyRangeCount, None, Some(CopyRangeBytes), true),
+            TREAD_SMALL => (ReadSmallCount, Some(ReadSmallNs), Some(ReadSmallBytes), true),
+            TWRITE_SMALL => (WriteSmallCount, Some(WriteSmallNs), Some(WriteSmallBytes), true),
+            TREADDIRPLUS => (ReaddirplusCount, Some(ReaddirplusNs), None, true),
+            TCLUNK_BATCH => (ClunkBatchCount, Some(ClunkBatchNs), Some(ClunkBatchFids), true),
+            _ => (OtherCount, Some(OtherNs), None, false),
+        };
+        self.add(cnt, 1);
+        if let Some(ns_m) = ns {
+            self.add(ns_m, handle_ns);
+        }
+        if let Some(extra_m) = extra {
+            self.add(extra_m, io_bytes);
+        }
+        if also_other {
+            self.add(OtherCount, 1);
+            self.add(OtherNs, handle_ns);
         }
     }
 
     fn snapshot(&self) -> P9ProfileSnapshot {
-        let walk_count = self.walk_count.load(Ordering::Relaxed);
-        let getattr_count = self.getattr_count.load(Ordering::Relaxed);
-        let lopen_count = self.lopen_count.load(Ordering::Relaxed);
-        let lcreate_count = self.lcreate_count.load(Ordering::Relaxed);
-        let read_count = self.read_count.load(Ordering::Relaxed);
-        let write_count = self.write_count.load(Ordering::Relaxed);
-        let readdir_count = self.readdir_count.load(Ordering::Relaxed);
-        let clunk_count = self.clunk_count.load(Ordering::Relaxed);
-        let copy_range_count = self.copy_range_count.load(Ordering::Relaxed);
-        let read_small_count = self.read_small_count.load(Ordering::Relaxed);
-        let write_small_count = self.write_small_count.load(Ordering::Relaxed);
-        let readdirplus_count = self.readdirplus_count.load(Ordering::Relaxed);
-        let clunk_batch_count = self.clunk_batch_count.load(Ordering::Relaxed);
-        let other_count = self.other_count.load(Ordering::Relaxed);
+        use P9Metric::*;
+        let walk_count = self.get(WalkCount);
+        let getattr_count = self.get(GetattrCount);
+        let lopen_count = self.get(LopenCount);
+        let lcreate_count = self.get(LcreateCount);
+        let read_count = self.get(ReadCount);
+        let write_count = self.get(WriteCount);
+        let readdir_count = self.get(ReaddirCount);
+        let clunk_count = self.get(ClunkCount);
+        let other_count = self.get(OtherCount);
         P9ProfileSnapshot {
             negotiated_msize: self.negotiated_msize.load(Ordering::Relaxed),
             total_rpcs: walk_count
@@ -408,39 +354,39 @@ impl P9ProfileCounters {
                 + clunk_count
                 + other_count,
             walk_count,
-            walk_ns: self.walk_ns.load(Ordering::Relaxed),
+            walk_ns: self.get(WalkNs),
             getattr_count,
-            getattr_ns: self.getattr_ns.load(Ordering::Relaxed),
+            getattr_ns: self.get(GetattrNs),
             lopen_count,
-            lopen_ns: self.lopen_ns.load(Ordering::Relaxed),
+            lopen_ns: self.get(LopenNs),
             lcreate_count,
-            lcreate_ns: self.lcreate_ns.load(Ordering::Relaxed),
+            lcreate_ns: self.get(LcreateNs),
             read_count,
-            read_ns: self.read_ns.load(Ordering::Relaxed),
-            read_bytes: self.read_bytes.load(Ordering::Relaxed),
+            read_ns: self.get(ReadNs),
+            read_bytes: self.get(ReadBytes),
             write_count,
-            write_ns: self.write_ns.load(Ordering::Relaxed),
-            write_bytes: self.write_bytes.load(Ordering::Relaxed),
+            write_ns: self.get(WriteNs),
+            write_bytes: self.get(WriteBytes),
             readdir_count,
-            readdir_ns: self.readdir_ns.load(Ordering::Relaxed),
+            readdir_ns: self.get(ReaddirNs),
             clunk_count,
-            clunk_ns: self.clunk_ns.load(Ordering::Relaxed),
-            copy_range_count,
-            copy_range_bytes: self.copy_range_bytes.load(Ordering::Relaxed),
-            read_small_count,
-            read_small_ns: self.read_small_ns.load(Ordering::Relaxed),
-            read_small_bytes: self.read_small_bytes.load(Ordering::Relaxed),
-            write_small_count,
-            write_small_ns: self.write_small_ns.load(Ordering::Relaxed),
-            write_small_bytes: self.write_small_bytes.load(Ordering::Relaxed),
-            readdirplus_count,
-            readdirplus_ns: self.readdirplus_ns.load(Ordering::Relaxed),
-            clunk_batch_count,
-            clunk_batch_ns: self.clunk_batch_ns.load(Ordering::Relaxed),
-            clunk_batch_fids: self.clunk_batch_fids.load(Ordering::Relaxed),
+            clunk_ns: self.get(ClunkNs),
+            copy_range_count: self.get(CopyRangeCount),
+            copy_range_bytes: self.get(CopyRangeBytes),
+            read_small_count: self.get(ReadSmallCount),
+            read_small_ns: self.get(ReadSmallNs),
+            read_small_bytes: self.get(ReadSmallBytes),
+            write_small_count: self.get(WriteSmallCount),
+            write_small_ns: self.get(WriteSmallNs),
+            write_small_bytes: self.get(WriteSmallBytes),
+            readdirplus_count: self.get(ReaddirplusCount),
+            readdirplus_ns: self.get(ReaddirplusNs),
+            clunk_batch_count: self.get(ClunkBatchCount),
+            clunk_batch_ns: self.get(ClunkBatchNs),
+            clunk_batch_fids: self.get(ClunkBatchFids),
             other_count,
-            other_ns: self.other_ns.load(Ordering::Relaxed),
-            vsock_write_ns: self.vsock_write_ns.load(Ordering::Relaxed),
+            other_ns: self.get(OtherNs),
+            vsock_write_ns: self.get(VsockWriteNs),
         }
     }
 }
@@ -1767,6 +1713,39 @@ impl P9ConnSession {
     /// Resolves `nwname` components relative to `dfid`, validates intermediates with `lstat`
     /// (never following symlinks -> `ELOOP`), enforces `PolicyVfs` write permission strictly
     /// (even for 0-byte writes), creates/truncates/writes/appends + stats under a single VFS
+    fn write_existing_vfs_file(
+        g: &mut dyn nanocell_vfs::Vfs,
+        path: &str,
+        cur_st: &VfsStat,
+        excl: bool,
+        append: bool,
+        truncate: bool,
+        data: &[u8],
+    ) -> std::result::Result<usize, u32> {
+        if excl {
+            return Err(EEXIST);
+        }
+        match cur_st.file_type {
+            FileType::Dir => return Err(EISDIR),
+            FileType::Symlink => return Err(ELOOP),
+            FileType::File => {}
+        }
+        if append {
+            g.append_file(path, data).map_err(vfs_err_to_errno)?;
+            Ok(data.len())
+        } else if truncate && cur_st.size > 0 {
+            g.truncate(path, 0).map_err(vfs_err_to_errno)?;
+            if data.is_empty() {
+                Ok(0)
+            } else {
+                g.write_at(path, 0, data).map_err(vfs_err_to_errno)
+            }
+        } else {
+            // Always enforce `PolicyVfs` `AccessMode::Write` even for 0-byte writes.
+            g.write_at(path, 0, data).map_err(vfs_err_to_errno)
+        }
+    }
+
     /// lock with **0 fid table mutations** and **0 clunks**, and atomically invalidates parent
     /// directory and attribute caches.
     fn handle_write_small(
@@ -1859,37 +1838,15 @@ impl P9ConnSession {
             }
             let mut g = self.cached_vfs.lock().map_err(|_| EIO)?;
             let cur_st = g.lstat(&self.path_scratch).map_err(vfs_err_to_errno)?;
-            if excl {
-                return Err(EEXIST);
-            }
-            match cur_st.file_type {
-                FileType::Dir => return Err(EISDIR),
-                FileType::Symlink => return Err(ELOOP),
-                FileType::File => {}
-            }
-            let written = if append {
-                g.append_file(&self.path_scratch, data)
-                    .map_err(vfs_err_to_errno)?;
-                data.len()
-            } else if truncate {
-                if cur_st.size > 0 {
-                    g.truncate(&self.path_scratch, 0)
-                        .map_err(vfs_err_to_errno)?;
-                    if data.is_empty() {
-                        0
-                    } else {
-                        g.write_at(&self.path_scratch, 0, data)
-                            .map_err(vfs_err_to_errno)?
-                    }
-                } else {
-                    // Enforce `PolicyVfs` `AccessMode::Write` even for 0-byte writes.
-                    g.write_at(&self.path_scratch, 0, data)
-                        .map_err(vfs_err_to_errno)?
-                }
-            } else {
-                g.write_at(&self.path_scratch, 0, data)
-                    .map_err(vfs_err_to_errno)?
-            };
+            let written = Self::write_existing_vfs_file(
+                &mut **g,
+                &self.path_scratch,
+                &cur_st,
+                excl,
+                append,
+                truncate,
+                data,
+            )?;
             let st = g.lstat(&self.path_scratch).map_err(vfs_err_to_errno)?;
             (written, st)
         } else {
@@ -1933,39 +1890,15 @@ impl P9ConnSession {
             self.path_scratch.push_str(leaf);
 
             let written = match g.lstat(&self.path_scratch) {
-                Ok(existing) => {
-                    if excl {
-                        return Err(EEXIST);
-                    }
-                    match existing.file_type {
-                        FileType::Dir => return Err(EISDIR),
-                        FileType::Symlink => return Err(ELOOP),
-                        FileType::File => {}
-                    }
-                    if append {
-                        g.append_file(&self.path_scratch, data)
-                            .map_err(vfs_err_to_errno)?;
-                        data.len()
-                    } else if truncate {
-                        if existing.size > 0 {
-                            g.truncate(&self.path_scratch, 0)
-                                .map_err(vfs_err_to_errno)?;
-                            if data.is_empty() {
-                                0
-                            } else {
-                                g.write_at(&self.path_scratch, 0, data)
-                                    .map_err(vfs_err_to_errno)?
-                            }
-                        } else {
-                            // Always enforce `PolicyVfs` write check even for 0-byte writes.
-                            g.write_at(&self.path_scratch, 0, data)
-                                .map_err(vfs_err_to_errno)?
-                        }
-                    } else {
-                        g.write_at(&self.path_scratch, 0, data)
-                            .map_err(vfs_err_to_errno)?
-                    }
-                }
+                Ok(existing) => Self::write_existing_vfs_file(
+                    &mut **g,
+                    &self.path_scratch,
+                    &existing,
+                    excl,
+                    append,
+                    truncate,
+                    data,
+                )?,
                 Err(e) if e.is_code(VfsErrorCode::Enoent) => {
                     if !creat {
                         return Err(ENOENT);
@@ -2982,54 +2915,14 @@ impl P9ConnSession {
                             }
                             break;
                         }
+                        let mut truncate_on_ok: Option<usize> = None;
+                        let mut revert_on_err: Option<usize> = None;
                         if name == "." {
                             Self::map_path_into(&exp, &cur_rel, &mut self.path_scratch);
-                            match g.lstat(&self.path_scratch) {
-                                Ok(st) => {
-                                    qids[nqids] = stat_to_qid(
-                                        &st,
-                                        &self.path_scratch,
-                                        exp.export_hash,
-                                        vfs_epoch,
-                                    );
-                                    nqids += 1;
-                                    cur_is_dir = st.file_type == FileType::Dir;
-                                    last_stat = Some(st);
-                                }
-                                Err(e) => {
-                                    if i == 0 {
-                                        return Err(vfs_err_to_errno(e));
-                                    }
-                                    break;
-                                }
-                            }
                         } else if name == ".." {
                             let parent_len = parent_rel(&cur_rel).len();
-                            Self::map_path_into(
-                                &exp,
-                                &cur_rel[..parent_len],
-                                &mut self.path_scratch,
-                            );
-                            match g.lstat(&self.path_scratch) {
-                                Ok(st) => {
-                                    qids[nqids] = stat_to_qid(
-                                        &st,
-                                        &self.path_scratch,
-                                        exp.export_hash,
-                                        vfs_epoch,
-                                    );
-                                    nqids += 1;
-                                    cur_is_dir = st.file_type == FileType::Dir;
-                                    cur_rel.truncate(parent_len);
-                                    last_stat = Some(st);
-                                }
-                                Err(e) => {
-                                    if i == 0 {
-                                        return Err(vfs_err_to_errno(e));
-                                    }
-                                    break;
-                                }
-                            }
+                            Self::map_path_into(&exp, &cur_rel[..parent_len], &mut self.path_scratch);
+                            truncate_on_ok = Some(parent_len);
                         } else {
                             if let Err(e) = validate_component(name) {
                                 if i == 0 {
@@ -3054,25 +2947,31 @@ impl P9ConnSession {
                             }
                             cur_rel.push_str(name);
                             Self::map_path_into(&exp, &cur_rel, &mut self.path_scratch);
-                            match g.lstat(&self.path_scratch) {
-                                Ok(st) => {
-                                    qids[nqids] = stat_to_qid(
-                                        &st,
-                                        &self.path_scratch,
-                                        exp.export_hash,
-                                        vfs_epoch,
-                                    );
-                                    nqids += 1;
-                                    cur_is_dir = st.file_type == FileType::Dir;
-                                    last_stat = Some(st);
+                            revert_on_err = Some(prev_len);
+                        }
+                        match g.lstat(&self.path_scratch) {
+                            Ok(st) => {
+                                qids[nqids] = stat_to_qid(
+                                    &st,
+                                    &self.path_scratch,
+                                    exp.export_hash,
+                                    vfs_epoch,
+                                );
+                                nqids += 1;
+                                cur_is_dir = st.file_type == FileType::Dir;
+                                if let Some(len) = truncate_on_ok {
+                                    cur_rel.truncate(len);
                                 }
-                                Err(e) => {
-                                    cur_rel.truncate(prev_len);
-                                    if i == 0 {
-                                        return Err(vfs_err_to_errno(e));
-                                    }
-                                    break;
+                                last_stat = Some(st);
+                            }
+                            Err(e) => {
+                                if let Some(len) = revert_on_err {
+                                    cur_rel.truncate(len);
                                 }
+                                if i == 0 {
+                                    return Err(vfs_err_to_errno(e));
+                                }
+                                break;
                             }
                         }
                     }

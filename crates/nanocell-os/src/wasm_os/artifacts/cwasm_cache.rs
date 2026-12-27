@@ -1020,41 +1020,25 @@ pub(super) fn write_atomic_inner(
     private_mode: bool,
     immutable_cwasm: bool,
 ) -> Result<()> {
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::Builder::new().prefix(".nc-tmp-").tempfile_in(parent)?;
+    #[cfg(unix)]
+    if private_mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp.as_file().set_permissions(fs::Permissions::from_mode(0o600));
     }
-    let mut rand = [0u8; 6];
-    fill_random_best_effort(&mut rand);
-    let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
-    let mut tmp_os = dest.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp-{}-{hex}", std::process::id()));
-    let tmp_path = PathBuf::from(tmp_os);
-
-    let write_res = (|| -> Result<()> {
-        let mut f = File::create(&tmp_path)?;
-        #[cfg(unix)]
-        if private_mode {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-        }
-        #[cfg(not(unix))]
-        let _ = private_mode;
-        f.write_all(data)?;
-        f.sync_all()?;
-        drop(f);
-        if immutable_cwasm {
-            rename_immutable_cwasm(&tmp_path, dest)?;
-        } else {
-            fs::rename(&tmp_path, dest)?;
-        }
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+    #[cfg(not(unix))]
+    let _ = private_mode;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    if immutable_cwasm {
+        let tmp_path = tmp.into_temp_path();
+        rename_immutable_cwasm(&tmp_path, dest)?;
+    } else {
+        tmp.persist(dest).map_err(|e| e.error)?;
     }
-    write_res
+    Ok(())
 }
 
 /// Recommended `Config::async_stack_size` (bytes) paired with [`build_pooling_allocation_config`].

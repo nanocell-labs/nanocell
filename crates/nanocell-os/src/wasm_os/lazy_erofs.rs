@@ -19,27 +19,23 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::Bytes;
-use http::{Request, StatusCode};
-use http_body_util::{BodyExt, Empty};
-use nanocell_common::{
-    ParsedHttpProxy, build_tls_connector, establish_http_connect_tunnel, parse_http_proxy,
-    tls_server_name_from_host,
-};
+use http::StatusCode;
+use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use url::Url;
 
+use crate::wasm_os::artifacts::downloader::{
+    HttpRequestOptions, is_loopback_host, send_http_request as shared_send_http_request,
+};
 use crate::wasm_os::disk::{BlockDevice, F_ANY_CPU, F_RO};
-use crate::wasm_os::sync_util::{condvar_wait, lock_or_recover};
+use crate::wasm_os::sync_util::{
+    bytes_to_hex, condvar_wait, hex_decode_32, lock_or_recover, write_atomic_private,
+};
 
 /// Default aligned fetch chunk size (`128 KiB`).
 pub const DEFAULT_CHUNK_SIZE: usize = 128 * 1024;
@@ -55,11 +51,8 @@ pub const DEFAULT_READ_AHEAD_CHUNKS: usize = 1;
 const BITMAP_MAGIC: &[u8; 8] = b"NCLZBM01";
 const BITMAP_HEADER_LEN: usize = 8 + 8 + 4 + 4 + 32; // magic + total_size + chunk_size + num_chunks + sha256
 const MAX_DISK_SIZE: u64 = 64 << 30;
-const MAX_REDIRECTS: usize = 8;
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_HTTP_MAX_RETRIES: usize = 2;
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 // ==================== Pluggable Chunk Fetcher Trait ====================
 
@@ -1214,63 +1207,6 @@ impl ChunkFetcher for HttpRangeFetcher {
     }
 }
 
-trait AsyncStream: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {}
-impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static {}
-
-struct TokioIo<T>(T);
-
-impl<T: AsyncRead + Unpin> hyper::rt::Read for TokioIo<T> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        // SAFETY: `ReadBuf::uninit` only writes initialized bytes and advances `filled`.
-        let filled = unsafe {
-            let mut tbuf = ReadBuf::uninit(buf.as_mut());
-            match Pin::new(&mut self.0).poll_read(cx, &mut tbuf) {
-                Poll::Ready(Ok(())) => tbuf.filled().len(),
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        };
-        // SAFETY: `poll_read` initialized `filled` bytes.
-        unsafe {
-            buf.advance(filled);
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl<T: AsyncWrite + Unpin> hyper::rt::Write for TokioIo<T> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-}
-
-fn strip_ipv6_brackets(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host)
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    let bare = strip_ipv6_brackets(host).to_ascii_lowercase();
-    bare == "localhost" || bare == "127.0.0.1" || bare == "::1"
-}
-
 fn validate_http_url(raw: &str, allow_insecure_http: bool) -> io::Result<Url> {
     let parsed = Url::parse(raw)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid URL {raw:?}: {e}")))?;
@@ -1312,168 +1248,25 @@ fn validate_redirect(initial_was_https: bool, next_raw: &str, allow_insecure_htt
     Ok(next)
 }
 
-fn should_bypass_proxy(host: &str) -> bool {
-    if is_loopback_host(host) {
-        return true;
-    }
-    let raw = std::env::var("NO_PROXY")
-        .or_else(|_| std::env::var("no_proxy"))
-        .unwrap_or_default();
-    if raw.trim().is_empty() {
-        return false;
-    }
-    let h = strip_ipv6_brackets(host.trim()).to_ascii_lowercase();
-    for item in raw.split(',') {
-        let token = strip_ipv6_brackets(item.trim()).to_ascii_lowercase();
-        if token.is_empty() {
-            continue;
-        }
-        if token == "*" {
-            return true;
-        }
-        let stripped = token.trim_start_matches('.');
-        if h == stripped || h.ends_with(&format!(".{stripped}")) {
-            return true;
-        }
-    }
-    false
-}
-
-fn resolve_proxy(url: &Url) -> Option<ParsedHttpProxy> {
-    let host = url.host_str()?;
-    if should_bypass_proxy(host) {
-        return None;
-    }
-    let raw = if url.scheme() == "https" {
-        std::env::var("HTTPS_PROXY")
-            .or_else(|_| std::env::var("https_proxy"))
-            .or_else(|_| std::env::var("HTTP_PROXY"))
-            .or_else(|_| std::env::var("http_proxy"))
-            .ok()
-    } else {
-        std::env::var("HTTP_PROXY")
-            .or_else(|_| std::env::var("http_proxy"))
-            .ok()
-    }?;
-    parse_http_proxy(raw.trim()).ok()
-}
-
 async fn send_http_request(
     config: &HttpRangeFetcherConfig,
     method: &str,
     range_header: Option<&str>,
 ) -> io::Result<http::Response<hyper::body::Incoming>> {
-    let mut current = validate_http_url(&config.url, config.allow_insecure_http)?;
-    let initial_was_https = current.scheme() == "https";
-
-    for _ in 0..=MAX_REDIRECTS {
-        let use_tls = current.scheme() == "https";
-        let host = current
-            .host_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "URL missing host"))?
-            .to_string();
-        let connect_host = strip_ipv6_brackets(&host);
-        let port = current.port_or_known_default().unwrap_or(if use_tls {
-            443
-        } else {
-            80
-        });
-        let authority = format!("{host}:{port}");
-        let proxy = resolve_proxy(&current);
-
-        let connect_fut = async {
-            let stream: Box<dyn AsyncStream> = match (&proxy, use_tls) {
-                (Some(p), true) => {
-                    let tcp = establish_http_connect_tunnel(p, &authority)
-                        .await
-                        .map_err(|e| io::Error::other(format!("proxy CONNECT failed: {e}")))?;
-                    let connector = build_tls_connector()
-                        .map_err(|e| io::Error::other(format!("TLS init failed: {e}")))?;
-                    let server_name = tls_server_name_from_host(&host)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("TLS SNI: {e}")))?;
-                    Box::new(connector.connect(server_name, tcp).await?)
-                }
-                (Some(p), false) => Box::new(
-                    TcpStream::connect((strip_ipv6_brackets(p.host.as_str()), p.port)).await?,
-                ),
-                (None, true) => {
-                    let tcp = TcpStream::connect((connect_host, port)).await?;
-                    let connector = build_tls_connector()
-                        .map_err(|e| io::Error::other(format!("TLS init failed: {e}")))?;
-                    let server_name = tls_server_name_from_host(&host)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("TLS SNI: {e}")))?;
-                    Box::new(connector.connect(server_name, tcp).await?)
-                }
-                (None, false) => Box::new(TcpStream::connect((connect_host, port)).await?),
-            };
-            let (sender, conn) = hyper::client::conn::http1::Builder::new()
-                .handshake(TokioIo(stream))
-                .await
-                .map_err(|e| io::Error::new(io::ErrorKind::ConnectionReset, e.to_string()))?;
-            Ok::<_, io::Error>((sender, conn))
-        };
-
-        let (mut sender, conn) = tokio::time::timeout(config.timeout, connect_fut)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP connect timed out"))??;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let target_uri = if proxy.is_some() && !use_tls {
-            current.as_str().to_string()
-        } else {
-            match current.query() {
-                Some(q) => format!("{}?{q}", current.path()),
-                None => current.path().to_string(),
-            }
-        };
-        let host_header = match current.port() {
-            Some(p) => format!("{host}:{p}"),
-            None => host.clone(),
-        };
-        let mut req_builder = Request::builder()
-            .method(method)
-            .uri(target_uri)
-            .header("Host", host_header)
-            .header("User-Agent", config.user_agent.as_str())
-            .header("Connection", "close");
-        if let Some(range) = range_header {
-            req_builder = req_builder.header("Range", range);
-        }
-        if let Some(auth) = proxy
-            .as_ref()
-            .filter(|_| !use_tls)
-            .and_then(|p| p.basic_auth.as_deref())
-        {
-            req_builder = req_builder.header("Proxy-Authorization", auth);
-        }
-        let req = req_builder
-            .body(Empty::<Bytes>::new())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-
-        let resp = tokio::time::timeout(config.timeout, sender.send_request(req))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP request timed out"))?
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionReset, e.to_string()))?;
-
-        let status = resp.status();
-        if status.is_redirection()
-            && let Some(loc) = resp
-                .headers()
-                .get(http::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-        {
-            let next = current.join(loc).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("bad redirect {loc:?}: {e}"))
-            })?;
-            current = validate_redirect(initial_was_https, next.as_str(), config.allow_insecure_http)?;
-            continue;
-        }
-        return Ok(resp);
-    }
-
-    Err(io::Error::other("too many HTTP redirects"))
+    let allow_insecure = config.allow_insecure_http;
+    shared_send_http_request(
+        &config.url,
+        HttpRequestOptions {
+            method,
+            range_header,
+            user_agent: config.user_agent.as_str(),
+            timeout: config.timeout,
+            bypass_loopback_proxy: true,
+        },
+        |u| validate_http_url(u, allow_insecure),
+        |https, next| validate_redirect(https, next, allow_insecure),
+    )
+    .await
 }
 
 async fn fetch_http_range_once(
@@ -1700,59 +1493,15 @@ fn erofs_error() -> io::Error {
 }
 
 fn write_atomic(dest: &Path, data: &[u8], fsync: bool) -> io::Result<()> {
-    use std::io::Write;
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_os = dest.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp-{}-{seq}", std::process::id()));
-    let tmp_path = PathBuf::from(tmp_os);
-
-    let res = (|| -> io::Result<()> {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(data)?;
-        if fsync {
-            f.sync_all()?;
-        }
-        drop(f);
-        fs::rename(&tmp_path, dest)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    res
+    write_atomic_private(dest, data, fsync)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    bytes_to_hex(bytes)
 }
 
 fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = hex_nibble(bytes[i * 2])?;
-        let lo = hex_nibble(bytes[i * 2 + 1])?;
-        out[i] = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    hex_decode_32(s)
 }
 
 // ==================== Unit Tests ====================

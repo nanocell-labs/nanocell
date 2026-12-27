@@ -82,9 +82,15 @@ fn cold_and_shared_engines_match_compat_tag_and_cwasm_cache_self_heals() {
 
 #[test]
 fn ipv6_brackets_stripped_for_connect_and_no_proxy() {
-    assert_eq!(strip_ipv6_brackets("[::1]"), "::1");
-    assert_eq!(strip_ipv6_brackets("[2001:db8::1]"), "2001:db8::1");
-    assert_eq!(strip_ipv6_brackets("example.com"), "example.com");
+    assert_eq!(nanocell_engine::strip_host_brackets("[::1]"), "::1");
+    assert_eq!(
+        nanocell_engine::strip_host_brackets("[2001:db8::1]"),
+        "2001:db8::1"
+    );
+    assert_eq!(
+        nanocell_engine::strip_host_brackets("example.com"),
+        "example.com"
+    );
 
     assert!(should_bypass_proxy_with_list("[::1]", "::1"));
     assert!(should_bypass_proxy_with_list("[::1]", "[::1]"));

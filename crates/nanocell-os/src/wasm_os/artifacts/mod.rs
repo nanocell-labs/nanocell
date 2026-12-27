@@ -40,7 +40,7 @@ use crate::wasm_os::mem_pressure::{
     LimitSource, MemoryProbe, MemoryProbeSnapshot, MemoryShedder, STAGE_HOST_CACHES,
     global_host_stack_telemetry,
 };
-use crate::wasm_os::sync_util::{fill_random_best_effort, lock_or_recover};
+use crate::wasm_os::sync_util::{bytes_to_hex, fill_random_best_effort, lock_or_recover};
 
 /// Pinned `@nanocell/unkernel` release verified with Nanocell's pure-Rust host ABI.
 pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261227-f146d71";
@@ -647,31 +647,11 @@ fn ensure_private_cache_dir(dir: &Path) -> Result<()> {
 }
 
 fn verify_private_regular_file(path: &Path) -> Result<bool> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Ok(false);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid || (meta.permissions().mode() & 0o077) != 0 {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(crate::wasm_os::sync_util::verify_private_regular_file(path)?)
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    crate::wasm_os::sync_util::sha256_hex(bytes)
 }
 
 pub(crate) fn sha256_file(path: &Path) -> Result<String> {
@@ -2053,7 +2033,7 @@ fn load_or_fetch_distro_index(
 
 
 mod cwasm_cache;
-mod downloader;
+pub(crate) mod downloader;
 mod stack_creator;
 
 #[allow(unused_imports)]
