@@ -6,6 +6,7 @@ on:
       - "crates/nanocell-os/**"
       - ".github/workflows/os-bench.yml"
       - "scripts/os-bench-report.mjs"
+      - "scripts/os-bench-report.test.mjs"
   workflow_dispatch:
     inputs:
       base_ref:
@@ -77,6 +78,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "24"
+
+      - name: Run os-bench-report unit tests
+        run: node --test scripts/os-bench-report.test.mjs
 
       - name: Prepare baseline git worktree
         shell: bash

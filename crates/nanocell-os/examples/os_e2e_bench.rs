@@ -311,8 +311,11 @@ const SYS_MUNMAP: u16 = 215;
 const SYS_MMAP: u16 = 222;
 const SYS_COPY_FILE_RANGE: u16 = 285;
 
+const COND_EQ: u32 = 0;
 const COND_NE: u32 = 1;
+const COND_HS: u32 = 2;
 const COND_LO: u32 = 3;
+const COND_HI: u32 = 8;
 const COND_GE: u32 = 10;
 const COND_LT: u32 = 11;
 const COND_LE: u32 = 13;
@@ -386,6 +389,68 @@ impl A64Asm {
         self.emit(0xEB00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | XZR);
     }
 
+    fn cmp_imm(&mut self, rn: u32, imm12: u16) {
+        self.subs_imm(XZR, rn, imm12);
+    }
+
+    fn ccmp_imm(&mut self, rn: u32, imm5: u8, nzcv: u8, cond: u32) {
+        self.emit(
+            0xFA40_0800
+                | (((imm5 as u32) & 31) << 16)
+                | ((cond & 0xF) << 12)
+                | ((rn & 31) << 5)
+                | ((nzcv as u32) & 0xF),
+        );
+    }
+
+    fn mov_w_reg(&mut self, rd: u32, rm: u32) {
+        self.emit(0x2A00_03E0 | ((rm & 31) << 16) | (rd & 31));
+    }
+
+    fn add_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x0B00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    fn mul_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x1B00_7C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    fn eor_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x4A00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    fn and_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x0A00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    fn bic_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0x0A20_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    fn ror_w_imm(&mut self, rd: u32, rn: u32, shift: u32) {
+        debug_assert!((1..=31).contains(&shift));
+        self.emit(
+            0x1380_0000
+                | ((rn & 31) << 16)
+                | ((shift & 31) << 10)
+                | ((rn & 31) << 5)
+                | (rd & 31),
+        );
+    }
+
+    fn lsr_w_imm(&mut self, rd: u32, rn: u32, shift: u32) {
+        debug_assert!((1..=31).contains(&shift));
+        self.emit(0x5300_7C00 | ((shift & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    fn rev_w(&mut self, rd: u32, rn: u32) {
+        self.emit(0x5AC0_0800 | ((rn & 31) << 5) | (rd & 31));
+    }
+
+    fn orr_reg(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.emit(0xAA00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
     fn mul(&mut self, rd: u32, rn: u32, rm: u32) {
         self.emit(0x9B00_7C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
     }
@@ -441,6 +506,79 @@ impl A64Asm {
         );
     }
 
+    fn str_w(&mut self, rt: u32, rn: u32, byte_off: u16) {
+        debug_assert_eq!(byte_off % 4, 0);
+        self.emit(
+            0xB900_0000 | ((((byte_off / 4) as u32) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31),
+        );
+    }
+
+    fn ldr_w_reg_lsl2(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.emit(0xB860_7800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    fn str_w_reg_lsl2(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.emit(0xB820_7800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    fn ldr_w_post(&mut self, rt: u32, rn: u32, imm9: i16) {
+        self.emit(
+            0xB840_0400 | (((imm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31),
+        );
+    }
+
+    fn str_w_post(&mut self, rt: u32, rn: u32, imm9: i16) {
+        self.emit(
+            0xB800_0400 | (((imm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31),
+        );
+    }
+
+    fn ldrb(&mut self, rt: u32, rn: u32, byte_off: u16) {
+        self.emit(0x3940_0000 | (((byte_off as u32) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31));
+    }
+
+    fn ldrb_post(&mut self, rt: u32, rn: u32, imm9: i16) {
+        self.emit(
+            0x3840_0400 | (((imm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31),
+        );
+    }
+
+    fn strb_post(&mut self, rt: u32, rn: u32, imm9: i16) {
+        self.emit(
+            0x3800_0400 | (((imm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31),
+        );
+    }
+
+    fn ldr_d_post(&mut self, dt: u32, rn: u32, imm9: i16) {
+        self.emit(
+            0xFC40_0400 | (((imm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (dt & 31),
+        );
+    }
+
+    fn str_d_post(&mut self, dt: u32, rn: u32, imm9: i16) {
+        self.emit(
+            0xFC00_0400 | (((imm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (dt & 31),
+        );
+    }
+
+    fn fmov_d_from_x(&mut self, dd: u32, xn: u32) {
+        self.emit(0x9E67_0000 | ((xn & 31) << 5) | (dd & 31));
+    }
+
+    fn scvtf_d_from_x(&mut self, dd: u32, xn: u32) {
+        self.emit(0x9E62_0000 | ((xn & 31) << 5) | (dd & 31));
+    }
+
+    fn fmul_d(&mut self, dd: u32, dn: u32, dm: u32) {
+        self.emit(0x1E60_0800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31));
+    }
+
+    fn fmadd_d(&mut self, dd: u32, dn: u32, dm: u32, da: u32) {
+        self.emit(
+            0x1F40_0000 | ((dm & 31) << 16) | ((da & 31) << 10) | ((dn & 31) << 5) | (dd & 31),
+        );
+    }
+
     fn strb(&mut self, rt: u32, rn: u32, byte_off: u16) {
         self.emit(0x3900_0000 | (((byte_off as u32) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31));
     }
@@ -454,6 +592,20 @@ impl A64Asm {
         self.emit(0x1400_0000 | ((rel as i32 as u32) & 0x03FF_FFFF));
     }
 
+    fn patch_b(&mut self, at_idx: usize, target_idx: usize) {
+        let rel = (target_idx as isize) - (at_idx as isize);
+        self.insns[at_idx] = 0x1400_0000 | ((rel as i32 as u32) & 0x03FF_FFFF);
+    }
+
+    fn patch_bl(&mut self, at_idx: usize, target_idx: usize) {
+        let rel = (target_idx as isize) - (at_idx as isize);
+        self.insns[at_idx] = 0x9400_0000 | ((rel as i32 as u32) & 0x03FF_FFFF);
+    }
+
+    fn ret(&mut self) {
+        self.emit(0xD65F_03C0);
+    }
+
     fn b_cond_to(&mut self, cond: u32, target_idx: usize) {
         let rel = (target_idx as isize) - (self.pos() as isize);
         self.emit(0x5400_0000 | (((rel as i32 as u32) & 0x7_FFFF) << 5) | (cond & 0xF));
@@ -462,6 +614,18 @@ impl A64Asm {
     fn patch_b_cond(&mut self, at_idx: usize, cond: u32, target_idx: usize) {
         let rel = (target_idx as isize) - (at_idx as isize);
         self.insns[at_idx] = 0x5400_0000 | (((rel as i32 as u32) & 0x7_FFFF) << 5) | (cond & 0xF);
+    }
+
+    fn patch_cbz(&mut self, at_idx: usize, rt: u32, target_idx: usize) {
+        let rel = (target_idx as isize) - (at_idx as isize);
+        self.insns[at_idx] = 0xB400_0000 | (((rel as i32 as u32) & 0x7_FFFF) << 5) | (rt & 31);
+    }
+
+    fn patch_adr(&mut self, at_idx: usize, rd: u32, byte_off: i32) {
+        let imm = byte_off as u32;
+        let immlo = (imm & 3) << 29;
+        let immhi = ((imm >> 2) & 0x7_FFFF) << 5;
+        self.insns[at_idx] = 0x1000_0000 | immlo | immhi | (rd & 31);
     }
 
     fn cbnz_to(&mut self, rt: u32, target_idx: usize) {
@@ -516,11 +680,19 @@ impl A64Asm {
 
     /// Wrap assembled AArch64 machine code into a minimal static ELF64 executable (`PT_LOAD` RX).
     fn finish_elf64(&self) -> Vec<u8> {
+        self.finish_elf64_with_rodata(&[])
+    }
+
+    /// Wrap assembled AArch64 machine code plus trailing read-only data into a static ELF64.
+    ///
+    /// Trailing `rodata` begins at byte offset `self.insns.len() * 4` from the start of code
+    /// (4-byte aligned), addressable via PC-relative `ADR`.
+    fn finish_elf64_with_rodata(&self, rodata: &[u8]) -> Vec<u8> {
         const BASE_VA: u64 = 0x0040_0000;
         const EHDR_SIZE: usize = 64;
         const PHDR_SIZE: usize = 56;
         const CODE_OFF: usize = EHDR_SIZE + PHDR_SIZE; // 120 bytes (8-byte aligned)
-        let total_size = CODE_OFF + self.insns.len() * 4;
+        let total_size = CODE_OFF + self.insns.len() * 4 + rodata.len();
         let entry_va = BASE_VA + CODE_OFF as u64;
 
         let mut buf = Vec::with_capacity(total_size);
@@ -562,6 +734,7 @@ impl A64Asm {
         for &w in &self.insns {
             buf.extend_from_slice(&w.to_le_bytes());
         }
+        buf.extend_from_slice(rodata);
         buf
     }
 }
@@ -1331,6 +1504,1028 @@ fn build_elf_copy_file_range_16m(total_bytes: u64) -> Vec<u8> {
 }
 
 // =============================================================================
+// Section 3b: Deterministic Pure-CPU AArch64 ELF Micro-Benchmarks & Verifiers
+// =============================================================================
+
+const CPU_SHA256_BLOCKS: u64 = 65_536; // 4 MiB (65,536 × 64-byte FIPS 180-4 blocks)
+const CPU_JSON_RECORDS: u64 = 4_096; // ~262 KiB deterministic JSON array
+const CPU_JSON_PASSES: u64 = 4; // 4 full tokenizer+parser passes (~1.05 MiB parsed)
+const CPU_DGEMM_N: u64 = 128; // 128×128 dense FP64 DGEMM (2.097M FMAs = 4.194 MFLOPs)
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
+    0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
+    0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
+    0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+    0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
+    0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+    0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
+    0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+const SHA256_H0: [u32; 8] = [
+    0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+/// Pure-Rust reference verifier for `build_elf_cpu_sha256` (exact FIPS 180-4 SHA-256 compression).
+fn ref_cpu_sha256_checksum(num_blocks: u64) -> u64 {
+    let mut h = SHA256_H0;
+    let mut w = [0u32; 64];
+    for blk in 0..num_blocks {
+        let base_word = (blk * 16) as u32;
+        for (i, slot) in w[..16].iter_mut().enumerate() {
+            let le_word = base_word
+                .wrapping_add(i as u32)
+                .wrapping_mul(0x9E37_79B1)
+                ^ 0xA5A5_5A5A;
+            *slot = le_word.swap_bytes(); // big-endian word load matching AArch64 LDR W + REV W
+        }
+        for i in 16..64 {
+            let x = w[i - 15];
+            let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let y = w[i - 2];
+            let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let p0 = ((h[0] as u64) << 32) | (h[1] as u64);
+    let p1 = ((h[2] as u64) << 32) | (h[3] as u64);
+    let p2 = ((h[4] as u64) << 32) | (h[5] as u64);
+    let p3 = ((h[6] as u64) << 32) | (h[7] as u64);
+    p0 ^ p1 ^ p2 ^ p3
+}
+
+/// Build static AArch64 ELF running FIPS 180-4 SHA-256 compression over `num_blocks * 64` bytes.
+/// Prints `<elapsed_ns> <checksum_u64>\n`.
+fn build_elf_cpu_sha256(num_blocks: u64) -> Vec<u8> {
+    let buf_bytes = num_blocks * 64;
+    let total_words = num_blocks * 16;
+    let mut a = A64Asm::new();
+    a.sub_imm(SP, SP, 512);
+
+    // mmap(0, buf_bytes, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS=0x22, -1, 0)
+    a.movz(0, 0, 0);
+    a.mov_u64(1, buf_bytes);
+    a.movz(2, 3, 0);
+    a.movz(3, 0x22, 0);
+    a.movn(4, 0, 0);
+    a.movz(5, 0, 0);
+    a.movz(8, SYS_MMAP, 0);
+    a.svc0();
+    a.subs_imm(XZR, 0, 0);
+    let mmap_err = a.pos();
+    a.emit(0);
+    a.mov_reg(19, 0); // x19 = buf
+
+    // Deterministic pre-fill outside timed window: word[i] = (i * 0x9E3779B1) ^ 0xA5A55A5A
+    a.movz(9, 0, 0); // i
+    a.mov_u64(10, total_words);
+    a.mov_reg(11, 19); // cursor
+    a.mov_u64(12, 0x9E37_79B1);
+    a.mov_u64(13, 0xA5A5_5A5A);
+    let fill_lp = a.pos();
+    a.mul_w(14, 9, 12);
+    a.eor_w(14, 14, 13);
+    a.str_w_post(14, 11, 4);
+    a.add_imm(9, 9, 1);
+    a.cmp_reg(9, 10);
+    a.b_cond_to(COND_LO, fill_lp);
+
+    // x20 = &K[0] (rodata[0..256]), H0 at rodata[256..288]
+    let adr_k = a.pos();
+    a.emit(0); // patched with ADR x20, rodata
+    a.add_imm(25, SP, 128); // &H[0]
+    a.add_imm(24, SP, 192); // &W[0]
+
+    // Initialize H[0..8] = SHA256_H0
+    a.add_imm(10, 20, 256);
+    for idx in 0..8u16 {
+        a.ldr_w(9, 10, idx * 4);
+        a.str_w(9, 25, idx * 4);
+    }
+
+    a.emit_clock_monotonic_ns(21); // x21 = t0
+    a.mov_reg(22, 19); // ptr
+    a.mov_u64(23, num_blocks); // blocks remaining
+
+    let block_lp = a.pos();
+    // 1. Load W[0..16] big-endian
+    a.movz(8, 0, 0);
+    let load_w_lp = a.pos();
+    a.ldr_w_post(9, 22, 4);
+    a.rev_w(9, 9);
+    a.str_w_reg_lsl2(9, 24, 8);
+    a.add_imm(8, 8, 1);
+    a.cmp_imm(8, 16);
+    a.b_cond_to(COND_LO, load_w_lp);
+
+    // 2. Message schedule W[16..64]
+    a.movz(8, 16, 0);
+    let sched_lp = a.pos();
+    a.sub_imm(9, 8, 15);
+    a.ldr_w_reg_lsl2(10, 24, 9); // W[i-15]
+    a.ror_w_imm(11, 10, 7);
+    a.ror_w_imm(12, 10, 18);
+    a.eor_w(11, 11, 12);
+    a.lsr_w_imm(12, 10, 3);
+    a.eor_w(11, 11, 12); // w11 = s0
+
+    a.sub_imm(9, 8, 2);
+    a.ldr_w_reg_lsl2(10, 24, 9); // W[i-2]
+    a.ror_w_imm(12, 10, 17);
+    a.ror_w_imm(13, 10, 19);
+    a.eor_w(12, 12, 13);
+    a.lsr_w_imm(13, 10, 10);
+    a.eor_w(12, 12, 13); // w12 = s1
+
+    a.sub_imm(9, 8, 16);
+    a.ldr_w_reg_lsl2(13, 24, 9); // W[i-16]
+    a.sub_imm(9, 8, 7);
+    a.ldr_w_reg_lsl2(14, 24, 9); // W[i-7]
+    a.add_w(13, 13, 11);
+    a.add_w(13, 13, 14);
+    a.add_w(13, 13, 12);
+    a.str_w_reg_lsl2(13, 24, 8);
+    a.add_imm(8, 8, 1);
+    a.cmp_imm(8, 64);
+    a.b_cond_to(COND_LO, sched_lp);
+
+    // 3. Load working vars a..h into w0..w7
+    for idx in 0..8u32 {
+        a.ldr_w(idx, 25, (idx as u16) * 4);
+    }
+
+    // 4. 64 compression rounds
+    a.movz(8, 0, 0);
+    let comp_lp = a.pos();
+    // S1 = ror(e,6) ^ ror(e,11) ^ ror(e,25)
+    a.ror_w_imm(9, 4, 6);
+    a.ror_w_imm(10, 4, 11);
+    a.eor_w(9, 9, 10);
+    a.ror_w_imm(10, 4, 25);
+    a.eor_w(9, 9, 10);
+    // ch = (e & f) ^ ((~e) & g)
+    a.and_w(10, 4, 5);
+    a.bic_w(11, 6, 4);
+    a.eor_w(10, 10, 11);
+    // temp1 = h + S1 + ch + K[i] + W[i]
+    a.add_w(11, 7, 9);
+    a.add_w(11, 11, 10);
+    a.ldr_w_reg_lsl2(12, 20, 8);
+    a.ldr_w_reg_lsl2(13, 24, 8);
+    a.add_w(11, 11, 12);
+    a.add_w(11, 11, 13);
+    // S0 = ror(a,2) ^ ror(a,13) ^ ror(a,22)
+    a.ror_w_imm(12, 0, 2);
+    a.ror_w_imm(13, 0, 13);
+    a.eor_w(12, 12, 13);
+    a.ror_w_imm(13, 0, 22);
+    a.eor_w(12, 12, 13);
+    // maj = (a & b) ^ (a & c) ^ (b & c)
+    a.and_w(13, 0, 1);
+    a.and_w(14, 0, 2);
+    a.and_w(15, 1, 2);
+    a.eor_w(13, 13, 14);
+    a.eor_w(13, 13, 15);
+    // temp2 = S0 + maj
+    a.add_w(12, 12, 13);
+    // Rotate state
+    a.mov_w_reg(7, 6);
+    a.mov_w_reg(6, 5);
+    a.mov_w_reg(5, 4);
+    a.add_w(4, 3, 11);
+    a.mov_w_reg(3, 2);
+    a.mov_w_reg(2, 1);
+    a.mov_w_reg(1, 0);
+    a.add_w(0, 11, 12);
+
+    a.add_imm(8, 8, 1);
+    a.cmp_imm(8, 64);
+    a.b_cond_to(COND_LO, comp_lp);
+
+    // 5. Add compressed chunk back to H[0..8]
+    for idx in 0..8u32 {
+        a.ldr_w(9, 25, (idx as u16) * 4);
+        a.add_w(9, 9, idx);
+        a.str_w(9, 25, (idx as u16) * 4);
+    }
+
+    a.subs_imm(23, 23, 1);
+    a.b_cond_to(COND_NE, block_lp);
+
+    a.emit_clock_monotonic_ns(26); // x26 = t1
+
+    // Fold 256-bit digest into 64-bit checksum: XOR of four 64-bit big-word pairs
+    a.ldr_w(9, 25, 0);
+    a.lsl_imm(9, 9, 32);
+    a.ldr_w(10, 25, 4);
+    a.orr_reg(27, 9, 10);
+    for pair in 1..4u16 {
+        a.ldr_w(9, 25, pair * 8);
+        a.lsl_imm(9, 9, 32);
+        a.ldr_w(10, 25, pair * 8 + 4);
+        a.orr_reg(9, 9, 10);
+        a.eor_reg(27, 27, 9);
+    }
+
+    // munmap(buf, buf_bytes)
+    a.mov_reg(0, 19);
+    a.mov_u64(1, buf_bytes);
+    a.movz(8, SYS_MUNMAP, 0);
+    a.svc0();
+
+    a.sub_reg(28, 26, 21);
+    a.emit_print_u64(28, b' ');
+    a.emit_print_u64(27, b'\n');
+    a.emit_exit(0);
+
+    let err_lbl = a.pos();
+    a.patch_b_cond(mmap_err, COND_LT, err_lbl);
+    a.emit_exit(20);
+
+    let rodata_byte_off = ((a.pos() - adr_k) * 4) as i32;
+    a.patch_adr(adr_k, 20, rodata_byte_off);
+
+    let mut rodata = Vec::with_capacity(288);
+    for &k in &SHA256_K {
+        rodata.extend_from_slice(&k.to_le_bytes());
+    }
+    for &h in &SHA256_H0 {
+        rodata.extend_from_slice(&h.to_le_bytes());
+    }
+    a.finish_elf64_with_rodata(&rodata)
+}
+
+/// Pure-Rust reference verifier for `build_elf_cpu_json_parse`.
+fn ref_cpu_json_parse_checksum(num_records: u64, passes: u64) -> (usize, u64) {
+    let mut buf = Vec::with_capacity((num_records as usize) * 68 + 8);
+    buf.push(b'[');
+    for r in 0..num_records {
+        if r > 0 {
+            buf.push(b',');
+        }
+        buf.extend_from_slice(b"{\"id\":");
+        buf.extend_from_slice(r.to_string().as_bytes());
+        buf.extend_from_slice(b",\"v\":");
+        if (r & 1) == 0 {
+            buf.extend_from_slice((r * 17 + 3).to_string().as_bytes());
+        } else {
+            buf.push(b'-');
+            buf.extend_from_slice((r * 13 + 7).to_string().as_bytes());
+        }
+        match r % 3 {
+            0 => buf.extend_from_slice(b",\"ok\":true,\"s\":\"k_"),
+            1 => buf.extend_from_slice(b",\"ok\":false,\"s\":\"k_"),
+            _ => buf.extend_from_slice(b",\"ok\":null,\"s\":\"k_"),
+        }
+        buf.extend_from_slice(r.to_string().as_bytes());
+        buf.extend_from_slice(b"\\\"z\",\"a\":[");
+        buf.extend_from_slice((r & 63).to_string().as_bytes());
+        buf.push(b',');
+        buf.extend_from_slice(((r * 7) & 255).to_string().as_bytes());
+        buf.extend_from_slice(b"]}\n");
+    }
+    buf.push(b']');
+
+    let mut acc: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut tokens: u64 = 0;
+    for _ in 0..passes {
+        let mut p = 0usize;
+        let end = buf.len();
+        while p < end {
+            let c = buf[p];
+            if c == b' ' || c == b'\n' || c == b'\t' || c == b'\r' {
+                p += 1;
+                continue;
+            }
+            let val: u64 = if c == b'"' {
+                p += 1;
+                let mut sh: u64 = 0;
+                while p < end {
+                    let b = buf[p];
+                    p += 1;
+                    if b == b'"' {
+                        break;
+                    }
+                    if b == b'\\' {
+                        if p < end {
+                            let eb = buf[p];
+                            p += 1;
+                            sh = sh.wrapping_mul(31).wrapping_add(eb as u64 + 256);
+                        }
+                    } else {
+                        sh = sh.wrapping_mul(31).wrapping_add(b as u64);
+                    }
+                }
+                sh
+            } else if c == b'-' || c.is_ascii_digit() {
+                let mut neg = false;
+                if buf[p] == b'-' {
+                    neg = true;
+                    p += 1;
+                }
+                let mut n: u64 = 0;
+                while p < end {
+                    let d = buf[p].wrapping_sub(b'0');
+                    if d > 9 {
+                        break;
+                    }
+                    n = n.wrapping_mul(10).wrapping_add(d as u64);
+                    p += 1;
+                }
+                if neg { 0u64.wrapping_sub(n) } else { n }
+            } else if c == b't' {
+                p += 4;
+                0x7472_7565
+            } else if c == b'f' {
+                p += 5;
+                0x6661_6C73
+            } else if c == b'n' {
+                p += 4;
+                0x6E75_6C6C
+            } else if matches!(c, b'{' | b'}' | b'[' | b']' | b':' | b',') {
+                p += 1;
+                c as u64
+            } else {
+                panic!("unexpected JSON byte 0x{c:02x} at {p}");
+            };
+            acc = acc.wrapping_mul(131) ^ val;
+            tokens += 1;
+        }
+    }
+    let checksum = acc ^ (tokens << 32) ^ (buf.len() as u64);
+    (buf.len(), checksum)
+}
+
+/// Build static AArch64 ELF generating a deterministic ~262 KiB JSON array and parsing it for
+/// `passes` passes via `CCMP` whitespace skip, branchy token dispatch, and `BL`/`RET` string &
+/// signed-integer parser helpers (exercising `CAP_RO_ZERO_SMC` + `CCMP` + byte scanning).
+/// Prints `<elapsed_ns> <checksum_u64>\n`.
+fn build_elf_cpu_json_parse(num_records: u64, passes: u64) -> Vec<u8> {
+    let buf_cap = ((num_records * 80 + 4096) + 4095) & !4095;
+    // Trailing rodata string table
+    const S_HEAD: &[u8] = b"{\"id\":";
+    const S_V: &[u8] = b",\"v\":";
+    const S_OK_T: &[u8] = b",\"ok\":true,\"s\":\"k_";
+    const S_OK_F: &[u8] = b",\"ok\":false,\"s\":\"k_";
+    const S_OK_N: &[u8] = b",\"ok\":null,\"s\":\"k_";
+    const S_ARR: &[u8] = b"\\\"z\",\"a\":[";
+    const S_TAIL: &[u8] = b"]}\n";
+
+    let mut rodata = Vec::new();
+    let off_head = rodata.len() as u16;
+    rodata.extend_from_slice(S_HEAD);
+    let off_v = rodata.len() as u16;
+    rodata.extend_from_slice(S_V);
+    let off_ok_t = rodata.len() as u16;
+    rodata.extend_from_slice(S_OK_T);
+    let off_ok_f = rodata.len() as u16;
+    rodata.extend_from_slice(S_OK_F);
+    let off_ok_n = rodata.len() as u16;
+    rodata.extend_from_slice(S_OK_N);
+    let off_arr = rodata.len() as u16;
+    rodata.extend_from_slice(S_ARR);
+    let off_tail = rodata.len() as u16;
+    rodata.extend_from_slice(S_TAIL);
+
+    let mut a = A64Asm::new();
+    a.sub_imm(SP, SP, 128);
+
+    // mmap JSON buffer
+    a.movz(0, 0, 0);
+    a.mov_u64(1, buf_cap);
+    a.movz(2, 3, 0);
+    a.movz(3, 0x22, 0);
+    a.movn(4, 0, 0);
+    a.movz(5, 0, 0);
+    a.movz(8, SYS_MMAP, 0);
+    a.svc0();
+    a.subs_imm(XZR, 0, 0);
+    let mmap_err = a.pos();
+    a.emit(0);
+    a.mov_reg(19, 0); // x19 = buf start
+
+    let adr_ro = a.pos();
+    a.emit(0); // ADR x27, rodata
+
+    // Generate deterministic JSON payload into [x19..x20]
+    let mut bl_append_bytes = Vec::new();
+    let mut bl_append_u64 = Vec::new();
+
+    a.mov_reg(0, 19); // x0 = write cursor
+    a.movz(9, b'[' as u16, 0);
+    a.strb_post(9, 0, 1);
+
+    a.movz(21, 0, 0); // r = 0
+    a.mov_u64(22, num_records);
+    let gen_lp = a.pos();
+    let skip_comma = a.pos();
+    a.emit(0); // cbz x21, skip_comma
+    a.movz(9, b',' as u16, 0);
+    a.strb_post(9, 0, 1);
+    let after_comma = a.pos();
+    a.patch_cbz(skip_comma, 21, after_comma);
+
+    // "{\"id\":" + r
+    a.add_imm(1, 27, off_head);
+    a.movz(2, S_HEAD.len() as u16, 0);
+    bl_append_bytes.push(a.pos());
+    a.emit(0);
+    a.mov_reg(1, 21);
+    bl_append_u64.push(a.pos());
+    a.emit(0);
+
+    // ",\"v\":" + signed val
+    a.add_imm(1, 27, off_v);
+    a.movz(2, S_V.len() as u16, 0);
+    bl_append_bytes.push(a.pos());
+    a.emit(0);
+    a.movz(9, 1, 0);
+    a.and_reg(9, 21, 9);
+    let v_even = a.pos();
+    a.emit(0); // cbz x9, even
+    // odd: '-' + (r * 13 + 7)
+    a.movz(9, b'-' as u16, 0);
+    a.strb_post(9, 0, 1);
+    a.movz(9, 13, 0);
+    a.mul(1, 21, 9);
+    a.add_imm(1, 1, 7);
+    let v_done_odd = a.pos();
+    a.emit(0); // b emit_v
+    // even: r * 17 + 3
+    let even_lbl = a.pos();
+    a.patch_cbz(v_even, 9, even_lbl);
+    a.movz(9, 17, 0);
+    a.mul(1, 21, 9);
+    a.add_imm(1, 1, 3);
+    let emit_v = a.pos();
+    a.patch_b(v_done_odd, emit_v);
+    bl_append_u64.push(a.pos());
+    a.emit(0);
+
+    // ok field (r % 3) + ",\"s\":\"k_"
+    a.movz(9, 3, 0);
+    a.udiv(10, 21, 9);
+    a.msub(10, 10, 9, 21); // r % 3
+    a.cmp_imm(10, 0);
+    let br_ok_f = a.pos();
+    a.emit(0); // b.ne check_1
+    a.add_imm(1, 27, off_ok_t);
+    a.movz(2, S_OK_T.len() as u16, 0);
+    let ok_done_0 = a.pos();
+    a.emit(0);
+    let check_1 = a.pos();
+    a.patch_b_cond(br_ok_f, COND_NE, check_1);
+    a.cmp_imm(10, 1);
+    let br_ok_n = a.pos();
+    a.emit(0); // b.ne ok_n
+    a.add_imm(1, 27, off_ok_f);
+    a.movz(2, S_OK_F.len() as u16, 0);
+    let ok_done_1 = a.pos();
+    a.emit(0);
+    let ok_n = a.pos();
+    a.patch_b_cond(br_ok_n, COND_NE, ok_n);
+    a.add_imm(1, 27, off_ok_n);
+    a.movz(2, S_OK_N.len() as u16, 0);
+    let ok_emit = a.pos();
+    a.patch_b(ok_done_0, ok_emit);
+    a.patch_b(ok_done_1, ok_emit);
+    bl_append_bytes.push(a.pos());
+    a.emit(0);
+
+    // r + "\\\"z\",\"a\":[" + (r&63) + "," + ((r*7)&255) + "]}\n"
+    a.mov_reg(1, 21);
+    bl_append_u64.push(a.pos());
+    a.emit(0);
+    a.add_imm(1, 27, off_arr);
+    a.movz(2, S_ARR.len() as u16, 0);
+    bl_append_bytes.push(a.pos());
+    a.emit(0);
+    a.movz(9, 63, 0);
+    a.and_reg(1, 21, 9);
+    bl_append_u64.push(a.pos());
+    a.emit(0);
+    a.movz(9, b',' as u16, 0);
+    a.strb_post(9, 0, 1);
+    a.movz(9, 7, 0);
+    a.mul(1, 21, 9);
+    a.movz(9, 255, 0);
+    a.and_reg(1, 1, 9);
+    bl_append_u64.push(a.pos());
+    a.emit(0);
+    a.add_imm(1, 27, off_tail);
+    a.movz(2, S_TAIL.len() as u16, 0);
+    bl_append_bytes.push(a.pos());
+    a.emit(0);
+
+    a.add_imm(21, 21, 1);
+    a.cmp_reg(21, 22);
+    a.b_cond_to(COND_LO, gen_lp);
+
+    a.movz(9, b']' as u16, 0);
+    a.strb_post(9, 0, 1);
+    a.mov_reg(20, 0); // x20 = buf end
+
+    // Timed JSON tokenization & parsing passes
+    a.emit_clock_monotonic_ns(21); // x21 = t0
+    a.mov_u64(22, passes); // passes remaining
+    a.mov_u64(24, 0x1234_5678_9ABC_DEF0); // acc
+    a.movz(25, 0, 0); // tokens
+    a.movz(26, 131, 0); // hash multiplier
+
+    let mut bl_parse_string = Vec::new();
+    let mut bl_parse_int = Vec::new();
+    let mut err_parse_brs = Vec::new();
+
+    let pass_lp = a.pos();
+    a.mov_reg(23, 19); // ptr = buf start
+
+    let tok_lp = a.pos();
+    a.cmp_reg(23, 20);
+    let pass_done_br = a.pos();
+    a.emit(0); // b.hs pass_done
+
+    a.ldrb(9, 23, 0);
+    // Whitespace skip using CCMP chain (' ', '\n', '\t', '\r')
+    a.cmp_imm(9, b' ' as u16);
+    a.ccmp_imm(9, b'\n', 4, COND_NE);
+    a.ccmp_imm(9, b'\t', 4, COND_NE);
+    a.ccmp_imm(9, b'\r', 4, COND_NE);
+    let br_ws = a.pos();
+    a.emit(0); // b.eq ws_adv
+
+    // '"' -> BL parse_string
+    a.cmp_imm(9, b'"' as u16);
+    let br_not_str = a.pos();
+    a.emit(0);
+    a.mov_reg(0, 23);
+    a.mov_reg(1, 20);
+    bl_parse_string.push(a.pos());
+    a.emit(0);
+    a.mov_reg(23, 0);
+    let str_to_mix = a.pos();
+    a.emit(0);
+
+    // '-' or '0'..='9' -> BL parse_int
+    let check_num = a.pos();
+    a.patch_b_cond(br_not_str, COND_NE, check_num);
+    a.cmp_imm(9, b'-' as u16);
+    let br_is_int_neg = a.pos();
+    a.emit(0); // b.eq do_int
+    a.sub_imm(10, 9, b'0' as u16);
+    a.cmp_imm(10, 9);
+    let br_not_num = a.pos();
+    a.emit(0); // b.hi check_kw
+    let do_int = a.pos();
+    a.patch_b_cond(br_is_int_neg, COND_EQ, do_int);
+    a.mov_reg(0, 23);
+    a.mov_reg(1, 20);
+    bl_parse_int.push(a.pos());
+    a.emit(0);
+    a.mov_reg(23, 0);
+    let int_to_mix = a.pos();
+    a.emit(0);
+
+    // Keywords: 't', 'f', 'n'
+    let check_kw = a.pos();
+    a.patch_b_cond(br_not_num, COND_HI, check_kw);
+    a.cmp_imm(9, b't' as u16);
+    let br_not_t = a.pos();
+    a.emit(0);
+    a.add_imm(23, 23, 4);
+    a.mov_u64(1, 0x7472_7565);
+    let t_to_mix = a.pos();
+    a.emit(0);
+
+    let check_f = a.pos();
+    a.patch_b_cond(br_not_t, COND_NE, check_f);
+    a.cmp_imm(9, b'f' as u16);
+    let br_not_f = a.pos();
+    a.emit(0);
+    a.add_imm(23, 23, 5);
+    a.mov_u64(1, 0x6661_6C73);
+    let f_to_mix = a.pos();
+    a.emit(0);
+
+    let check_n = a.pos();
+    a.patch_b_cond(br_not_f, COND_NE, check_n);
+    a.cmp_imm(9, b'n' as u16);
+    let br_not_n = a.pos();
+    a.emit(0);
+    a.add_imm(23, 23, 4);
+    a.mov_u64(1, 0x6E75_6C6C);
+    let n_to_mix = a.pos();
+    a.emit(0);
+
+    // Structural delimiters: { } [ ] : ,
+    let check_struct = a.pos();
+    a.patch_b_cond(br_not_n, COND_NE, check_struct);
+    let mut struct_brs = Vec::new();
+    for ch in *b"{}[]:," {
+        a.cmp_imm(9, ch as u16);
+        struct_brs.push(a.pos());
+        a.emit(0);
+    }
+    err_parse_brs.push(a.pos());
+    a.emit(0); // b err_parse
+
+    let is_struct = a.pos();
+    for br in struct_brs {
+        a.patch_b_cond(br, COND_EQ, is_struct);
+    }
+    a.add_imm(23, 23, 1);
+    a.mov_reg(1, 9);
+
+    let mix_tok = a.pos();
+    for br in [str_to_mix, int_to_mix, t_to_mix, f_to_mix, n_to_mix] {
+        a.patch_b(br, mix_tok);
+    }
+    a.mul(24, 24, 26);
+    a.eor_reg(24, 24, 1);
+    a.add_imm(25, 25, 1);
+    a.b_to(tok_lp);
+
+    let ws_adv = a.pos();
+    a.patch_b_cond(br_ws, COND_EQ, ws_adv);
+    a.add_imm(23, 23, 1);
+    a.b_to(tok_lp);
+
+    let pass_done = a.pos();
+    a.patch_b_cond(pass_done_br, COND_HS, pass_done);
+    a.subs_imm(22, 22, 1);
+    a.b_cond_to(COND_NE, pass_lp);
+
+    a.emit_clock_monotonic_ns(28); // x28 = t1
+
+    // checksum = acc ^ (tokens << 32) ^ buf_len
+    a.sub_reg(9, 20, 19); // buf_len
+    a.lsl_imm(10, 25, 32);
+    a.eor_reg(24, 24, 10);
+    a.eor_reg(24, 24, 9);
+
+    // munmap(buf, buf_cap)
+    a.mov_reg(0, 19);
+    a.mov_u64(1, buf_cap);
+    a.movz(8, SYS_MUNMAP, 0);
+    a.svc0();
+
+    a.sub_reg(27, 28, 21); // elapsed_ns
+    a.emit_print_u64(27, b' ');
+    a.emit_print_u64(24, b'\n');
+    a.emit_exit(0);
+
+    let err_mmap_lbl = a.pos();
+    a.patch_b_cond(mmap_err, COND_LT, err_mmap_lbl);
+    a.emit_exit(21);
+
+    let err_parse_lbl = a.pos();
+    for br in err_parse_brs {
+        a.patch_b(br, err_parse_lbl);
+    }
+    a.emit_exit(22);
+
+    // Helper: append_bytes(x0=dst, x1=src, x2=len) -> x0=new_dst
+    let fn_append_bytes = a.pos();
+    for br in bl_append_bytes {
+        a.patch_bl(br, fn_append_bytes);
+    }
+    let ab_done_br = a.pos();
+    a.emit(0); // cbz x2, done
+    let ab_lp = a.pos();
+    a.ldrb_post(9, 1, 1);
+    a.strb_post(9, 0, 1);
+    a.subs_imm(2, 2, 1);
+    a.b_cond_to(COND_NE, ab_lp);
+    let ab_done = a.pos();
+    a.patch_cbz(ab_done_br, 2, ab_done);
+    a.ret();
+
+    // Helper: append_u64(x0=dst, x1=val) -> x0=new_dst (uses [sp+32..sp+64])
+    let fn_append_u64 = a.pos();
+    for br in bl_append_u64 {
+        a.patch_bl(br, fn_append_u64);
+    }
+    a.mov_reg(9, 1);
+    a.add_imm(10, SP, 64);
+    a.movz(11, 10, 0);
+    let au_dig = a.pos();
+    a.udiv(12, 9, 11);
+    a.msub(13, 12, 11, 9);
+    a.add_imm(13, 13, b'0' as u16);
+    a.sub_imm(10, 10, 1);
+    a.strb(13, 10, 0);
+    a.mov_reg(9, 12);
+    a.cbnz_to(9, au_dig);
+    a.add_imm(11, SP, 64);
+    let au_cp = a.pos();
+    a.ldrb_post(12, 10, 1);
+    a.strb_post(12, 0, 1);
+    a.cmp_reg(10, 11);
+    a.b_cond_to(COND_LO, au_cp);
+    a.ret();
+
+    // Helper: parse_string(x0=ptr, x1=end) -> (x0=new_ptr, x1=str_hash)
+    let fn_parse_string = a.pos();
+    for br in bl_parse_string {
+        a.patch_bl(br, fn_parse_string);
+    }
+    a.add_imm(0, 0, 1); // skip opening '"'
+    a.movz(10, 0, 0); // sh = 0
+    a.movz(11, 31, 0);
+    let ps_lp = a.pos();
+    a.cmp_reg(0, 1);
+    let ps_end_br = a.pos();
+    a.emit(0); // b.hs ps_done
+    a.ldrb_post(9, 0, 1);
+    a.cmp_imm(9, b'"' as u16);
+    let ps_quote_br = a.pos();
+    a.emit(0); // b.eq ps_done
+    a.cmp_imm(9, b'\\' as u16);
+    let ps_esc_br = a.pos();
+    a.emit(0); // b.eq ps_esc
+    a.mul(10, 10, 11);
+    a.add_reg(10, 10, 9);
+    a.b_to(ps_lp);
+    let ps_esc = a.pos();
+    a.patch_b_cond(ps_esc_br, COND_EQ, ps_esc);
+    a.cmp_reg(0, 1);
+    let ps_esc_end_br = a.pos();
+    a.emit(0); // b.hs ps_done
+    a.ldrb_post(9, 0, 1);
+    a.mul(10, 10, 11);
+    a.add_reg(10, 10, 9);
+    a.add_imm(10, 10, 256);
+    a.b_to(ps_lp);
+    let ps_done = a.pos();
+    a.patch_b_cond(ps_end_br, COND_HS, ps_done);
+    a.patch_b_cond(ps_quote_br, COND_EQ, ps_done);
+    a.patch_b_cond(ps_esc_end_br, COND_HS, ps_done);
+    a.mov_reg(1, 10);
+    a.ret();
+
+    // Helper: parse_int(x0=ptr, x1=end) -> (x0=new_ptr, x1=signed_val)
+    let fn_parse_int = a.pos();
+    for br in bl_parse_int {
+        a.patch_bl(br, fn_parse_int);
+    }
+    a.movz(10, 0, 0); // val = 0
+    a.movz(11, 0, 0); // neg = 0
+    a.movz(12, 10, 0);
+    a.ldrb(9, 0, 0);
+    a.cmp_imm(9, b'-' as u16);
+    let pi_no_neg = a.pos();
+    a.emit(0); // b.ne pi_lp
+    a.movz(11, 1, 0);
+    a.add_imm(0, 0, 1);
+    let pi_lp = a.pos();
+    a.patch_b_cond(pi_no_neg, COND_NE, pi_lp);
+    a.cmp_reg(0, 1);
+    let pi_end_br = a.pos();
+    a.emit(0); // b.hs pi_done
+    a.ldrb(9, 0, 0);
+    a.sub_imm(9, 9, b'0' as u16);
+    a.cmp_imm(9, 9);
+    let pi_not_dig = a.pos();
+    a.emit(0); // b.hi pi_done
+    a.mul(10, 10, 12);
+    a.add_reg(10, 10, 9);
+    a.add_imm(0, 0, 1);
+    a.b_to(pi_lp);
+    let pi_done = a.pos();
+    a.patch_b_cond(pi_end_br, COND_HS, pi_done);
+    a.patch_b_cond(pi_not_dig, COND_HI, pi_done);
+    let pi_pos = a.pos();
+    a.emit(0); // cbz x11, ret
+    a.sub_reg(10, XZR, 10);
+    let pi_ret = a.pos();
+    a.patch_cbz(pi_pos, 11, pi_ret);
+    a.mov_reg(1, 10);
+    a.ret();
+
+    let rodata_byte_off = ((a.pos() - adr_ro) * 4) as i32;
+    a.patch_adr(adr_ro, 27, rodata_byte_off);
+    a.finish_elf64_with_rodata(&rodata)
+}
+
+/// Pure-Rust reference verifier for `build_elf_cpu_fp64_dgemm`.
+///
+/// Uses exact dyadic multiples of `0.25` in `[-2.0, +2.0]`, so all products and sums are exact
+/// in IEEE-754 FP64 (zero rounding divergence between `FMADD` and `FMUL + FADD` across ISAs).
+fn ref_cpu_fp64_dgemm_checksum(n: usize) -> u64 {
+    let mut a = vec![0.0f64; n * n];
+    let mut bt = vec![0.0f64; n * n];
+    let mut c = vec![0.0f64; n * n];
+    for i in 0..n {
+        for k in 0..n {
+            let v = ((i * 7 + k * 13) % 17) as i64 - 8;
+            a[i * n + k] = (v as f64) * 0.25;
+        }
+    }
+    for j in 0..n {
+        for k in 0..n {
+            let v = ((j * 11 + k * 5) % 17) as i64 - 8;
+            bt[j * n + k] = (v as f64) * 0.25;
+        }
+    }
+    for i in 0..n {
+        let a_row = &a[i * n..(i + 1) * n];
+        for j in 0..n {
+            let bt_row = &bt[j * n..(j + 1) * n];
+            let mut acc = 0.0f64;
+            for k in 0..n {
+                acc = a_row[k].mul_add(bt_row[k], acc);
+            }
+            c[i * n + j] = acc;
+        }
+    }
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for &val in &c {
+        h ^= val.to_bits();
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Build static AArch64 ELF running `n × n` dense FP64 matrix multiply (`C = A × B^T`)
+/// via sequential `LDR D` + `FMADD D` inner loop (exercising FP64 FMA JIT codegen).
+/// Prints `<elapsed_ns> <fnv1a_bits_checksum_u64>\n`.
+fn build_elf_cpu_fp64_dgemm(n: u64) -> Vec<u8> {
+    let row_bytes = n * 8;
+    let mat_bytes = n * n * 8;
+    let total_bytes = (3 * mat_bytes + 4095) & !4095;
+
+    let mut a = A64Asm::new();
+    a.sub_imm(SP, SP, 128);
+
+    // mmap(0, total_bytes, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS=0x22, -1, 0)
+    a.movz(0, 0, 0);
+    a.mov_u64(1, total_bytes);
+    a.movz(2, 3, 0);
+    a.movz(3, 0x22, 0);
+    a.movn(4, 0, 0);
+    a.movz(5, 0, 0);
+    a.movz(8, SYS_MMAP, 0);
+    a.svc0();
+    a.subs_imm(XZR, 0, 0);
+    let mmap_err = a.pos();
+    a.emit(0);
+
+    a.mov_reg(19, 0); // x19 = A
+    a.mov_u64(9, mat_bytes);
+    a.add_reg(20, 19, 9); // x20 = BT
+    a.add_reg(21, 20, 9); // x21 = C
+    a.mov_u64(22, n);
+    a.mov_u64(23, row_bytes);
+
+    // d3 = 0.25 (0x3FD0_0000_0000_0000)
+    a.mov_u64(9, 0x3FD0_0000_0000_0000);
+    a.fmov_d_from_x(3, 9);
+
+    // Initialize A[i,k] = (((i*7 + k*13) % 17) - 8) * 0.25
+    a.mov_reg(9, 19); // ptr
+    a.movz(10, 0, 0); // i
+    a.movz(14, 17, 0);
+    a.movz(15, 7, 0);
+    a.movz(16, 13, 0);
+    let init_a_i = a.pos();
+    a.movz(11, 0, 0); // k
+    let init_a_k = a.pos();
+    a.mul(12, 10, 15);
+    a.mul(13, 11, 16);
+    a.add_reg(12, 12, 13);
+    a.udiv(13, 12, 14);
+    a.msub(12, 13, 14, 12); // % 17
+    a.sub_imm(12, 12, 8); // signed -8..+8
+    a.scvtf_d_from_x(0, 12);
+    a.fmul_d(0, 0, 3);
+    a.str_d_post(0, 9, 8);
+    a.add_imm(11, 11, 1);
+    a.cmp_reg(11, 22);
+    a.b_cond_to(COND_LO, init_a_k);
+    a.add_imm(10, 10, 1);
+    a.cmp_reg(10, 22);
+    a.b_cond_to(COND_LO, init_a_i);
+
+    // Initialize BT[j,k] = (((j*11 + k*5) % 17) - 8) * 0.25
+    a.mov_reg(9, 20);
+    a.movz(10, 0, 0); // j
+    a.movz(15, 11, 0);
+    a.movz(16, 5, 0);
+    let init_b_j = a.pos();
+    a.movz(11, 0, 0); // k
+    let init_b_k = a.pos();
+    a.mul(12, 10, 15);
+    a.mul(13, 11, 16);
+    a.add_reg(12, 12, 13);
+    a.udiv(13, 12, 14);
+    a.msub(12, 13, 14, 12);
+    a.sub_imm(12, 12, 8);
+    a.scvtf_d_from_x(0, 12);
+    a.fmul_d(0, 0, 3);
+    a.str_d_post(0, 9, 8);
+    a.add_imm(11, 11, 1);
+    a.cmp_reg(11, 22);
+    a.b_cond_to(COND_LO, init_b_k);
+    a.add_imm(10, 10, 1);
+    a.cmp_reg(10, 22);
+    a.b_cond_to(COND_LO, init_b_j);
+
+    // Timed dense FP64 DGEMM: C[i,j] = sum_k A[i,k] * BT[j,k]
+    a.emit_clock_monotonic_ns(24); // x24 = t0
+
+    a.mov_reg(9, 21); // pc = C
+    a.mov_reg(10, 19); // a_row = A
+    a.mov_reg(11, 22); // i_rem = n
+    let i_lp = a.pos();
+    a.mov_reg(12, 20); // bt_row = BT
+    a.mov_reg(13, 22); // j_rem = n
+    let j_lp = a.pos();
+    a.fmov_d_from_x(0, XZR); // d0 = +0.0
+    a.mov_reg(14, 10); // pa = a_row
+    a.mov_reg(15, 12); // pb = bt_row
+    a.mov_reg(16, 22); // k_rem = n
+    let k_lp = a.pos();
+    a.ldr_d_post(1, 14, 8);
+    a.ldr_d_post(2, 15, 8);
+    a.fmadd_d(0, 1, 2, 0);
+    a.subs_imm(16, 16, 1);
+    a.b_cond_to(COND_NE, k_lp);
+    a.str_d_post(0, 9, 8);
+    a.add_reg(12, 12, 23);
+    a.subs_imm(13, 13, 1);
+    a.b_cond_to(COND_NE, j_lp);
+    a.add_reg(10, 10, 23);
+    a.subs_imm(11, 11, 1);
+    a.b_cond_to(COND_NE, i_lp);
+
+    a.emit_clock_monotonic_ns(25); // x25 = t1
+
+    // FNV-1a 64-bit checksum over raw IEEE-754 bits of C[0..n*n]
+    a.mov_u64(26, 0xCBF2_9CE4_8422_2325);
+    a.mov_u64(27, 0x0000_0100_0000_01B3);
+    a.mov_reg(9, 21);
+    a.mul(10, 22, 22); // n * n
+    let h_lp = a.pos();
+    a.ldr_x(11, 9, 0);
+    a.add_imm(9, 9, 8);
+    a.eor_reg(26, 26, 11);
+    a.mul(26, 26, 27);
+    a.subs_imm(10, 10, 1);
+    a.b_cond_to(COND_NE, h_lp);
+
+    // munmap(A, total_bytes)
+    a.mov_reg(0, 19);
+    a.mov_u64(1, total_bytes);
+    a.movz(8, SYS_MUNMAP, 0);
+    a.svc0();
+
+    a.sub_reg(28, 25, 24);
+    a.emit_print_u64(28, b' ');
+    a.emit_print_u64(26, b'\n');
+    a.emit_exit(0);
+
+    let err_lbl = a.pos();
+    a.patch_b_cond(mmap_err, COND_LT, err_lbl);
+    a.emit_exit(23);
+    a.finish_elf64()
+}
+
+// =============================================================================
 // Benchmark Result Schema (JSON + Markdown)
 // =============================================================================
 
@@ -1347,6 +2542,7 @@ struct OsE2eBenchReport {
     boot_snapshot: BootSnapshotReport,
     command_kwtty: CommandKwttyReport,
     guest_syscalls: GuestSyscallReport,
+    cpu_compute: CpuComputeReport,
     vfs_stage_mirror: Vec<VfsStageMirrorTreeReport>,
     guest_9p: Guest9pReport,
     sqlite_cow_disk: SqliteCowDiskReport,
@@ -1415,6 +2611,24 @@ struct JitStatsDelta {
     tier1_upgraded: u64,
     cache_hits: u64,
     disk_cache_hits: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct CpuComputeMetric {
+    workload_units: u64,
+    unit_label: String,
+    guest_elapsed_ms: LatencyStats,
+    wall_ms: LatencyStats,
+    throughput: f64,
+    throughput_unit: String,
+    checksum_hex: String,
+}
+
+#[derive(Debug, Serialize)]
+struct CpuComputeReport {
+    cpu_sha256_4m: CpuComputeMetric,
+    cpu_json_parse: CpuComputeMetric,
+    cpu_fp64_dgemm: CpuComputeMetric,
 }
 
 #[derive(Debug, Serialize)]
@@ -1959,6 +3173,89 @@ fn run_guest_elf_metric(
         wall_ms: wall_stats,
         ops_per_sec: round2(ops_per_sec),
         us_per_op: round3(us_per_op),
+    }
+}
+
+fn parse_ns_and_checksum(stdout: &[u8], guest_path: &str) -> (u64, u64) {
+    let text = String::from_utf8_lossy(stdout);
+    let mut parts = text.split_whitespace();
+    let ns: u64 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("parse ns from {guest_path} ({text:?})"));
+    let checksum: u64 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("parse checksum from {guest_path} ({text:?})"));
+    (ns, checksum)
+}
+
+struct CpuBenchSpec<'a> {
+    guest_path: &'a str,
+    expected_checksum: u64,
+    workload_units: u64,
+    unit_label: &'a str,
+    throughput_numerator: f64,
+    throughput_unit: &'a str,
+}
+
+fn run_guest_cpu_elf_metric(
+    sb: &WasmOsSandbox,
+    spec: &CpuBenchSpec<'_>,
+    rounds: usize,
+) -> CpuComputeMetric {
+    let guest_path = spec.guest_path;
+    let expected_checksum = spec.expected_checksum;
+    // 1 warmup run so JIT compiles the hot compute loops and verifies exact checksum.
+    let warm = sb
+        .exec(make_req(OsCommand::Argv(vec![guest_path.to_string()])), None)
+        .unwrap_or_else(|e| panic!("warmup {guest_path}: {e}"));
+    assert_eq!(
+        warm.exit_code,
+        0,
+        "warmup {guest_path} failed: stderr={}",
+        String::from_utf8_lossy(&warm.stderr_bytes)
+    );
+    let (_, warm_ck) = parse_ns_and_checksum(&warm.stdout_bytes, guest_path);
+    assert_eq!(
+        warm_ck, expected_checksum,
+        "checksum mismatch on warmup {guest_path}: got 0x{warm_ck:016x}, expected 0x{expected_checksum:016x}"
+    );
+
+    let mut guest_ms = Vec::with_capacity(rounds);
+    let mut wall_ms = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let t0 = Instant::now();
+        let out = sb
+            .exec(make_req(OsCommand::Argv(vec![guest_path.to_string()])), None)
+            .unwrap();
+        let w = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            out.exit_code,
+            0,
+            "{guest_path} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr_bytes)
+        );
+        let (ns, ck) = parse_ns_and_checksum(&out.stdout_bytes, guest_path);
+        assert_eq!(
+            ck, expected_checksum,
+            "checksum mismatch on {guest_path}: got 0x{ck:016x}, expected 0x{expected_checksum:016x}"
+        );
+        guest_ms.push(ns as f64 / 1e6);
+        wall_ms.push(w);
+    }
+
+    let guest_stats = summarize_ms(&guest_ms);
+    let wall_stats = summarize_ms(&wall_ms);
+    let sec = (guest_stats.median_ms / 1000.0).max(1e-9);
+    CpuComputeMetric {
+        workload_units: spec.workload_units,
+        unit_label: spec.unit_label.to_string(),
+        guest_elapsed_ms: guest_stats,
+        wall_ms: wall_stats,
+        throughput: round2(spec.throughput_numerator / sec),
+        throughput_unit: spec.throughput_unit.to_string(),
+        checksum_hex: format!("{expected_checksum:016x}"),
     }
 }
 
@@ -3299,12 +4596,38 @@ fn format_markdown_summary(r: &OsE2eBenchReport) -> String {
         "exec",
     );
     s.push_str(&format!(
-        "| `awk` 200k loop (cold / warm JIT) | **{:.1} / {:.1}** | — | +{} JIT blocks ({:.1} ms compile) | — |\n\n",
+        "| `awk` 200k loop (cold / warm JIT) | **{:.1} / {:.1}** | — | +{} JIT blocks ({:.1} ms compile) | — |\n",
         r.guest_syscalls.awk_200k_cold_ms,
         r.guest_syscalls.awk_200k_warm_ms,
         r.guest_syscalls.jit_delta.compiled_delta,
         r.guest_syscalls.jit_delta.compile_ms_delta
     ));
+    let row_cpu = |out: &mut String, name: &str, m: &CpuComputeMetric| {
+        out.push_str(&format!(
+            "| {name} | **{:.2}** | {:.2} | {:.1} {} | `0x{}` |\n",
+            m.guest_elapsed_ms.median_ms,
+            m.wall_ms.median_ms,
+            m.throughput,
+            m.throughput_unit,
+            m.checksum_hex
+        ));
+    };
+    row_cpu(
+        &mut s,
+        "CPU `SHA-256` 4 MiB (A64 ELF)",
+        &r.cpu_compute.cpu_sha256_4m,
+    );
+    row_cpu(
+        &mut s,
+        "CPU `JSON parse` 4×256 KiB (A64 ELF)",
+        &r.cpu_compute.cpu_json_parse,
+    );
+    row_cpu(
+        &mut s,
+        "CPU `FP64 DGEMM` 128×128 (A64 ELF)",
+        &r.cpu_compute.cpu_fp64_dgemm,
+    );
+    s.push('\n');
 
     s.push_str("## 4a. `VfsStageMirror` Incremental Sync (100 & 500 Files)\n\n");
     s.push_str("| Tree | `sync_out` Cold | `sync_out` No-op | `sync_out` 1-File Δ | `sync_out` Full Dirty | `sync_in` No-op | `sync_in` 1-File Δ | `sync_in` Full Dirty |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
@@ -3735,6 +5058,21 @@ fn main() {
         "/work/.b_mmap",
         &build_elf_mmap_fault(8, 4 * 1024 * 1024),
     );
+    install_guest_elf(
+        &prod_vfs,
+        "/work/.b_sha256",
+        &build_elf_cpu_sha256(CPU_SHA256_BLOCKS),
+    );
+    install_guest_elf(
+        &prod_vfs,
+        "/work/.b_json",
+        &build_elf_cpu_json_parse(CPU_JSON_RECORDS, CPU_JSON_PASSES),
+    );
+    install_guest_elf(
+        &prod_vfs,
+        "/work/.b_dgemm",
+        &build_elf_cpu_fp64_dgemm(CPU_DGEMM_N),
+    );
 
     let sb = make_busybox_sandbox(
         bundle_path.clone(),
@@ -3839,8 +5177,8 @@ fn main() {
     let cp_out = sb
         .exec(
             make_req(OsCommand::Shell(
-                "cp /work/.b_getpid /work/.b_clk /work/.b_pipe /work/.b_mmap /tmp/ && \
-                 chmod +x /tmp/.b_getpid /tmp/.b_clk /tmp/.b_pipe /tmp/.b_mmap"
+                "cp /work/.b_getpid /work/.b_clk /work/.b_pipe /work/.b_mmap /work/.b_sha256 /work/.b_json /work/.b_dgemm /tmp/ && \
+                 chmod +x /tmp/.b_getpid /tmp/.b_clk /tmp/.b_pipe /tmp/.b_mmap /tmp/.b_sha256 /tmp/.b_json /tmp/.b_dgemm"
                     .to_string(),
             )),
             None,
@@ -3923,6 +5261,54 @@ fn main() {
             cache_hits: jit_after.cache_hits,
             disk_cache_hits: jit_after.disk_cache_hits,
         },
+    };
+
+    // Pure CPU-compute AArch64 ELF micro-benchmarks (checksum-verified against Rust reference)
+    let sha256_expected = ref_cpu_sha256_checksum(CPU_SHA256_BLOCKS);
+    let cpu_sha256_4m = run_guest_cpu_elf_metric(
+        &sb,
+        &CpuBenchSpec {
+            guest_path: "/tmp/.b_sha256",
+            expected_checksum: sha256_expected,
+            workload_units: CPU_SHA256_BLOCKS * 64,
+            unit_label: "bytes",
+            throughput_numerator: (CPU_SHA256_BLOCKS * 64) as f64 / (1024.0 * 1024.0),
+            throughput_unit: "MiB/s",
+        },
+        cli.rounds,
+    );
+    let (json_len, json_expected) = ref_cpu_json_parse_checksum(CPU_JSON_RECORDS, CPU_JSON_PASSES);
+    let json_total_bytes = (json_len as u64) * CPU_JSON_PASSES;
+    let cpu_json_parse = run_guest_cpu_elf_metric(
+        &sb,
+        &CpuBenchSpec {
+            guest_path: "/tmp/.b_json",
+            expected_checksum: json_expected,
+            workload_units: json_total_bytes,
+            unit_label: "bytes",
+            throughput_numerator: json_total_bytes as f64 / (1024.0 * 1024.0),
+            throughput_unit: "MiB/s",
+        },
+        cli.rounds,
+    );
+    let dgemm_expected = ref_cpu_fp64_dgemm_checksum(CPU_DGEMM_N as usize);
+    let dgemm_flops = 2 * CPU_DGEMM_N * CPU_DGEMM_N * CPU_DGEMM_N;
+    let cpu_fp64_dgemm = run_guest_cpu_elf_metric(
+        &sb,
+        &CpuBenchSpec {
+            guest_path: "/tmp/.b_dgemm",
+            expected_checksum: dgemm_expected,
+            workload_units: dgemm_flops,
+            unit_label: "FLOPs",
+            throughput_numerator: dgemm_flops as f64 / 1e6,
+            throughput_unit: "MFLOP/s",
+        },
+        cli.rounds,
+    );
+    let cpu_compute = CpuComputeReport {
+        cpu_sha256_4m,
+        cpu_json_parse,
+        cpu_fp64_dgemm,
     };
 
     // 4b. Guest 9P Metadata & I/O Burst
@@ -4069,6 +5455,7 @@ fn main() {
         boot_snapshot,
         command_kwtty,
         guest_syscalls,
+        cpu_compute,
         vfs_stage_mirror,
         guest_9p,
         sqlite_cow_disk,
