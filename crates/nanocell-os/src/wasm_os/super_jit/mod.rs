@@ -717,94 +717,144 @@ impl From<Memory> for MemoryImport {
     }
 }
 
-/// Compute a canonical codegen-only SHA-256 hash when `wasm_bytes` carries non-semantic
-/// provenance/hint custom sections (`"kwemu.fn"`, `"kwemu.ro"`, `"name"`,
-/// `"metadata.code.branch_hint"`).
+/// Compute a canonical semantic codegen-only SHA-256 hash when `wasm_bytes` carries
+/// whitelisted non-semantic custom sections (`"name"`, `"metadata.code.branch_hint"`, or any
+/// `"kwemu.*"` provenance section) or an unshared `("env", "guest_va")` memory limits flag
+/// (`0x01`, which `nanocell-os` unconditionally normalizes to `0x03` shared before compile).
 ///
-/// Stripping these custom sections lets warm-reloaded `.super.cwasm` packs and file-backed
-/// `.cwasm` entries hit across cold restarts even when PIE/ASLR provenance metadata or
-/// interpreter-collected branch hint counts jitter slightly between runs. Returns `None`
-/// in ~15 ns when no skippable custom sections are present.
+/// Parses Wasm sections cleanly via `wasmparser::BinaryReader`, hashing ALL executable/semantic
+/// sections (`Type`, `Import`, `Function`, `Table`, `Memory`, `Global`, `Export`, `Start`,
+/// `Element`, `Code`, `Data`, `DataCount`, `Tag`) AND every non-whitelisted custom section
+/// verbatim so unknown custom sections and differing `load_bias` / guest PC immediates in `Code`
+/// ALWAYS produce distinct hashes.
+///
+/// Returns `None` in ~15 ns when `wasm_bytes` is already canonical (no skippable custom
+/// sections and no unshared `env.guest_va`), meaning raw `Sha256(wasm_bytes)` is already the
+/// canonical semantic hash.
 pub(crate) fn canonical_codegen_hash_bytes(wasm_bytes: &[u8]) -> Option<[u8; 32]> {
     if wasm_bytes.len() < 8 || &wasm_bytes[..4] != b"\0asm" {
         return None;
     }
-    fn read_uleb(buf: &[u8], pos: &mut usize) -> Option<usize> {
-        let mut val = 0usize;
-        let mut shift = 0u32;
-        loop {
-            let b = *buf.get(*pos)?;
-            *pos += 1;
-            val |= usize::from(b & 0x7f).checked_shl(shift)?;
-            if (b & 0x80) == 0 {
-                return Some(val);
-            }
-            shift += 7;
-            if shift >= usize::BITS {
-                return None;
-            }
-        }
-    }
+
     #[inline]
-    fn is_skippable_custom_name(name: &[u8]) -> bool {
-        name == b"kwemu.fn"
-            || name == b"kwemu.ro"
-            || name == b"name"
-            || name == b"metadata.code.branch_hint"
+    fn is_skippable_custom_name(name: &str) -> bool {
+        name == "name"
+            || name == "metadata.code.branch_hint"
+            || name.starts_with("kwemu.")
     }
 
-    let mut pos = 8usize;
-    let mut has_skippable = false;
-    while pos < wasm_bytes.len() {
-        let sec_id = *wasm_bytes.get(pos)?;
-        pos += 1;
-        let sec_len = read_uleb(wasm_bytes, &mut pos)?;
-        let sec_end = pos.checked_add(sec_len)?;
-        if sec_end > wasm_bytes.len() {
-            return None;
+    fn find_unshared_guest_va_flags_offset(payload: &[u8], payload_offset: usize) -> Option<usize> {
+        fn skip_limits(r: &mut wasmparser::BinaryReader<'_>) -> Option<()> {
+            let flags = r.read_u8().ok()?;
+            let _min = r.read_var_u64().ok()?;
+            if (flags & 0x01) != 0 {
+                let _max = r.read_var_u64().ok()?;
+            }
+            if (flags & 0x08) != 0 {
+                let _page_size_log2 = r.read_var_u32().ok()?;
+            }
+            Some(())
         }
-        if sec_id == 0 {
-            let mut npos = pos;
-            if let Some(name_len) = read_uleb(wasm_bytes, &mut npos)
-                && let Some(name_end) = npos.checked_add(name_len)
-                && name_end <= sec_end
-                && is_skippable_custom_name(&wasm_bytes[npos..name_end])
-            {
-                has_skippable = true;
+        let mut r = wasmparser::BinaryReader::new(payload, payload_offset as u64);
+        let count = r.read_var_u32().ok()?;
+        for _ in 0..count {
+            let mod_name = r.read_string().ok()?;
+            let fld_name = r.read_string().ok()?;
+            match r.read_u8().ok()? {
+                0x00 => {
+                    let _ = r.read_var_u32().ok()?;
+                }
+                0x01 => {
+                    let _ = r.read_u8().ok()?;
+                    skip_limits(&mut r)?;
+                }
+                0x02 => {
+                    let flags_pos = usize::try_from(r.original_position()).ok()?;
+                    if mod_name == "env" && fld_name == "guest_va" {
+                        let flags = r.read_u8().ok()?;
+                        return (flags == 0x01).then_some(flags_pos);
+                    }
+                    skip_limits(&mut r)?;
+                }
+                0x03 => {
+                    let _ = r.read_bytes(2).ok()?;
+                }
+                _ => return None,
             }
         }
-        pos = sec_end;
+        None
     }
-    if !has_skippable {
+
+    // Pass 1: fast zero-allocation structural scan via `wasmparser::BinaryReader`.
+    let mut has_canonical_change = false;
+    let mut guest_va_flags_pos: Option<usize> = None;
+    {
+        let mut r = wasmparser::BinaryReader::new(&wasm_bytes[8..], 8);
+        while !r.eof() {
+            let sec_id = r.read_u8().ok()?;
+            let sec_len = usize::try_from(r.read_var_u32().ok()?).ok()?;
+            let payload_start = usize::try_from(r.original_position()).ok()?;
+            let payload = r.read_bytes(sec_len).ok()?;
+            if sec_id == 0 {
+                let mut cr = wasmparser::BinaryReader::new(payload, payload_start as u64);
+                if let Ok(name) = cr.read_string()
+                    && is_skippable_custom_name(name)
+                {
+                    has_canonical_change = true;
+                }
+            } else if sec_id == 2
+                && guest_va_flags_pos.is_none()
+                && let Some(pos) = find_unshared_guest_va_flags_offset(payload, payload_start)
+                && wasm_bytes.get(pos) == Some(&0x01)
+            {
+                guest_va_flags_pos = Some(pos);
+                has_canonical_change = true;
+            }
+        }
+    }
+    if !has_canonical_change {
         return None;
     }
 
+    // Pass 2: hash Wasm header + all semantic sections (and non-whitelisted custom sections).
     let mut hasher = Sha256::new();
     hasher.update(&wasm_bytes[..8]);
-    let mut pos = 8usize;
-    while pos < wasm_bytes.len() {
-        let sec_start = pos;
-        let sec_id = wasm_bytes[pos];
-        pos += 1;
-        let sec_len = read_uleb(wasm_bytes, &mut pos)?;
-        let sec_end = pos.checked_add(sec_len)?;
-        let mut skip = false;
+    let mut r = wasmparser::BinaryReader::new(&wasm_bytes[8..], 8);
+    while !r.eof() {
+        let sec_start = usize::try_from(r.original_position()).ok()?;
+        let sec_id = r.read_u8().ok()?;
+        let sec_len = usize::try_from(r.read_var_u32().ok()?).ok()?;
+        let payload_start = usize::try_from(r.original_position()).ok()?;
+        let payload = r.read_bytes(sec_len).ok()?;
+        let sec_end = usize::try_from(r.original_position()).ok()?;
         if sec_id == 0 {
-            let mut npos = pos;
-            if let Some(name_len) = read_uleb(wasm_bytes, &mut npos)
-                && let Some(name_end) = npos.checked_add(name_len)
-                && name_end <= sec_end
-                && is_skippable_custom_name(&wasm_bytes[npos..name_end])
+            let mut cr = wasmparser::BinaryReader::new(payload, payload_start as u64);
+            if let Ok(name) = cr.read_string()
+                && is_skippable_custom_name(name)
             {
-                skip = true;
+                continue;
             }
         }
-        if !skip {
+        if sec_id == 2
+            && let Some(pos) = guest_va_flags_pos
+            && pos >= sec_start
+            && pos < sec_end
+        {
+            hasher.update(&wasm_bytes[sec_start..pos]);
+            hasher.update([0x03]);
+            hasher.update(&wasm_bytes[pos + 1..sec_end]);
+        } else {
             hasher.update(&wasm_bytes[sec_start..sec_end]);
         }
-        pos = sec_end;
     }
     Some(hasher.finalize().into())
+}
+
+/// Always-present canonical semantic SHA-256 hash for a guest JIT Wasm module.
+///
+/// Equivalent to `canonical_codegen_hash_bytes(wasm_bytes).unwrap_or_else(|| Sha256::digest(wasm_bytes))`.
+pub(crate) fn canonical_jit_wasm_hash(wasm_bytes: &[u8]) -> [u8; 32] {
+    canonical_codegen_hash_bytes(wasm_bytes).unwrap_or_else(|| Sha256::digest(wasm_bytes).into())
 }
 
 /// On-disk JSON manifest paired with `<pack_key>.super.cwasm`.

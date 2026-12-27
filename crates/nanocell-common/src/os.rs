@@ -380,6 +380,10 @@ pub struct JitStatsSnapshot {
     pub tier1_deduped: u64,
     #[serde(default)]
     pub negative_cache_hits: u64,
+    #[serde(default)]
+    pub semantic_dedup_hits: u64,
+    #[serde(default)]
+    pub shared_cache_hits: u64,
 }
 
 /// Lifecycle control actions accepted by `nanocell_session_os_control`.

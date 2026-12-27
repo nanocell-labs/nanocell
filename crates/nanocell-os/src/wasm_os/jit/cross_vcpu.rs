@@ -40,7 +40,12 @@ impl CrossVcpuTarget {
 /// Shared compiled block entry published by any vCPU and immediately reusable on vCPU 0..N.
 #[derive(Clone)]
 pub(crate) struct CrossVcpuCompiledSlot {
+    /// Raw SHA-256 of the Wasm bytes that originally compiled this module (used to detect
+    /// canonical semantic / branch-hint deduplication hits when incoming raw bytes differ).
     pub wasm_hash: [u8; 32],
+    /// Canonical semantic Wasm SHA-256 (stripping `name`, `metadata.code.branch_hint`, `kwemu.*`,
+    /// and normalizing unshared `env.guest_va`). Used as the deduplicated hash-shard key.
+    pub semantic_hash: [u8; 32],
     pub target: CrossVcpuTarget,
     pub tier: JitTier,
     pub native_bytes: usize,
@@ -59,6 +64,7 @@ pub(crate) struct CrossVcpuJitStats {
     pub tier1_upgrades: u64,
     pub single_flight_waits: u64,
     pub duplicate_compiles_avoided: u64,
+    pub semantic_dedup_hits: u64,
     pub invalidations: u64,
 }
 
@@ -111,7 +117,7 @@ impl CrossVcpuShard {
         if let Some(prev) = pc.by_pc.get(&key)
             && prev.tier == JitTier::Tier1
             && entry.tier == JitTier::Tier0
-            && prev.wasm_hash == entry.wasm_hash
+            && prev.semantic_hash == entry.semantic_hash
             && Engine::same(prev.target.engine(), entry.target.engine())
         {
             return;
@@ -238,6 +244,7 @@ pub(crate) struct SharedCrossVcpuJitIndex {
     pub(super) tier1_upgrades: AtomicU64,
     pub(super) single_flight_waits: AtomicU64,
     pub(super) duplicate_compiles_avoided: AtomicU64,
+    pub(super) semantic_dedup_hits: AtomicU64,
     pub(super) invalidations: AtomicU64,
 }
 
@@ -264,6 +271,7 @@ impl SharedCrossVcpuJitIndex {
             tier1_upgrades: AtomicU64::new(0),
             single_flight_waits: AtomicU64::new(0),
             duplicate_compiles_avoided: AtomicU64::new(0),
+            semantic_dedup_hits: AtomicU64::new(0),
             invalidations: AtomicU64::new(0),
         }
     }
@@ -309,16 +317,19 @@ impl SharedCrossVcpuJitIndex {
         None
     }
 
-    /// O(1) sharded read-only lookup by content SHA-256 (~20 ns `Module::clone()`).
+    /// O(1) sharded read-only lookup by canonical semantic SHA-256 (~20 ns `Module::clone()`),
+    /// honoring `allow_tier0` so single-speed Tier-2 callers never settle for Tier-0 entries.
     #[inline]
-    pub(crate) fn lookup_hash(
+    pub(crate) fn lookup_hash_for_mode(
         &self,
-        wasm_hash: &[u8; 32],
+        semantic_hash: &[u8; 32],
         engine: &Engine,
+        allow_tier0: bool,
     ) -> Option<CrossVcpuCompiledSlot> {
-        let shard = read_or_recover(&self.shards[Self::hash_shard_idx(wasm_hash)]);
-        if let Some(entry) = shard.by_hash.get(wasm_hash)
+        let shard = read_or_recover(&self.shards[Self::hash_shard_idx(semantic_hash)]);
+        if let Some(entry) = shard.by_hash.get(semantic_hash)
             && Engine::same(engine, entry.target.engine())
+            && (allow_tier0 || entry.tier == JitTier::Tier1)
         {
             self.hash_hits.fetch_add(1, Ordering::Relaxed);
             return Some(entry.clone());
@@ -327,17 +338,28 @@ impl SharedCrossVcpuJitIndex {
         None
     }
 
-    /// Publish a compiled module/Super-Module into the content-hash shard so peer vCPUs hit in O(1).
-    pub(crate) fn insert_hash(&self, wasm_hash: [u8; 32], entry: CrossVcpuCompiledSlot) {
-        let mut shard = write_or_recover(&self.shards[Self::hash_shard_idx(&wasm_hash)]);
-        shard.insert_hash(wasm_hash, entry);
+    /// O(1) sharded read-only lookup by canonical semantic SHA-256 (~20 ns `Module::clone()`).
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn lookup_hash(
+        &self,
+        semantic_hash: &[u8; 32],
+        engine: &Engine,
+    ) -> Option<CrossVcpuCompiledSlot> {
+        self.lookup_hash_for_mode(semantic_hash, engine, true)
+    }
+
+    /// Publish a compiled module/Super-Module into the semantic-hash shard so peer vCPUs hit in O(1).
+    pub(crate) fn insert_hash(&self, semantic_hash: [u8; 32], entry: CrossVcpuCompiledSlot) {
+        let mut shard = write_or_recover(&self.shards[Self::hash_shard_idx(&semantic_hash)]);
+        shard.insert_hash(semantic_hash, entry);
         self.inserts.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Publish a compiled module/Super-Module under BOTH `(guest_pc, code_epoch)` and content SHA-256.
+    /// Publish a compiled module/Super-Module under BOTH `(guest_pc, code_epoch)` and semantic SHA-256.
     #[allow(dead_code)]
     pub(crate) fn insert_pc(&self, key: GuestCodeKey, entry: CrossVcpuCompiledSlot) {
-        let hash = entry.wasm_hash;
+        let hash = entry.semantic_hash;
         {
             let mut pc_shard = write_or_recover(&self.shards[Self::pc_shard_idx(key)]);
             pc_shard.insert_pc(key, entry.clone());
@@ -354,18 +376,19 @@ impl SharedCrossVcpuJitIndex {
         self.inserts.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Propagate a background Tier-1 upgrade across BOTH the content-hash entry and all linked
+    /// Propagate a background Tier-1/2 upgrade across BOTH the semantic-hash entry and all linked
     /// `(guest_pc, code_epoch)` entries with zero nested shard locks.
     pub(crate) fn upgrade_tier1(
         &self,
-        wasm_hash: [u8; 32],
+        semantic_hash: [u8; 32],
         module: &Module,
         import_layout: JitImportLayout,
         native_bytes: usize,
     ) {
         let linked_pc_keys: Vec<GuestCodeKey> = {
-            let mut hash_shard = write_or_recover(&self.shards[Self::hash_shard_idx(&wasm_hash)]);
-            if let Some(entry) = hash_shard.by_hash.get_mut(&wasm_hash)
+            let mut hash_shard =
+                write_or_recover(&self.shards[Self::hash_shard_idx(&semantic_hash)]);
+            if let Some(entry) = hash_shard.by_hash.get_mut(&semantic_hash)
                 && Engine::same(entry.target.engine(), module.engine())
                 && matches!(entry.target, CrossVcpuTarget::Single(..))
             {
@@ -377,7 +400,7 @@ impl SharedCrossVcpuJitIndex {
             hash_shard
                 .pc
                 .as_ref()
-                .and_then(|pc| pc.pc_keys_by_hash.get(&wasm_hash))
+                .and_then(|pc| pc.pc_keys_by_hash.get(&semantic_hash))
                 .cloned()
                 .unwrap_or_default()
         };
@@ -385,7 +408,7 @@ impl SharedCrossVcpuJitIndex {
         for key in linked_pc_keys {
             let mut pc_shard = write_or_recover(&self.shards[Self::pc_shard_idx(key)]);
             if let Some(entry) = pc_shard.pc.as_mut().and_then(|pc| pc.by_pc.get_mut(&key))
-                && entry.wasm_hash == wasm_hash
+                && (entry.semantic_hash == semantic_hash || entry.wasm_hash == semantic_hash)
                 && Engine::same(entry.target.engine(), module.engine())
                 && matches!(entry.target, CrossVcpuTarget::Single(..))
             {
@@ -484,6 +507,7 @@ impl SharedCrossVcpuJitIndex {
             tier1_upgrades: self.tier1_upgrades.load(Ordering::Relaxed),
             single_flight_waits: self.single_flight_waits.load(Ordering::Relaxed),
             duplicate_compiles_avoided: self.duplicate_compiles_avoided.load(Ordering::Relaxed),
+            semantic_dedup_hits: self.semantic_dedup_hits.load(Ordering::Relaxed),
             invalidations: self.invalidations.load(Ordering::Relaxed),
         }
     }
@@ -496,50 +520,84 @@ pub(super) fn resolve_or_compile_jit_module_shared(
     vcpu_id: u32,
     engine: &Engine,
     wasm_hash: [u8; 32],
+    canonical_hash: Option<[u8; 32]>,
     wasm_bytes: &[u8],
 ) -> Result<ResolvedJitModule> {
-    let canonical_hash = canonical_codegen_wasm_hash(wasm_bytes);
-    let sf_key = canonical_hash.unwrap_or(wasm_hash);
+    let semantic_hash = canonical_hash.unwrap_or(wasm_hash);
+    let allow_tier0 = current_dual_speed_mode();
 
-    // 1. O(1) sharded cross-vCPU hot lookup (~20 ns `Module::clone()`, zero global mutex!).
-    if let Some(hit) = cross_vcpu.lookup_hash(&wasm_hash, engine).or_else(|| {
-        canonical_hash
-            .filter(|ch| ch != &wasm_hash)
-            .and_then(|ch| cross_vcpu.lookup_hash(&ch, engine))
-    }) && let CrossVcpuTarget::Single(module, import_layout) = hit.target
+    // 1. O(1) sharded cross-vCPU hot lookup by semantic hash (~20 ns `Module::clone()`).
+    if let Some(hit) = cross_vcpu.lookup_hash_for_mode(&semantic_hash, engine, allow_tier0)
+        && let CrossVcpuTarget::Single(module, import_layout) = hit.target
     {
+        let semantic_dedup = hit.wasm_hash != wasm_hash;
         cross_vcpu
             .duplicate_compiles_avoided
             .fetch_add(1, Ordering::Relaxed);
+        GLOBAL_DUAL_SPEED_TELEMETRY
+            .shared_cache_hits
+            .fetch_add(1, Ordering::Relaxed);
+        if semantic_dedup {
+            cross_vcpu
+                .semantic_dedup_hits
+                .fetch_add(1, Ordering::Relaxed);
+            GLOBAL_DUAL_SPEED_TELEMETRY
+                .semantic_dedup_hits
+                .fetch_add(1, Ordering::Relaxed);
+        }
         return Ok(ResolvedJitModule {
             wasm_hash,
+            semantic_hash,
+            origin_raw_hash: hit.wasm_hash,
             module,
             import_layout,
             charge_native_bytes: 0,
-            source: CompileSource::MemoryHit(hit.tier),
+            source: CompileSource::MemoryHit {
+                tier: hit.tier,
+                semantic_dedup,
+            },
             tier1_wasm: None,
         });
     }
 
-    // 2. Single-flight deduplication for simultaneous cold misses across peer SMP vCPUs.
-    let leader_guard = match cross_vcpu.acquire_single_flight(sf_key) {
+    // 2. Single-flight deduplication keyed by `semantic_hash` so simultaneous cold misses
+    //    (including branch-hint-only variants) across peer SMP vCPUs compile ONCE.
+    let leader_guard = match cross_vcpu.acquire_single_flight(semantic_hash) {
         SingleFlightRole::Follower(slot) => {
             cross_vcpu
                 .single_flight_waits
                 .fetch_add(1, Ordering::Relaxed);
             if let Some(hit) = slot.wait()
                 && Engine::same(engine, hit.target.engine())
+                && (allow_tier0 || hit.tier == JitTier::Tier1)
                 && let CrossVcpuTarget::Single(module, import_layout) = hit.target
             {
+                let semantic_dedup = hit.wasm_hash != wasm_hash;
                 cross_vcpu
                     .duplicate_compiles_avoided
                     .fetch_add(1, Ordering::Relaxed);
+                GLOBAL_DUAL_SPEED_TELEMETRY
+                    .shared_cache_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                if semantic_dedup {
+                    cross_vcpu
+                        .semantic_dedup_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                    GLOBAL_DUAL_SPEED_TELEMETRY
+                        .semantic_dedup_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 return Ok(ResolvedJitModule {
                     wasm_hash,
+                    semantic_hash,
+                    origin_raw_hash: hit.wasm_hash,
                     module,
                     import_layout,
                     charge_native_bytes: 0,
-                    source: CompileSource::MemoryHit(hit.tier),
+                    source: CompileSource::MemoryHit {
+                        tier: hit.tier,
+                        semantic_dedup,
+                    },
                     tier1_wasm: None,
                 });
             }
@@ -547,14 +605,27 @@ pub(super) fn resolve_or_compile_jit_module_shared(
         }
         SingleFlightRole::Leader(guard) => {
             // Re-check shard after becoming leader in case another vCPU finished just before us.
-            if let Some(hit) = cross_vcpu.lookup_hash(&sf_key, engine)
+            if let Some(hit) = cross_vcpu.lookup_hash_for_mode(&semantic_hash, engine, allow_tier0)
                 && let CrossVcpuTarget::Single(module, import_layout) = hit.target
             {
+                let semantic_dedup = hit.wasm_hash != wasm_hash;
                 cross_vcpu
                     .duplicate_compiles_avoided
                     .fetch_add(1, Ordering::Relaxed);
+                GLOBAL_DUAL_SPEED_TELEMETRY
+                    .shared_cache_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                if semantic_dedup {
+                    cross_vcpu
+                        .semantic_dedup_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                    GLOBAL_DUAL_SPEED_TELEMETRY
+                        .semantic_dedup_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 guard.finish(Some(CrossVcpuCompiledSlot {
-                    wasm_hash,
+                    wasm_hash: hit.wasm_hash,
+                    semantic_hash,
                     target: CrossVcpuTarget::Single(module.clone(), import_layout),
                     tier: hit.tier,
                     native_bytes: hit.native_bytes,
@@ -563,10 +634,15 @@ pub(super) fn resolve_or_compile_jit_module_shared(
                 }));
                 return Ok(ResolvedJitModule {
                     wasm_hash,
+                    semantic_hash,
+                    origin_raw_hash: hit.wasm_hash,
                     module,
                     import_layout,
                     charge_native_bytes: 0,
-                    source: CompileSource::MemoryHit(hit.tier),
+                    source: CompileSource::MemoryHit {
+                        tier: hit.tier,
+                        semantic_dedup,
+                    },
                     tier1_wasm: None,
                 });
             }
@@ -575,27 +651,24 @@ pub(super) fn resolve_or_compile_jit_module_shared(
         SingleFlightRole::Reentrant => None,
     };
 
-    match resolve_or_compile_jit_module(engine, wasm_hash, canonical_hash, wasm_bytes) {
+    match resolve_or_compile_jit_module(engine, wasm_hash, canonical_hash, semantic_hash, wasm_bytes)
+    {
         Ok(resolved) => {
             let tier = match resolved.source {
-                CompileSource::MemoryHit(t) => t,
-                CompileSource::DiskHit | CompileSource::Tier1Fallback => JitTier::Tier1,
+                CompileSource::MemoryHit { tier, .. } => tier,
+                CompileSource::DiskHit { .. } | CompileSource::Tier1Fallback => JitTier::Tier1,
                 CompileSource::Tier0Compiled => JitTier::Tier0,
             };
             let entry = CrossVcpuCompiledSlot {
-                wasm_hash,
+                wasm_hash: resolved.origin_raw_hash,
+                semantic_hash,
                 target: CrossVcpuTarget::Single(resolved.module.clone(), resolved.import_layout),
                 tier,
                 native_bytes: resolved.charge_native_bytes,
                 compiled_by_vcpu: vcpu_id,
                 code_epoch: 0,
             };
-            cross_vcpu.insert_hash(wasm_hash, entry.clone());
-            if let Some(ch) = canonical_hash
-                && ch != wasm_hash
-            {
-                cross_vcpu.insert_hash(ch, entry.clone());
-            }
+            cross_vcpu.insert_hash(semantic_hash, entry.clone());
             if let Some(guard) = leader_guard {
                 guard.finish(Some(entry));
             }

@@ -604,6 +604,7 @@ fn background_tier1_upgrade_swaps_slot_and_skips_freed_or_reused_slots() {
             JitSlotEntry {
                 epoch: next_ep,
                 wasm_hash: hash_v2,
+                semantic_hash: hash_v2,
                 tier: JitTier::Tier0,
                 target: Some(JitSlotTarget::Single(
                     compiled_v2.clone(),
@@ -671,7 +672,7 @@ fn disk_jit_cache_roundtrip_corruption_recovery_and_compat_isolation() {
         .unwrap();
 
     // Verify file-backed `Module::deserialize_file` loads and executes cleanly.
-    let (mod_a, _, _) = try_load_from_disk_cache(&engine, &hash_a, None).unwrap();
+    let (mod_a, _, _, _) = try_load_from_disk_cache(&engine, &hash_a, None).unwrap();
     let mut store = new_store(&engine);
     let inst = Instance::new(&mut store, &mod_a, &[]).unwrap();
     let val = inst
@@ -725,10 +726,7 @@ fn disk_jit_cache_roundtrip_corruption_recovery_and_compat_isolation() {
     // Evict from in-memory global cache and force a fresh reload from `.cwasm` file on disk.
     {
         let mut gcache = lock_or_recover(global_jit_cache());
-        if let Some(evicted) = gcache.map.remove(&e2e_hash) {
-            gcache.total_native_bytes =
-                gcache.total_native_bytes.saturating_sub(evicted.cached.native_bytes);
-        }
+        gcache.remove_semantic_hash(&e2e_hash);
     }
     configure_disk_jit_cache(dir.path(), &engine);
 
@@ -947,10 +945,7 @@ fn disk_cache_hit_promotes_to_memory_and_index_handles_bad_magic_and_checksum() 
     // Ensure module starts cold in memory so first compile hits disk cache.
     {
         let mut gcache = lock_or_recover(global_jit_cache());
-        if let Some(evicted) = gcache.map.remove(&wasm_hash) {
-            gcache.total_native_bytes =
-                gcache.total_native_bytes.saturating_sub(evicted.cached.native_bytes);
-        }
+        gcache.remove_semantic_hash(&wasm_hash);
     }
     configure_disk_jit_cache(dir.path(), &engine);
 
@@ -1092,7 +1087,9 @@ fn tier1_dispatcher_counters_and_needs_sync_behave_accurately() {
     let hash_b: [u8; 32] = Sha256::digest(&wasm_b).into();
 
     // First enqueue fills capacity-1 normal queue -> queue_depth == 1.
+    let eid = engine_id_for(&engine);
     dispatcher.enqueue(
+        hash_a,
         hash_a,
         &wasm_a,
         &engine,
@@ -1108,6 +1105,7 @@ fn tier1_dispatcher_counters_and_needs_sync_behave_accurately() {
     // Duplicate enqueue for the same in-flight hash merges waiters and increments deduped.
     dispatcher.enqueue(
         hash_a,
+        hash_a,
         &wasm_a,
         &engine,
         false,
@@ -1121,7 +1119,7 @@ fn tier1_dispatcher_counters_and_needs_sync_behave_accurately() {
     assert_eq!(
         lock_or_recover(&dispatcher.state.0)
             .in_flight
-            .get(&hash_a)
+            .get(&(eid, hash_a))
             .unwrap()
             .len(),
         2
@@ -1129,6 +1127,7 @@ fn tier1_dispatcher_counters_and_needs_sync_behave_accurately() {
 
     // Normal-priority enqueue of a distinct hash while normal_cap is full increments dropped.
     dispatcher.enqueue(
+        hash_b,
         hash_b,
         &wasm_b,
         &engine,
@@ -1140,7 +1139,7 @@ fn tier1_dispatcher_counters_and_needs_sync_behave_accurately() {
     assert_eq!(dispatcher.queue_depth(), 1);
     assert_eq!(dispatcher.deduped(), 1);
     assert_eq!(dispatcher.dropped(), 1);
-    assert!(!lock_or_recover(&dispatcher.state.0).in_flight.contains_key(&hash_b));
+    assert!(!lock_or_recover(&dispatcher.state.0).in_flight.contains_key(&(eid, hash_b)));
 
     // Drain the queued job on a worker thread and verify queue_depth returns to 0.
     let worker_state = Arc::clone(&dispatcher.state);
@@ -1194,6 +1193,8 @@ fn tier1_dispatcher_counters_and_needs_sync_behave_accurately() {
         tier1_dropped: 1,
         tier1_deduped: 4,
         negative_cache_hits: 5,
+        semantic_dedup_hits: 2,
+        shared_cache_hits: 3,
         ..JitStatsSnapshot::default()
     };
     let s2 = JitStatsSnapshot {
@@ -1203,6 +1204,8 @@ fn tier1_dispatcher_counters_and_needs_sync_behave_accurately() {
         tier1_dropped: 1,
         tier1_deduped: 6,
         negative_cache_hits: 5,
+        semantic_dedup_hits: 4,
+        shared_cache_hits: 5,
         ..JitStatsSnapshot::default()
     };
     let merged = merge_jit_snapshots([s1, s2]);
@@ -1211,6 +1214,8 @@ fn tier1_dispatcher_counters_and_needs_sync_behave_accurately() {
     assert_eq!(merged.tier1_dropped, 1);
     assert_eq!(merged.tier1_deduped, 6);
     assert_eq!(merged.negative_cache_hits, 5);
+    assert_eq!(merged.semantic_dedup_hits, 6);
+    assert_eq!(merged.shared_cache_hits, 8);
 }
 
 #[test]
@@ -1646,10 +1651,7 @@ fn super_jit_builder_coalesces_warm_reloads_and_smc_invalidates_on_free_and_over
     {
         let mut gcache = lock_or_recover(global_jit_cache());
         for h in [hash_a, hash_b] {
-            if let Some(ev) = gcache.map.remove(&h) {
-                gcache.total_native_bytes =
-                    gcache.total_native_bytes.saturating_sub(ev.cached.native_bytes);
-            }
+            gcache.remove_semantic_hash(&h);
         }
     }
     let tag = engine_compat_tag(&engine);
@@ -2322,10 +2324,7 @@ fn aot_pack_auto_seeds_super_jit_and_merges_with_live_kwemu_fn_fragments() {
     {
         let mut gcache = lock_or_recover(global_jit_cache());
         for h in [hash0, hash1] {
-            if let Some(ev) = gcache.map.remove(&h) {
-                gcache.total_native_bytes =
-                    gcache.total_native_bytes.saturating_sub(ev.cached.native_bytes);
-            }
+            gcache.remove_semantic_hash(&h);
         }
     }
     let tag = engine_compat_tag(&engine);
@@ -2977,6 +2976,7 @@ fn batched_100_thread_x_50_module_super_coalesced_sync_and_zero_box_pin_inline_b
                 JitSlotEntry {
                     epoch: ep,
                     wasm_hash: *hash,
+                    semantic_hash: *hash,
                     tier: JitTier::Tier1,
                     target: Some(JitSlotTarget::Super(Arc::clone(&pack), *hash)),
                     input_bytes: wasm.len(),
@@ -3061,6 +3061,7 @@ fn batched_100_thread_x_50_module_super_coalesced_sync_and_zero_box_pin_inline_b
             JitSlotEntry {
                 epoch: ep,
                 wasm_hash: blocks[0].2,
+                semantic_hash: blocks[0].2,
                 tier: JitTier::Tier1,
                 target: Some(JitSlotTarget::Super(Arc::clone(&pack), blocks[0].2)),
                 input_bytes: blocks[0].1.len(),
@@ -3306,6 +3307,7 @@ fn global_jit_cache_enforces_tiny256_tight512_lru_budget_and_file_backed_deseria
                 import_layout: JitImportLayout::NONE,
                 native_bytes: 4 * 1024 * 1024,
                 tier: JitTier::Tier1,
+                raw_wasm_hash: key,
             },
         );
         // Touch key 1 so it stays hottest when key 0 is evicted.
@@ -3350,6 +3352,7 @@ fn global_jit_cache_enforces_tiny256_tight512_lru_budget_and_file_backed_deseria
                     import_layout: JitImportLayout::NONE,
                     native_bytes: 4 * 1024 * 1024,
                     tier: JitTier::Tier1,
+                    raw_wasm_hash: k,
                 },
             );
         }
@@ -3364,11 +3367,7 @@ fn global_jit_cache_enforces_tiny256_tight512_lru_budget_and_file_backed_deseria
         let mut gcache = lock_or_recover(global_jit_cache());
         assert!(gcache.total_native_bytes <= 16 * 1024 * 1024);
         for &k in &synth_keys {
-            if let Some(ev) = gcache.map.remove(&k) {
-                gcache.total_native_bytes = gcache
-                    .total_native_bytes
-                    .saturating_sub(ev.cached.native_bytes);
-            }
+            gcache.remove_semantic_hash(&k);
         }
         gcache.max_bytes_override = None;
     }
@@ -3407,11 +3406,7 @@ fn global_jit_cache_enforces_tiny256_tight512_lru_budget_and_file_backed_deseria
     // Clear in-memory cache; Session 2 MUST hit via `Module::deserialize_file`!
     {
         let mut gcache = lock_or_recover(global_jit_cache());
-        if let Some(ev) = gcache.map.remove(&wasm_hash) {
-            gcache.total_native_bytes = gcache
-                .total_native_bytes
-                .saturating_sub(ev.cached.native_bytes);
-        }
+        gcache.remove_semantic_hash(&wasm_hash);
     }
     {
         let mut mgr = lock_or_recover(disk_jit_cache_manager());
@@ -3487,6 +3482,7 @@ fn tier1_queue_cap_worker_scaling_and_lookup_pc_tier0_retry() {
         },
         CrossVcpuCompiledSlot {
             wasm_hash: hash_sync,
+            semantic_hash: hash_sync,
             target: CrossVcpuTarget::Single(t0_mod_sync, layout_sync),
             tier: JitTier::Tier0,
             native_bytes: 0,
@@ -3551,6 +3547,7 @@ fn tier1_queue_cap_worker_scaling_and_lookup_pc_tier0_retry() {
         },
         CrossVcpuCompiledSlot {
             wasm_hash: hash_async,
+            semantic_hash: hash_async,
             target: CrossVcpuTarget::Single(t0_mod_async, layout_async),
             tier: JitTier::Tier0,
             native_bytes: 0,
@@ -3913,6 +3910,7 @@ fn tier1_queue_backpressure_never_drops_hot_tier3_promotions() {
     // Fill normal queue to cap=1.
     dispatcher.enqueue(
         h_n1,
+        h_n1,
         &wasm_norm1,
         &engine,
         false,
@@ -3926,6 +3924,7 @@ fn tier1_queue_backpressure_never_drops_hot_tier3_promotions() {
     // Second normal job is dropped under backpressure.
     dispatcher.enqueue(
         h_n2,
+        h_n2,
         &wasm_norm2,
         &engine,
         false,
@@ -3938,6 +3937,7 @@ fn tier1_queue_backpressure_never_drops_hot_tier3_promotions() {
 
     // High-priority hot Tier-3 promotion MUST be accepted via reserved overflow headroom!
     dispatcher.enqueue(
+        h_hot,
         h_hot,
         &wasm_hot,
         &engine,
@@ -4182,4 +4182,445 @@ fn tier3_cold_restart_100pct_disk_hit_across_shifted_kwemu_fn_and_branch_hints()
     assert_eq!(snap2.disk_cache_hits, BLOCKS as u64);
     assert_eq!(snap2.tier0_compiled, 0);
     assert_eq!(shared2.dual_speed_telemetry().tier3_cwasm_hits, BLOCKS as u64);
+    assert_eq!(snap2.semantic_dedup_hits, BLOCKS as u64);
+}
+
+#[test]
+fn canonical_jit_wasm_hash_dedups_branch_hint_name_kwemu_and_isolates_code_and_unknown_custom() {
+    use crate::wasm_os::super_jit::{
+        FN_FLAG_COMPLETE, FnFragmentMeta, KWEMU_FN_VERSION, append_fn_meta_section,
+    };
+    use wasm_encoder::{
+        BranchHint as EncBranchHint, BranchHints, CustomSection, EntityType, ExportKind,
+        ExportSection, Function, FunctionSection, ImportSection, Instruction, MemoryType,
+        Module as EncModule, Section, TypeSection, ValType,
+    };
+
+    fn append_custom(wasm: &[u8], name: &str, data: &[u8]) -> Vec<u8> {
+        let mut out = wasm.to_vec();
+        CustomSection {
+            name: std::borrow::Cow::Borrowed(name),
+            data: std::borrow::Cow::Borrowed(data),
+        }
+        .append_to(&mut out);
+        out
+    }
+
+    fn build_pc_const_wasm(pc_imm: i64, guest_va_shared: Option<bool>) -> Vec<u8> {
+        let mut m = EncModule::new();
+        let mut types = TypeSection::new();
+        types.ty().function([ValType::I64], [ValType::I64]);
+        m.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import(
+            "env",
+            "memory",
+            EntityType::Memory(MemoryType {
+                minimum: 1,
+                maximum: Some(16),
+                memory64: false,
+                shared: true,
+                page_size_log2: None,
+            }),
+        );
+        if let Some(shared) = guest_va_shared {
+            imports.import(
+                "env",
+                "guest_va",
+                EntityType::Memory(MemoryType {
+                    minimum: 65_536,
+                    maximum: Some(65_536),
+                    memory64: false,
+                    shared,
+                    page_size_log2: None,
+                }),
+            );
+        }
+        m.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        m.section(&funcs);
+
+        let mut exports = ExportSection::new();
+        exports.export("f", ExportKind::Func, 0);
+        m.section(&exports);
+
+        let mut code = wasm_encoder::CodeSection::new();
+        let mut body = Function::new([]);
+        body.instruction(&Instruction::LocalGet(0));
+        body.instruction(&Instruction::I64Const(pc_imm));
+        body.instruction(&Instruction::I64Add);
+        body.instruction(&Instruction::End);
+        code.function(&body);
+        m.section(&code);
+        m.finish()
+    }
+
+    let pc_base = 0xe5f2_7300_i64 ^ ((std::process::id() as i64).wrapping_mul(211) << 20);
+    let bare = build_pc_const_wasm(pc_base, None);
+
+    // Build 3 variants mimicking Round-2 RO-sealed slots (`slot_5200`, `slot_5227`, `slot_5258`):
+    // identical executable Wasm sections, differing ONLY in `metadata.code.branch_hint`, `name`,
+    // `kwemu.fn`, `kwemu.ro`, and arbitrary `kwemu.*` custom sections!
+    let make_variant = |hint_val: u32, pc_meta: u64, name_payload: &[u8], extra_kwemu: &[u8]| {
+        let mut w = bare.clone();
+        let mut bh = BranchHints::new();
+        bh.function_hints(
+            0,
+            [EncBranchHint {
+                branch_func_offset: 0,
+                branch_hint_value: hint_val,
+            }],
+        );
+        bh.append_to(&mut w);
+        let w = append_custom(&w, "name", name_payload);
+        let w = append_custom(&w, "kwemu.ro", &[1]);
+        let w = append_custom(&w, "kwemu.profile", extra_kwemu);
+        let meta = FnFragmentMeta {
+            version: KWEMU_FN_VERSION,
+            flags: FN_FLAG_COMPLETE,
+            fn_entry_pc: pc_meta,
+            entry_pc: pc_meta,
+            insn_count: 32,
+            member_pcs: vec![pc_meta],
+            internal_exit_pcs: Vec::new(),
+            explicit_section: true,
+        };
+        append_fn_meta_section(&w, &meta).unwrap()
+    };
+
+    let slot_5200 = make_variant(1, 0xe5f2_7300, b"\x00\x04func", b"p1");
+    let slot_5227 = make_variant(0, 0xe5f2_7300, b"\x00\x05func2", b"p2-different");
+    let slot_5258 = make_variant(1, 0xe5f2_9999, b"\x00\x06func33", b"p3-more-bytes");
+
+    // Raw SHA-256 hashes MUST differ across all 4 variants.
+    let raw_bare: [u8; 32] = Sha256::digest(&bare).into();
+    let raw_5200: [u8; 32] = Sha256::digest(&slot_5200).into();
+    let raw_5227: [u8; 32] = Sha256::digest(&slot_5227).into();
+    let raw_5258: [u8; 32] = Sha256::digest(&slot_5258).into();
+    assert_ne!(raw_bare, raw_5200);
+    assert_ne!(raw_5200, raw_5227);
+    assert_ne!(raw_5227, raw_5258);
+
+    // Canonical semantic hash MUST be 100% IDENTICAL across bare + all 3 variants!
+    let canon_bare = canonical_jit_wasm_hash(&bare);
+    assert_eq!(canon_bare, raw_bare);
+    assert_eq!(canonical_jit_wasm_hash(&slot_5200), canon_bare);
+    assert_eq!(canonical_jit_wasm_hash(&slot_5227), canon_bare);
+    assert_eq!(canonical_jit_wasm_hash(&slot_5258), canon_bare);
+
+    // Safety Check 1 (VA / `load_bias` isolation): changing a SINGLE `i64.const` guest PC
+    // immediate in the `code` section MUST produce a different canonical hash!
+    let shifted_pc = build_pc_const_wasm(pc_base + 4, None);
+    assert_ne!(
+        canonical_jit_wasm_hash(&shifted_pc),
+        canon_bare,
+        "changing a single i64.const PC immediate (load_bias) must produce a distinct hash"
+    );
+
+    // Safety Check 2 (unknown custom section preservation): unknown custom sections MUST NOT
+    // be stripped!
+    let unknown_custom = append_custom(&bare, "custom.vendor.abi", b"v1");
+    assert_ne!(
+        canonical_jit_wasm_hash(&unknown_custom),
+        canon_bare,
+        "unknown custom section must NOT be stripped from canonical hash"
+    );
+    let non_prefix_kwemu = append_custom(&bare, "kwemu", b"no-dot");
+    assert_ne!(
+        canonical_jit_wasm_hash(&non_prefix_kwemu),
+        canon_bare,
+        "custom section named 'kwemu' without '.' prefix must NOT be stripped"
+    );
+
+    // `env.guest_va` unshared (`0x01`) vs normalized shared (`0x03`) unify cleanly, while
+    // presence vs absence of `env.guest_va` stays strictly distinct.
+    let gva_unshared = append_custom(&build_pc_const_wasm(pc_base, Some(false)), "name", b"a");
+    let gva_shared = append_custom(&build_pc_const_wasm(pc_base, Some(true)), "name", b"bb");
+    assert_eq!(
+        canonical_jit_wasm_hash(&gva_unshared),
+        canonical_jit_wasm_hash(&gva_shared),
+        "raw unshared (0x01) and normalized shared (0x03) env.guest_va must unify"
+    );
+    assert_ne!(
+        canonical_jit_wasm_hash(&gva_shared),
+        canon_bare,
+        "presence vs absence of env.guest_va must produce distinct hashes"
+    );
+
+    // End-to-end compile test: 3 branch-hint/name/kwemu-differing variants -> 1 compile + 2 hits!
+    let (engine, memory) = new_shared_test_jit_env();
+    let budget = Arc::new(Mutex::new(JitBudget::default()));
+    let shared = SharedJitState::with_dual_speed_config(
+        true,
+        Arc::clone(&budget),
+        true,
+        DEFAULT_TIER2_IMMEDIATE_MIN_BYTES,
+    );
+    let (mut store, mut task) = new_task_store_with_sized_table(&engine, &budget, 16);
+
+    assert_eq!(
+        shared.compile(&mut store, &engine, &memory, None, &mut task, &slot_5200, 1, 0),
+        0
+    );
+    assert_eq!(
+        shared.compile(&mut store, &engine, &memory, None, &mut task, &slot_5227, 2, 0),
+        0
+    );
+    assert_eq!(
+        shared.compile(&mut store, &engine, &memory, None, &mut task, &slot_5258, 3, 0),
+        0
+    );
+
+    let snap_after_3 = shared.snapshot();
+    assert_eq!(
+        snap_after_3.tier0_compiled, 1,
+        "3 branch-hint/name/kwemu variants must compile exactly ONCE, got {snap_after_3:?}"
+    );
+    assert_eq!(snap_after_3.cache_hits, 2);
+    assert_eq!(snap_after_3.shared_cache_hits, 2);
+    assert_eq!(snap_after_3.semantic_dedup_hits, 2);
+
+    // Different PC immediate (load_bias) AND unknown custom section MUST each miss & compile!
+    assert_eq!(
+        shared.compile(&mut store, &engine, &memory, None, &mut task, &shifted_pc, 4, 0),
+        0
+    );
+    assert_eq!(
+        shared.compile(
+            &mut store,
+            &engine,
+            &memory,
+            None,
+            &mut task,
+            &unknown_custom,
+            5,
+            0
+        ),
+        0
+    );
+    let snap_after_5 = shared.snapshot();
+    assert_eq!(
+        snap_after_5.tier0_compiled, 3,
+        "shifted load_bias PC and unknown custom section must each miss and compile"
+    );
+
+    // Verify runtime outputs of all 5 slots!
+    let call_slot = |store: &mut Store<()>, task: &TaskJitState, slot: u32, arg: i64| -> i64 {
+        let f = task
+            .table
+            .unwrap()
+            .get(&mut *store, u64::from(slot))
+            .and_then(|r| match r {
+                Ref::Func(f) => f,
+                _ => None,
+            })
+            .expect("installed slot func");
+        f.typed::<i64, i64>(&*store)
+            .unwrap()
+            .call(&mut *store, arg)
+            .unwrap()
+    };
+    assert_eq!(call_slot(&mut store, &task, 1, 10), pc_base + 10);
+    assert_eq!(call_slot(&mut store, &task, 2, 10), pc_base + 10);
+    assert_eq!(call_slot(&mut store, &task, 3, 10), pc_base + 10);
+    assert_eq!(call_slot(&mut store, &task, 4, 10), pc_base + 4 + 10);
+    assert_eq!(call_slot(&mut store, &task, 5, 10), pc_base + 10);
+}
+
+#[test]
+fn cross_vm_shared_module_cache_zero_recompiles_slot_isolation_and_engine_tier_keying() {
+    use wasm_encoder::{BranchHint as EncBranchHint, BranchHints, CustomSection, Section};
+
+    let (engine, memory) = new_shared_test_jit_env();
+
+    let seed = ((std::process::id() as i64).wrapping_mul(223)) ^ 0x7700_1234;
+    let base = build_nontrivial_jit_wasm(seed, 2, 32);
+
+    let mut vm_a_wasm = base.clone();
+    let mut bh_a = BranchHints::new();
+    bh_a.function_hints(
+        0,
+        [EncBranchHint {
+            branch_func_offset: 0,
+            branch_hint_value: 1,
+        }],
+    );
+    bh_a.append_to(&mut vm_a_wasm);
+    CustomSection {
+        name: std::borrow::Cow::Borrowed("kwemu.ro"),
+        data: std::borrow::Cow::Borrowed(&[1]),
+    }
+    .append_to(&mut vm_a_wasm);
+
+    let mut vm_b_hint_variant = base.clone();
+    let mut bh_b = BranchHints::new();
+    bh_b.function_hints(
+        0,
+        [EncBranchHint {
+            branch_func_offset: 0,
+            branch_hint_value: 0,
+        }],
+    );
+    bh_b.append_to(&mut vm_b_hint_variant);
+    CustomSection {
+        name: std::borrow::Cow::Borrowed("kwemu.ro"),
+        data: std::borrow::Cow::Borrowed(&[1]),
+    }
+    .append_to(&mut vm_b_hint_variant);
+    CustomSection {
+        name: std::borrow::Cow::Borrowed("name"),
+        data: std::borrow::Cow::Borrowed(b"\x00\x04vm_b"),
+    }
+    .append_to(&mut vm_b_hint_variant);
+
+    // 1. VM A compiles the RO-sealed module on `engine` (separate JitBudget / CrossVcpuIndex).
+    let budget_a = Arc::new(Mutex::new(JitBudget::default()));
+    let shared_a = SharedJitState::with_budget(true, Arc::clone(&budget_a));
+    let (mut store_a, mut task_a) = new_task_store_with_sized_table(&engine, &budget_a, 8);
+    assert_eq!(
+        shared_a.compile(&mut store_a, &engine, &memory, None, &mut task_a, &vm_a_wasm, 1, 0),
+        0
+    );
+    let snap_a = shared_a.snapshot();
+    assert_eq!(snap_a.tier0_compiled, 1);
+    assert_eq!(snap_a.shared_cache_hits, 0);
+
+    let call_i64 = |store: &mut Store<()>, task: &TaskJitState, slot: u32, arg: i64| -> i64 {
+        let f = task
+            .table
+            .unwrap()
+            .get(&mut *store, u64::from(slot))
+            .and_then(|r| match r {
+                Ref::Func(f) => f,
+                _ => None,
+            })
+            .expect("live table function");
+        f.typed::<i64, i64>(&*store)
+            .unwrap()
+            .call(&mut *store, arg)
+            .unwrap()
+    };
+    let expected = call_i64(&mut store_a, &task_a, 1, 99);
+
+    // 2. Completely separate VM B (distinct JitBudget, Store, Table, SharedJitState) on the
+    //    same `engine` compiles BOTH the exact module (slot 1) AND the branch-hint/name variant
+    //    (slot 2) -> MUST hit the process-wide shared Module cache with 0 Cranelift compiles!
+    let budget_b = Arc::new(Mutex::new(JitBudget::default()));
+    let shared_b = SharedJitState::with_budget(true, Arc::clone(&budget_b));
+    let (mut store_b, mut task_b) = new_task_store_with_sized_table(&engine, &budget_b, 8);
+
+    assert_eq!(
+        shared_b.compile(&mut store_b, &engine, &memory, None, &mut task_b, &vm_a_wasm, 1, 0),
+        0
+    );
+    assert_eq!(
+        shared_b.compile(
+            &mut store_b,
+            &engine,
+            &memory,
+            None,
+            &mut task_b,
+            &vm_b_hint_variant,
+            2,
+            0
+        ),
+        0
+    );
+
+    let snap_b = shared_b.snapshot();
+    assert_eq!(
+        snap_b.tier0_compiled, 0,
+        "VM B must perform 0 Cranelift compiles when hitting shared Module cache, got {snap_b:?}"
+    );
+    assert_eq!(shared_b.dual_speed_telemetry().single_speed_compiles, 0);
+    assert_eq!(snap_b.cache_hits, 2);
+    assert_eq!(snap_b.shared_cache_hits, 2);
+    assert_eq!(snap_b.semantic_dedup_hits, 1);
+    assert_eq!(call_i64(&mut store_b, &task_b, 1, 99), expected);
+    assert_eq!(call_i64(&mut store_b, &task_b, 2, 99), expected);
+
+    // 3. Slot lifetime isolation: freeing slot 1 in VM A and tearing down VM A completely MUST
+    //    leave VM B's installed slots 1 & 2 intact and runnable!
+    shared_a.free(&mut store_a, &mut task_a, 1);
+    drop(task_a);
+    drop(store_a);
+    drop(shared_a);
+
+    assert_eq!(
+        call_i64(&mut store_b, &task_b, 1, 99),
+        expected,
+        "freeing slot 1 in VM A must NEVER invalidate VM B's live slot 1"
+    );
+    assert_eq!(
+        call_i64(&mut store_b, &task_b, 2, 99),
+        expected,
+        "dropping VM A must NEVER invalidate VM B's live slot 2"
+    );
+
+    // 4. Multi-Engine & Tier key isolation on standalone `GlobalJitModuleCache`:
+    let mut cfg = wasmtime::Config::new();
+    cfg.shared_memory(true);
+    let eng1 = Engine::new(&cfg).unwrap();
+    let eng2 = Engine::new(&cfg).unwrap();
+    assert_ne!(engine_id_for(&eng1), engine_id_for(&eng2));
+
+    let tiny = build_const_jit_wasm(4242, false);
+    let sem_key = canonical_jit_wasm_hash(&tiny);
+    let mod1_t0 = Module::new(&eng1, &tiny).unwrap();
+    let mod1_t1 = Module::new(&eng1, &tiny).unwrap();
+    let mod2_t1 = Module::new(&eng2, &tiny).unwrap();
+
+    let mut local_cache = GlobalJitModuleCache::default();
+    local_cache.insert(
+        sem_key,
+        CachedJitModule {
+            module: mod1_t0,
+            import_layout: JitImportLayout::NONE,
+            native_bytes: 1024,
+            tier: JitTier::Tier0,
+            raw_wasm_hash: [0x11; 32],
+        },
+    );
+    local_cache.insert(
+        sem_key,
+        CachedJitModule {
+            module: mod2_t1,
+            import_layout: JitImportLayout::NONE,
+            native_bytes: 2048,
+            tier: JitTier::Tier1,
+            raw_wasm_hash: [0x22; 32],
+        },
+    );
+    // Both engines coexist cleanly without clobbering each other!
+    assert_eq!(local_cache.map.len(), 2);
+    assert_eq!(local_cache.total_native_bytes, 3072);
+    // Single-speed lookup (`allow_tier0 = false`) on `eng1` MUST NOT settle for Tier-0!
+    assert!(local_cache.get_for_mode(&sem_key, &eng1, false).is_none());
+    assert!(local_cache.get_for_mode(&sem_key, &eng1, true).is_some());
+    assert!(local_cache.get_for_mode(&sem_key, &eng2, false).is_some());
+
+    // Promoting `eng1` to Tier-1 supersedes `eng1`'s Tier-0 entry cleanly (no duplicate bytes!).
+    local_cache.insert(
+        sem_key,
+        CachedJitModule {
+            module: mod1_t1,
+            import_layout: JitImportLayout::NONE,
+            native_bytes: 1536,
+            tier: JitTier::Tier1,
+            raw_wasm_hash: [0x11; 32],
+        },
+    );
+    assert_eq!(local_cache.map.len(), 2);
+    assert_eq!(local_cache.total_native_bytes, 2048 + 1536);
+    assert_eq!(
+        local_cache.get_for_mode(&sem_key, &eng1, false).unwrap().tier,
+        JitTier::Tier1
+    );
+    assert_eq!(
+        local_cache.get_for_mode(&sem_key, &eng2, false).unwrap().tier,
+        JitTier::Tier1
+    );
 }
