@@ -124,6 +124,8 @@ mod wasm_os_main {
 
     struct ParsedCli {
         input: Option<PathBuf>,
+        bundle: Option<PathBuf>,
+        expected_bundle_sha256: Option<String>,
         output: Option<PathBuf>,
         measure_deserialize: Option<PathBuf>,
         expected_compat_tag: Option<String>,
@@ -132,6 +134,8 @@ mod wasm_os_main {
 
     fn parse_cli() -> Result<ParsedCli> {
         let mut input = None;
+        let mut bundle = None;
+        let mut expected_bundle_sha256 = None;
         let mut output = None;
         let mut measure_deserialize = None;
         let mut expected_compat_tag = None;
@@ -153,6 +157,20 @@ mod wasm_os_main {
                         .next()
                         .ok_or_else(|| format_err!("missing value for {s}"))?;
                     input = Some(PathBuf::from(val));
+                }
+                "--bundle" => {
+                    let val = args
+                        .next()
+                        .ok_or_else(|| format_err!("missing value for {s}"))?;
+                    bundle = Some(PathBuf::from(val));
+                }
+                "--expected-bundle-sha256" => {
+                    let val = args
+                        .next()
+                        .ok_or_else(|| format_err!("missing value for {s}"))?
+                        .into_string()
+                        .map_err(|_| format_err!("non-UTF-8 value for {s}"))?;
+                    expected_bundle_sha256 = Some(val);
                 }
                 "--output" | "-o" => {
                     let val = args
@@ -219,7 +237,8 @@ mod wasm_os_main {
                 }
                 "--help" | "-h" => {
                     println!(
-                        "Usage: nanocell_cwasm_precompile --input <FILE.wasm> --output <FILE.cwasm> \
+                        "Usage: nanocell_cwasm_precompile (--input <FILE.wasm> | --bundle <BUNDLE.wasm>) \
+                         --output <FILE.cwasm> [--expected-bundle-sha256 <HEX>] \
                          [--expected-compat-tag <HEX>] [--parallel|--sequential] \
                          [--inlining yes|no] \
                          [--opt-level speed|speed-and-size|none] \
@@ -234,6 +253,8 @@ mod wasm_os_main {
 
         Ok(ParsedCli {
             input,
+            bundle,
+            expected_bundle_sha256,
             output,
             measure_deserialize,
             expected_compat_tag,
@@ -466,7 +487,7 @@ mod wasm_os_main {
                     std::env::consts::OS,
                     actual_tag
                 );
-                if cli.input.is_none() && cli.output.is_none() {
+                if cli.input.is_none() && cli.bundle.is_none() && cli.output.is_none() {
                     return Ok(());
                 }
             }
@@ -505,29 +526,50 @@ mod wasm_os_main {
             }
         }
 
-        let input = cli
-            .input
-            .ok_or_else(|| format_err!("--input <FILE.wasm> is required"))?;
         let output = cli
             .output
             .ok_or_else(|| format_err!("--output <FILE.cwasm> is required"))?;
 
-        let meta = fs::metadata(&input)?;
-        if !meta.is_file() {
-            bail!("input path {} is not a regular file", input.display());
-        }
-        if meta.len() > MAX_INPUT_WASM_BYTES {
-            bail!(
-                "input wasm {} ({} bytes) exceeds maximum size ({MAX_INPUT_WASM_BYTES} bytes)",
-                input.display(),
-                meta.len()
-            );
-        }
+        let wasm_bytes = match (cli.bundle.as_deref(), cli.input.as_deref()) {
+            (Some(bundle_path), None) => {
+                let meta = fs::metadata(bundle_path)?;
+                if !meta.is_file() {
+                    bail!("bundle path {} is not a regular file", bundle_path.display());
+                }
+                if meta.len() > MAX_INPUT_WASM_BYTES {
+                    bail!(
+                        "bundle wasm {} ({} bytes) exceeds maximum size ({MAX_INPUT_WASM_BYTES} bytes)",
+                        bundle_path.display(),
+                        meta.len()
+                    );
+                }
+                nanocell_os::wasm_os::prepare_smp_kernel_wasm_from_bundle(
+                    bundle_path,
+                    cli.expected_bundle_sha256.as_deref(),
+                )?
+            }
+            (None, Some(input)) => {
+                let meta = fs::metadata(input)?;
+                if !meta.is_file() {
+                    bail!("input path {} is not a regular file", input.display());
+                }
+                if meta.len() > MAX_INPUT_WASM_BYTES {
+                    bail!(
+                        "input wasm {} ({} bytes) exceeds maximum size ({MAX_INPUT_WASM_BYTES} bytes)",
+                        input.display(),
+                        meta.len()
+                    );
+                }
+                fs::read(input)?
+            }
+            (Some(_), Some(_)) => bail!("--input and --bundle are mutually exclusive"),
+            (None, None) => bail!("--input <FILE.wasm> or --bundle <BUNDLE.wasm> is required"),
+        };
 
         let engine = build_compile_engine(cli.opts, resolved_inlining, resolved_multi_memory)?;
         let cwasm = {
-            let wasm_bytes = fs::read(&input)?;
-            engine.precompile_module(&wasm_bytes)?
+            let bytes = wasm_bytes;
+            engine.precompile_module(&bytes)?
         };
 
         write_atomic_private(&output, &cwasm, true)?;

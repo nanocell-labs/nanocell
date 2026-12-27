@@ -909,6 +909,140 @@ pub(crate) fn prepare_artifacts(req: &ArtifactRequest<'_>) -> Result<ResolvedArt
     Ok(resolved)
 }
 
+/// Temporary read-only buffer for reading `unkernel.wasm` into anonymous pages on Unix so
+/// `Drop` calls `munmap` directly instead of leaving a 12+ MiB empty span in Darwin `xzone_malloc`
+/// or glibc `ptmalloc2` arenas after cold AOT compilation.
+struct TempBundleBuffer {
+    #[cfg(unix)]
+    ptr: *mut core::ffi::c_void,
+    #[cfg(unix)]
+    cap: usize,
+    #[cfg(unix)]
+    len: usize,
+    #[cfg(not(unix))]
+    buf: Vec<u8>,
+}
+
+impl TempBundleBuffer {
+    fn read_from_file(path: &Path, max_bytes: u64) -> Result<Self> {
+        let mut f = File::open(path)?;
+        let meta = f.metadata()?;
+        if meta.len() > max_bytes {
+            bail!("unkernel.wasm exceeds maximum size ({max_bytes} bytes)");
+        }
+        #[cfg(unix)]
+        {
+            let file_len = usize::try_from(meta.len())?;
+            if file_len == 0 {
+                return Ok(Self {
+                    ptr: core::ptr::null_mut(),
+                    cap: 0,
+                    len: 0,
+                });
+            }
+            // SAFETY: Anonymous private read-write mapping of `file_len` bytes; checked against
+            // `MAP_FAILED` and released unconditionally via `munmap` in `Drop`.
+            let ptr = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    file_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if ptr != libc::MAP_FAILED {
+                let mut guard = Self {
+                    ptr,
+                    cap: file_len,
+                    len: 0,
+                };
+                // SAFETY: `ptr` is valid, uniquely owned, and writable for `file_len` bytes.
+                let slice = unsafe { core::slice::from_raw_parts_mut(ptr.cast::<u8>(), file_len) };
+                let mut filled = 0usize;
+                while filled < file_len {
+                    let n = f.read(&mut slice[filled..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                // Check for trailing bytes if the file grew past `max_bytes`.
+                let mut extra = [0u8; 1];
+                if f.read(&mut extra)? > 0 && (filled as u64) >= max_bytes {
+                    bail!("unkernel.wasm exceeds maximum size ({max_bytes} bytes)");
+                }
+                guard.len = filled;
+                return Ok(guard);
+            }
+            bail!("failed to map anonymous buffer for {}", path.display());
+        }
+        #[cfg(not(unix))]
+        {
+            let mut buf = Vec::new();
+            f.take(max_bytes + 1).read_to_end(&mut buf)?;
+            if buf.len() as u64 > max_bytes {
+                bail!("unkernel.wasm exceeds maximum size ({max_bytes} bytes)");
+            }
+            Ok(Self { buf })
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        #[cfg(unix)]
+        {
+            if self.len == 0 {
+                &[]
+            } else {
+                // SAFETY: `ptr` was mapped for `cap >= len` bytes and initialized up to `len`.
+                unsafe { core::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            &self.buf
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TempBundleBuffer {
+    fn drop(&mut self) {
+        if self.cap > 0 && !self.ptr.is_null() {
+            // SAFETY: `ptr` and `cap` came directly from `libc::mmap` in `read_from_file`.
+            unsafe {
+                let _ = libc::munmap(self.ptr, self.cap);
+            }
+        }
+    }
+}
+
+/// Unpack and patch an `unkernel.wasm` bundle into the final SMP-interruptible kernel Wasm
+/// module ready for Wasmtime AOT precompilation.
+///
+/// Exposed `#[doc(hidden)]` for the isolated `nanocell_cwasm_precompile --bundle` helper so
+/// kwpatch/wasm-encoder temporary allocations stay inside the short-lived child process.
+#[doc(hidden)]
+pub fn prepare_smp_kernel_wasm_from_bundle(
+    bundle_file: &Path,
+    expected_bundle_sha: Option<&str>,
+) -> Result<Vec<u8>> {
+    let bundle_bytes = TempBundleBuffer::read_from_file(bundle_file, MAX_BUNDLE_BYTES)?;
+    if let Some(pin) = expected_bundle_sha {
+        let bundle_sha = sha256_hex(bundle_bytes.as_slice());
+        if !bundle_sha.eq_ignore_ascii_case(pin) {
+            bail!("unkernel.wasm SHA-256 mismatch (got {bundle_sha}, expected {pin})");
+        }
+    }
+    let parts = BundleParts::parse(bundle_bytes.as_slice())?;
+    let smp = parts.smp_kernel()?;
+    drop(bundle_bytes);
+    let with_globals = ensure_mutable_globals_exported(&smp)?;
+    drop(smp);
+    interruptible_kernel(&with_globals)
+}
+
 fn load_bundle_and_compile(
     engine: &Engine,
     ver_dir: &Path,
@@ -917,14 +1051,8 @@ fn load_bundle_and_compile(
     compat_tag: &str,
     p9_mount_opts: &str,
 ) -> Result<CompiledBundleArtifacts> {
-    let mut bundle_bytes = Vec::new();
-    File::open(bundle_file)?
-        .take(MAX_BUNDLE_BYTES + 1)
-        .read_to_end(&mut bundle_bytes)?;
-    if bundle_bytes.len() as u64 > MAX_BUNDLE_BYTES {
-        bail!("unkernel.wasm exceeds maximum size ({MAX_BUNDLE_BYTES} bytes)");
-    }
-    let bundle_sha = sha256_hex(&bundle_bytes);
+    let bundle_bytes = TempBundleBuffer::read_from_file(bundle_file, MAX_BUNDLE_BYTES)?;
+    let bundle_sha = sha256_hex(bundle_bytes.as_slice());
     if let Some(pin) = expected_bundle_sha
         && bundle_sha != pin
     {
@@ -932,27 +1060,35 @@ fn load_bundle_and_compile(
     }
     write_verified_sha256(ver_dir, bundle_file, &bundle_sha);
 
-    let parts = BundleParts::parse(&bundle_bytes)?;
-    let short_sha = &bundle_sha[..bundle_sha.len().min(16)];
+    let (patched_initrd, datadisk, cmdline, short_sha) = {
+        let parts = BundleParts::parse(bundle_bytes.as_slice())?;
+        let short_sha = bundle_sha[..bundle_sha.len().min(16)].to_owned();
+        let raw_meta_path = ver_dir.join(format!("unkernel-meta-{short_sha}.bin"));
+        if !verify_private_regular_file(&raw_meta_path).unwrap_or(false) {
+            let _ = store_bundle_meta(&raw_meta_path, parts.cmdline, parts.initrd, parts.datadisk);
+        }
+        let patched_initrd = match patch_initrd_kwbox_9p_opts(parts.initrd, p9_mount_opts) {
+            Some(patched) => Arc::new(patched),
+            None => Arc::new(parts.initrd.to_vec()),
+        };
+        let patched_meta_path = patched_bundle_meta_path(ver_dir, &short_sha, p9_mount_opts);
+        let _ = store_bundle_meta(
+            &patched_meta_path,
+            parts.cmdline,
+            &patched_initrd,
+            parts.datadisk,
+        );
+        let datadisk = Arc::new(parts.datadisk.to_vec());
+        let cmdline = parts.cmdline.to_owned();
+        (patched_initrd, datadisk, cmdline, short_sha)
+    };
+    // Release the anonymous bundle mapping before AOT compilation so cold compiles never carry
+    // the raw bundle pages in peak RSS or pin malloc arenas.
+    drop(bundle_bytes);
+
     let cwasm_path = ver_dir.join(format!(
         "unkernel-smp-{short_sha}-{compat_tag}-mg1-wait2.cwasm"
     ));
-    let raw_meta_path = ver_dir.join(format!("unkernel-meta-{short_sha}.bin"));
-    if !verify_private_regular_file(&raw_meta_path).unwrap_or(false) {
-        let _ = store_bundle_meta(&raw_meta_path, parts.cmdline, parts.initrd, parts.datadisk);
-    }
-    let patched_initrd = match patch_initrd_kwbox_9p_opts(parts.initrd, p9_mount_opts) {
-        Some(patched) => Arc::new(patched),
-        None => Arc::new(parts.initrd.to_vec()),
-    };
-    let patched_meta_path = patched_bundle_meta_path(ver_dir, short_sha, p9_mount_opts);
-    let _ = store_bundle_meta(
-        &patched_meta_path,
-        parts.cmdline,
-        &patched_initrd,
-        parts.datadisk,
-    );
-
     let bundle_stem = bundle_file.file_stem().and_then(|s| s.to_str());
     let prebuilt_ctx = PrebuiltCwasmContext {
         bundle_dir: bundle_file.parent(),
@@ -963,19 +1099,15 @@ fn load_bundle_and_compile(
         prebuilt_dir_override: None,
         expected_cwasm_sha256: None,
     };
-    let datadisk = Arc::new(parts.datadisk.to_vec());
-    let cmdline = parts.cmdline.to_owned();
-    let module = load_or_compile_cwasm(
+    let module = load_or_compile_cwasm_with_bundle(
         engine,
         &cwasm_path,
         Some(&prebuilt_ctx),
+        Some((bundle_file, bundle_sha.as_str())),
         &CwasmCompileOptions::from_env(),
-        || {
-            let smp = parts.smp_kernel()?;
-            let with_globals = ensure_mutable_globals_exported(&smp)?;
-            interruptible_kernel(&with_globals)
-        },
+        || prepare_smp_kernel_wasm_from_bundle(bundle_file, Some(&bundle_sha)),
     )?;
+    reclaim_host_allocator_arenas();
 
     Ok(CompiledBundleArtifacts {
         module,
@@ -1932,7 +2064,8 @@ pub use stack_creator::{
 #[allow(unused_imports)]
 pub(crate) use cwasm_cache::{
     apply_pooling_allocation_config, build_pooling_allocation_config, guest_jit_aot_config,
-    guest_jit_aot_engine, pooling_async_stack_size, trim_process_memory_after_aot,
+    guest_jit_aot_engine, pooling_async_stack_size, reclaim_host_allocator_arenas,
+    trim_process_memory_after_aot,
 };
 #[allow(unused_imports)]
 use cwasm_cache::*;

@@ -18,6 +18,8 @@ pub(crate) mod artifacts;
 pub use crate::wasm_os::artifacts::{
     ENV_KERNEL_VARIANT, ENV_LAZY_EROFS, KernelVariant, lazy_erofs_enabled_from_env,
 };
+#[doc(hidden)]
+pub use crate::wasm_os::artifacts::prepare_smp_kernel_wasm_from_bundle;
 pub(crate) mod asid_cache;
 pub(crate) mod cmd_bridge;
 #[allow(dead_code)]

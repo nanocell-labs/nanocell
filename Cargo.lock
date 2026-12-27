@@ -1796,6 +1796,7 @@ dependencies = [
  "lz4_flex",
  "nanocell-engine",
  "nanocell-vfs",
+ "rayon",
  "ring",
  "rusqlite",
  "serde",

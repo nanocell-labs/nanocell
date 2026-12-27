@@ -18,6 +18,7 @@ wasm-os = [
     "dep:http-body-util",
     "dep:hyper",
     "dep:lz4_flex",
+    "dep:rayon",
     "dep:ring",
     "dep:rusqlite",
     "dep:serde_json",
@@ -56,6 +57,7 @@ http = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", features = ["client", "http1"], optional = true }
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "frame"], optional = true }
+rayon = { version = "1", optional = true }
 ring = { version = "0.17", optional = true }
 rusqlite = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

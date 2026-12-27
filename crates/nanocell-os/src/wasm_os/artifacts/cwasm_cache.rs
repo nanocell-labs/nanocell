@@ -15,6 +15,22 @@ pub(super) enum AotCompileMode {
     UltraLowMem,
 }
 
+/// Environment variable disabling out-of-process `nanocell_cwasm_precompile` and forcing
+/// in-process Cranelift compilation (alias of [`ENV_INPROC_PRECOMPILE`]).
+pub(super) const ENV_AOT_INPROC: &str = "NANOCELL_OS_AOT_INPROC";
+
+/// Legacy environment variable disabling out-of-process `nanocell_cwasm_precompile` and allowing
+/// in-process Cranelift fallback even under `Tiny256` / `Tight512` RAM.
+pub(super) const ENV_INPROC_PRECOMPILE: &str = "NANOCELL_OS_INPROC_PRECOMPILE";
+
+/// Maximum Rayon worker threads used during in-process cold `.cwasm` compilation on high-RAM
+/// hosts (`> 4 GiB`), preventing 10–16 concurrent Cranelift arenas from permanently inflating RSS.
+pub(super) const INPROC_AOT_MAX_RAYON_THREADS: usize = 4;
+
+/// Maximum Rayon worker threads used during in-process cold `.cwasm` compilation on moderate-RAM
+/// hosts (`<= 4 GiB`).
+pub(super) const INPROC_AOT_MODERATE_RAM_RAYON_THREADS: usize = 2;
+
 #[derive(Debug, Clone)]
 pub(super) struct CwasmCompileOptions {
     pub(super) mode: AotCompileMode,
@@ -22,24 +38,27 @@ pub(super) struct CwasmCompileOptions {
     pub(super) helper_bin: Option<PathBuf>,
     pub(super) avail_mem_bytes: Option<u64>,
     /// Explicitly allow in-process Cranelift fallback even under `Tiny256` / `Tight512` RAM
-    /// (disabled by default; opted in only via `NANOCELL_OS_INPROC_PRECOMPILE=1`).
+    /// (disabled by default; opted in only via `NANOCELL_OS_AOT_INPROC=1` or
+    /// `NANOCELL_OS_INPROC_PRECOMPILE=1`).
     pub(super) allow_inproc_under_tight_ram: bool,
 }
 
 impl CwasmCompileOptions {
-    pub(super) fn from_env() -> Self {
-        let avail_mem_bytes = detect_available_host_memory_bytes();
-        let low_mem_env = std::env::var("NANOCELL_OS_LOW_MEM_AOT").ok();
-        let opt_level_env = std::env::var("NANOCELL_OS_KERNEL_OPT_LEVEL").ok();
-        let mode = select_aot_compile_mode(low_mem_env.as_deref(), avail_mem_bytes);
-        let kernel_opt_level =
-            select_kernel_opt_level(opt_level_env.as_deref(), mode, avail_mem_bytes);
-        let inproc_explicit =
-            is_env_truthy(std::env::var("NANOCELL_OS_INPROC_PRECOMPILE").ok().as_deref());
+    pub(super) fn from_parts(
+        avail_mem_bytes: Option<u64>,
+        low_mem_env: Option<&str>,
+        opt_level_env: Option<&str>,
+        aot_inproc_env: Option<&str>,
+        inproc_precompile_env: Option<&str>,
+        discovered_helper: Option<PathBuf>,
+    ) -> Self {
+        let mode = select_aot_compile_mode(low_mem_env, avail_mem_bytes);
+        let kernel_opt_level = select_kernel_opt_level(opt_level_env, mode, avail_mem_bytes);
+        let inproc_explicit = is_inproc_aot_override(aot_inproc_env, inproc_precompile_env);
         let helper_bin = if inproc_explicit {
             None
         } else {
-            find_cwasm_precompile_binary()
+            discovered_helper
         };
         Self {
             mode,
@@ -48,6 +67,28 @@ impl CwasmCompileOptions {
             avail_mem_bytes,
             allow_inproc_under_tight_ram: inproc_explicit,
         }
+    }
+
+    pub(super) fn from_env() -> Self {
+        let avail_mem_bytes = detect_available_host_memory_bytes();
+        let low_mem_env = std::env::var("NANOCELL_OS_LOW_MEM_AOT").ok();
+        let opt_level_env = std::env::var("NANOCELL_OS_KERNEL_OPT_LEVEL").ok();
+        let aot_inproc_env = std::env::var(ENV_AOT_INPROC).ok();
+        let inproc_precompile_env = std::env::var(ENV_INPROC_PRECOMPILE).ok();
+        let discovered_helper =
+            if is_inproc_aot_override(aot_inproc_env.as_deref(), inproc_precompile_env.as_deref()) {
+                None
+            } else {
+                find_cwasm_precompile_binary()
+            };
+        Self::from_parts(
+            avail_mem_bytes,
+            low_mem_env.as_deref(),
+            opt_level_env.as_deref(),
+            aot_inproc_env.as_deref(),
+            inproc_precompile_env.as_deref(),
+            discovered_helper,
+        )
     }
 
     pub(super) fn is_tight_ram(&self) -> bool {
@@ -209,8 +250,62 @@ pub(super) fn is_env_truthy(raw: Option<&str>) -> bool {
     })
 }
 
+pub(super) fn is_inproc_aot_override(
+    aot_inproc_env: Option<&str>,
+    inproc_precompile_env: Option<&str>,
+) -> bool {
+    is_env_truthy(aot_inproc_env) || is_env_truthy(inproc_precompile_env)
+}
+
+pub(super) fn select_inproc_rayon_threads(
+    avail_mem_bytes: Option<u64>,
+    rayon_env: Option<&str>,
+    host_cpus: usize,
+) -> usize {
+    let cpus = host_cpus.max(1);
+    if let Some(raw) = rayon_env
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+        && parsed >= 1
+    {
+        return parsed.min(cpus);
+    }
+    let cap = if avail_mem_bytes.is_some_and(|b| b <= MODERATE_RAM_RAYON_CAP_BYTES) {
+        INPROC_AOT_MODERATE_RAM_RAYON_THREADS
+    } else {
+        INPROC_AOT_MAX_RAYON_THREADS
+    };
+    cpus.clamp(1, cap)
+}
+
+pub(super) fn find_cwasm_precompile_binary_from_exe(current_exe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(exe) = current_exe
+        && let Some(exe_dir) = exe.parent()
+    {
+        let sibling = exe_dir.join(PRECOMPILE_HELPER_BIN_NAME);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+        // Cargo unit/integration tests live under `target/<profile>/deps/` and Cargo examples
+        // (e.g. `os_e2e_bench`) live under `target/<profile>/examples/`.
+        if matches!(
+            exe_dir.file_name().and_then(|n| n.to_str()),
+            Some("deps" | "examples")
+        ) && let Some(profile_dir) = exe_dir.parent()
+        {
+            let parent_bin = profile_dir.join(PRECOMPILE_HELPER_BIN_NAME);
+            if parent_bin.is_file() {
+                return Some(parent_bin);
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn find_cwasm_precompile_binary() -> Option<PathBuf> {
-    if is_env_truthy(std::env::var("NANOCELL_OS_INPROC_PRECOMPILE").ok().as_deref()) {
+    if is_inproc_aot_override(
+        std::env::var(ENV_AOT_INPROC).ok().as_deref(),
+        std::env::var(ENV_INPROC_PRECOMPILE).ok().as_deref(),
+    ) {
         return None;
     }
     if let Ok(explicit) = std::env::var("NANOCELL_OS_PRECOMPILE_BIN") {
@@ -220,22 +315,8 @@ pub(super) fn find_cwasm_precompile_binary() -> Option<PathBuf> {
             return p.is_file().then_some(p);
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
-    {
-        let sibling = exe_dir.join(PRECOMPILE_HELPER_BIN_NAME);
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-        // Cargo unit/integration test executables live under `target/<profile>/deps/`.
-        if exe_dir.file_name().and_then(|n| n.to_str()) == Some("deps")
-            && let Some(profile_dir) = exe_dir.parent()
-        {
-            let parent_bin = profile_dir.join(PRECOMPILE_HELPER_BIN_NAME);
-            if parent_bin.is_file() {
-                return Some(parent_bin);
-            }
-        }
+    if let Some(found) = find_cwasm_precompile_binary_from_exe(std::env::current_exe().ok().as_deref()) {
+        return Some(found);
     }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
@@ -248,16 +329,16 @@ pub(super) fn find_cwasm_precompile_binary() -> Option<PathBuf> {
     None
 }
 
-/// Best-effort host allocator memory trim after an in-process Cranelift AOT compile so transient
-/// compiler arenas are released back to the OS instead of staying pinned in `phys_footprint` / RSS.
-pub(crate) fn trim_process_memory_after_aot() {
+/// Best-effort OS allocator arena reclamation after a cold `.cwasm` AOT compilation so freed
+/// transient Cranelift/bundle buffers are returned to the OS instead of remaining pinned in RSS.
+pub(crate) fn reclaim_host_allocator_arenas() {
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {
             fn malloc_zone_pressure_relief(zone: *mut core::ffi::c_void, goal: usize) -> usize;
         }
         // SAFETY: Passing NULL requests pressure relief across all registered Darwin malloc zones
-        // with goal 0 ("release as much free memory as possible"). Thread-safe libmalloc API.
+        // with goal 0 ("release as much free memory as possible"). Safe, public `malloc/malloc.h` API.
         unsafe {
             let _ = malloc_zone_pressure_relief(core::ptr::null_mut(), 0);
         }
@@ -272,6 +353,11 @@ pub(crate) fn trim_process_memory_after_aot() {
             let _ = malloc_trim(0);
         }
     }
+}
+
+/// Backwards-compatible alias for [`reclaim_host_allocator_arenas`].
+pub(crate) fn trim_process_memory_after_aot() {
+    reclaim_host_allocator_arenas();
 }
 
 pub(super) fn parse_sha256_sidecar_text(raw: &str) -> Option<String> {
@@ -564,22 +650,8 @@ pub(super) fn try_install_prebuilt_cwasm(
     None
 }
 
-pub(super) fn try_precompile_cwasm_in_subprocess(
-    engine: &Engine,
-    helper_bin: &Path,
-    wasm_path: &Path,
-    cache_path: &Path,
-    opts: &CwasmCompileOptions,
-) -> Option<Module> {
-    let compat_tag = engine_compat_tag(engine);
+fn configure_precompile_subprocess_mode_args(cmd: &mut Command, opts: &CwasmCompileOptions) {
     let opt_arg = opt_level_cli_arg(opts.kernel_opt_level);
-    let mut cmd = Command::new(helper_bin);
-    cmd.arg("--input")
-        .arg(wasm_path)
-        .arg("--output")
-        .arg(cache_path)
-        .arg("--expected-compat-tag")
-        .arg(&compat_tag);
     match opts.mode {
         AotCompileMode::Parallel => {
             cmd.arg("--parallel")
@@ -615,6 +687,51 @@ pub(super) fn try_precompile_cwasm_in_subprocess(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+}
+
+pub(super) fn try_precompile_bundle_in_subprocess(
+    engine: &Engine,
+    helper_bin: &Path,
+    bundle_path: &Path,
+    expected_bundle_sha: &str,
+    cache_path: &Path,
+    opts: &CwasmCompileOptions,
+) -> Option<Module> {
+    let compat_tag = engine_compat_tag(engine);
+    let mut cmd = Command::new(helper_bin);
+    cmd.arg("--bundle")
+        .arg(bundle_path)
+        .arg("--expected-bundle-sha256")
+        .arg(expected_bundle_sha)
+        .arg("--output")
+        .arg(cache_path)
+        .arg("--expected-compat-tag")
+        .arg(&compat_tag);
+    configure_precompile_subprocess_mode_args(&mut cmd, opts);
+
+    let status = cmd.status().ok()?;
+    if !status.success() {
+        return None;
+    }
+    try_load_cwasm(engine, cache_path)
+}
+
+pub(super) fn try_precompile_cwasm_in_subprocess(
+    engine: &Engine,
+    helper_bin: &Path,
+    wasm_path: &Path,
+    cache_path: &Path,
+    opts: &CwasmCompileOptions,
+) -> Option<Module> {
+    let compat_tag = engine_compat_tag(engine);
+    let mut cmd = Command::new(helper_bin);
+    cmd.arg("--input")
+        .arg(wasm_path)
+        .arg("--output")
+        .arg(cache_path)
+        .arg("--expected-compat-tag")
+        .arg(&compat_tag);
+    configure_precompile_subprocess_mode_args(&mut cmd, opts);
 
     let status = cmd.status().ok()?;
     if !status.success() {
@@ -624,10 +741,13 @@ pub(super) fn try_precompile_cwasm_in_subprocess(
 }
 
 pub(super) fn build_inproc_compile_engine(
-    engine: &Engine,
+    _engine: &Engine,
     mode: AotCompileMode,
     opt_level: OptLevel,
 ) -> Result<Engine> {
+    // Always construct a dedicated short-lived compiler `Engine` (never cloning `shared_engine()`)
+    // so Cranelift's internal `Compiler::contexts` high-water-mark buffers are dropped immediately
+    // after cold AOT compilation instead of lingering forever inside `shared_engine()`.
     match mode {
         AotCompileMode::Parallel => {
             if opt_level == OptLevel::Speed {
@@ -640,14 +760,10 @@ pub(super) fn build_inproc_compile_engine(
             }
         }
         AotCompileMode::Sequential => {
-            if opt_level == OptLevel::Speed {
-                Ok(engine.clone())
-            } else {
-                let mut cfg = crate::wasm_os::vm::base_vm_config();
-                cfg.parallel_compilation(false);
-                cfg.cranelift_opt_level(opt_level);
-                Engine::new(&cfg)
-            }
+            let mut cfg = crate::wasm_os::vm::base_vm_config();
+            cfg.parallel_compilation(false);
+            cfg.cranelift_opt_level(opt_level);
+            Engine::new(&cfg)
         }
         AotCompileMode::UltraLowMem => {
             let mut cfg = crate::wasm_os::vm::base_vm_config();
@@ -660,10 +776,22 @@ pub(super) fn build_inproc_compile_engine(
     }
 }
 
+#[cfg(test)]
 pub(super) fn load_or_compile_cwasm(
     engine: &Engine,
     cache_path: &Path,
     prebuilt: Option<&PrebuiltCwasmContext<'_>>,
+    opts: &CwasmCompileOptions,
+    prepare_wasm: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Module> {
+    load_or_compile_cwasm_with_bundle(engine, cache_path, prebuilt, None, opts, prepare_wasm)
+}
+
+pub(super) fn load_or_compile_cwasm_with_bundle(
+    engine: &Engine,
+    cache_path: &Path,
+    prebuilt: Option<&PrebuiltCwasmContext<'_>>,
+    bundle_source: Option<(&Path, &str)>,
     opts: &CwasmCompileOptions,
     prepare_wasm: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<Module> {
@@ -687,15 +815,33 @@ pub(super) fn load_or_compile_cwasm(
             "refusing in-process Cranelift compilation under tight RAM ({mib} MiB container): \
              in-process compilation retains ~350 MiB heap and risks OOM; provide prebuilt \
              `unkernel.{arch}.cwasm`, ensure `{PRECOMPILE_HELPER_BIN_NAME}` is installed, or set \
-             NANOCELL_OS_INPROC_PRECOMPILE=1 to override",
+             {ENV_AOT_INPROC}=1 ({ENV_INPROC_PRECOMPILE}=1) to override",
             arch = std::env::consts::ARCH
         );
     }
 
+    // Best cold-compile path: pass the raw `unkernel.wasm` bundle directly to the short-lived
+    // `nanocell_cwasm_precompile --bundle` subprocess so both kwpatch/wasm-encoder AND Cranelift
+    // transient allocations stay 100% outside the parent process.
+    if let (Some(helper_bin), Some((bundle_path, bundle_sha))) =
+        (opts.helper_bin.as_deref(), bundle_source)
+        && let Some(module) = try_precompile_bundle_in_subprocess(
+            engine,
+            helper_bin,
+            bundle_path,
+            bundle_sha,
+            cache_path,
+            opts,
+        )
+    {
+        return Ok(module);
+    }
+
     let wasm_bytes = prepare_wasm()?;
 
-    // Preferred cold-compile path: spawn short-lived `nanocell_cwasm_precompile` so child exit
-    // immediately returns 100% of Cranelift's transient arenas to the OS.
+    // Preferred cold-compile path for raw Wasm modules (or older helper binaries without
+    // `--bundle`): spawn short-lived `nanocell_cwasm_precompile --input` so child exit immediately
+    // returns 100% of Cranelift's transient arenas to the OS.
     if let Some(ref helper_bin) = opts.helper_bin {
         let input_guard = TempFileGuard(make_private_temp_path(cache_path, "wasm-in"));
         if write_atomic(&input_guard.0, &wasm_bytes, true).is_ok() {
@@ -714,7 +860,7 @@ pub(super) fn load_or_compile_cwasm(
                 let mib = opts.avail_mem_bytes.unwrap_or(0) >> 20;
                 bail!(
                     "isolated subprocess precompiler `{}` failed under tight RAM ({mib} MiB container); \
-                     refusing unsafe in-process Cranelift fallback (set NANOCELL_OS_INPROC_PRECOMPILE=1 to override)",
+                     refusing unsafe in-process Cranelift fallback (set {ENV_AOT_INPROC}=1 or {ENV_INPROC_PRECOMPILE}=1 to override)",
                     helper_bin.display()
                 );
             }
@@ -725,6 +871,7 @@ pub(super) fn load_or_compile_cwasm(
                 cache_path,
                 opts.mode,
                 opts.kernel_opt_level,
+                opts.avail_mem_bytes,
                 fallback_wasm,
             );
         }
@@ -742,6 +889,7 @@ pub(super) fn load_or_compile_cwasm(
         cache_path,
         opts.mode,
         opts.kernel_opt_level,
+        opts.avail_mem_bytes,
         wasm_bytes,
     )
 }
@@ -751,12 +899,40 @@ pub(super) fn compile_cwasm_in_process(
     cache_path: &Path,
     mode: AotCompileMode,
     opt_level: OptLevel,
+    avail_mem_bytes: Option<u64>,
     wasm_bytes: Vec<u8>,
 ) -> Result<Module> {
     let serialized = {
         let compiler_engine = build_inproc_compile_engine(engine, mode, opt_level)?;
-        let out = compiler_engine.precompile_module(&wasm_bytes)?;
+        let out = if mode == AotCompileMode::Parallel {
+            let host_cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            let rayon_env = std::env::var("RAYON_NUM_THREADS").ok();
+            let threads =
+                select_inproc_rayon_threads(avail_mem_bytes, rayon_env.as_deref(), host_cpus);
+            // Run Wasmtime's parallel Cranelift compilation inside a dedicated, short-lived,
+            // bounded Rayon pool (<= 4 threads by default, <= 2 on <= 4 GiB hosts) so we:
+            // 1. Avoid 10-16 concurrent Cranelift arena spikes on large multi-core hosts.
+            // 2. Drop/join worker threads right after compilation instead of spawning a
+            //    permanent global Rayon pool inside embedders (N-API / FFI / tests).
+            if threads > 1
+                && let Ok(pool) = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .thread_name(|i| format!("nanocell-aot-{i}"))
+                    .build()
+            {
+                let compiled = pool.install(|| compiler_engine.precompile_module(&wasm_bytes));
+                drop(pool);
+                compiled?
+            } else {
+                compiler_engine.precompile_module(&wasm_bytes)?
+            }
+        } else {
+            compiler_engine.precompile_module(&wasm_bytes)?
+        };
         drop(wasm_bytes);
+        drop(compiler_engine);
         out
     };
     let write_ok = write_atomic_cwasm(cache_path, &serialized).is_ok();
@@ -764,7 +940,7 @@ pub(super) fn compile_cwasm_in_process(
         // Release the serialized buffer and ask the host allocator to return Cranelift's transient
         // arenas to the OS before mmapping the persisted `.cwasm`.
         drop(serialized);
-        trim_process_memory_after_aot();
+        reclaim_host_allocator_arenas();
         // SAFETY: `cache_path` was just atomically written inside our 0700 private cache dir
         // from a compatible Wasmtime 52 `Engine::precompile_module(...)`.
         if let Ok(module) = unsafe { Module::deserialize_file(engine, cache_path) } {
@@ -778,7 +954,7 @@ pub(super) fn compile_cwasm_in_process(
     // SAFETY: `serialized` was just produced by a compatible Wasmtime 52 `Engine::precompile_module(...)`.
     let module = unsafe { Module::deserialize(engine, &serialized) };
     drop(serialized);
-    trim_process_memory_after_aot();
+    reclaim_host_allocator_arenas();
     module
 }
 
