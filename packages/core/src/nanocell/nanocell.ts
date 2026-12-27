@@ -157,19 +157,20 @@ function parseOsConfig(
   const factory = osCfg?.factory;
   const effectiveDistro =
     osCfg?.distro ?? process.env.NANOCELL_OS_DISTRO?.trim() ?? 'debian';
+  const envRootDir = process.env.NANOCELL_ROOT_DIR?.trim();
+  const envCacheDir = process.env.NANOCELL_CACHE_DIR?.trim();
   const defaultPersist =
-    explicitStoragePaths &&
+    (explicitStoragePaths || envRootDir) &&
     osCfg?.persist !== false &&
     typeof osCfg?.persist !== 'string' &&
     (effectiveDistro === 'debian' || effectiveDistro === 'alpine')
       ? path.join(getNanocellOsDataDir(explicitStoragePaths), `${effectiveDistro}-data.img`)
       : osCfg?.persist;
-  const envCacheDir = process.env.NANOCELL_CACHE_DIR?.trim();
   const defaultDistroCacheDir =
     osCfg?.distroCacheDir ??
     (explicitStoragePaths
       ? getNanocellOsImageCacheDir(explicitStoragePaths)
-      : envCacheDir
+      : envCacheDir || envRootDir
         ? getNanocellOsImageCacheDir()
         : undefined);
   const runtimeOpts: NanocellOsRuntimeOpts = {
