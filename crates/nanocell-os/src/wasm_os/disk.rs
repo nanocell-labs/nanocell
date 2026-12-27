@@ -100,6 +100,20 @@ pub(crate) trait BlockDevice: Send + Sync {
     fn discard(&self, off: u64, len: u64) -> io::Result<()>;
     fn write_zeroes(&self, off: u64, len: u64) -> io::Result<()>;
     fn close(&self);
+
+    /// Returns `true` when this read-only block device is backed by a local contiguous host file
+    /// eligible for zero-copy `vm.dax` `mmap(PROT_READ, MAP_SHARED)` attachment.
+    ///
+    /// Sparse/on-demand remote disks (`LazyRangeDisk`) and writable disks return `false`.
+    fn supports_dax_ro(&self) -> bool {
+        false
+    }
+
+    /// Return the shared read-only host backing [`File`] for zero-copy `vm.dax` attachment,
+    /// or `None` for writable, sparse/on-demand (`LazyRangeDisk`), empty, or unsupported disks.
+    fn dax_ro_backing_file(&self) -> Option<Arc<File>> {
+        None
+    }
 }
 
 pub(crate) fn file_read_exact_at(file: &File, dst: &mut [u8], off: u64) -> io::Result<()> {
@@ -723,6 +737,22 @@ impl BlockDevice for ReadOnlyFileDisk {
     }
 
     fn close(&self) {}
+
+    fn supports_dax_ro(&self) -> bool {
+        self.dax_ro_backing_file().is_some()
+    }
+
+    fn dax_ro_backing_file(&self) -> Option<Arc<File>> {
+        if self.size == 0 || !dax_ro::supports_zero_copy_dax() {
+            return None;
+        }
+        #[cfg(unix)]
+        self.mmap.as_ref()?;
+        if !dax_ro::DaxWindowManager::is_mappable_file(&self.file) {
+            return None;
+        }
+        Some(Arc::clone(&self.file))
+    }
 }
 
 // ==================== Legacy Raw Writable File Disk ====================
@@ -3701,11 +3731,49 @@ mod tests {
         assert!(vm1.write_zeroes(0, 4096).is_err());
         vm1.flush().unwrap();
 
-        // Empty 0-byte image opens cleanly without error.
+        // Empty 0-byte image opens cleanly without error and does NOT attach to DAX.
         let empty_path = dir.path().join("empty.erofs");
         File::create(&empty_path).unwrap();
         let empty_disk = ReadOnlyFileDisk::open_shared(&empty_path).unwrap();
         assert_eq!(empty_disk.size(), 0);
+        assert!(!empty_disk.supports_dax_ro());
+        assert!(empty_disk.dax_ro_backing_file().is_none());
+
+        // Non-empty local EROFS disk exposes the shared deduplicated backing File for vm.dax
+        // on zero-copy DAX platforms (and safely returns None on fallback platforms).
+        if dax_ro::supports_zero_copy_dax() {
+            assert!(vm1.supports_dax_ro());
+            let f1 = vm1.dax_ro_backing_file().expect("vm1 dax backing file");
+            let f2 = vm2.dax_ro_backing_file().expect("vm2 dax backing file");
+            assert!(Arc::ptr_eq(&f1, &f2));
+
+            let cfg = dax_ro::DaxConfig::new(slot_bytes * 2, slot_bytes).unwrap();
+            let dax_a = dax_ro::DaxWindowManager::new_owned(cfg).unwrap();
+            let dax_b = dax_ro::DaxWindowManager::new_owned(cfg).unwrap();
+            let fid_a = dax_a.register_file(f1).unwrap();
+            let fid_b = dax_b.register_file(f2).unwrap();
+            let pin_a = dax_a.map_and_pin(fid_a, 0, slot_bytes).unwrap();
+            let pin_b = dax_b.map_and_pin(fid_b, 0, slot_bytes).unwrap();
+            assert_eq!(pin_a.as_slice(), &image[..slot_bytes]);
+            assert_eq!(pin_b.as_slice(), &image[..slot_bytes]);
+        }
+
+        // LazyRangeDisk (sparse/on-demand HTTP EROFS) MUST NOT attach to DAX.
+        struct DummyFetcher;
+        impl super::super::lazy_erofs::ChunkFetcher for DummyFetcher {
+            fn fetch_range(&self, _off: u64, len: usize) -> io::Result<Vec<u8>> {
+                Ok(vec![0u8; len])
+            }
+        }
+        let lazy_cfg = super::super::lazy_erofs::LazyRangeDiskConfig::from_base_path(
+            dir.path().join("lazy"),
+            65_536,
+        );
+        let lazy_disk = open_lazy_erofs_disk(lazy_cfg, Arc::new(DummyFetcher)).unwrap();
+        assert!(lazy_disk.read_only());
+        assert!(!lazy_disk.supports_dax_ro());
+        assert!(lazy_disk.dax_ro_backing_file().is_none());
+        lazy_disk.close();
 
         vm1.close();
         vm2.close();
