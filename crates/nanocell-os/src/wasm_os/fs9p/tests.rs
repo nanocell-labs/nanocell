@@ -4525,3 +4525,327 @@ fn p9_io_ring_batched_write_small_and_clunk_batch_zero_drops() {
     assert_eq!(prof.write_small_count, BATCH as u64);
     vsock.shutdown();
 }
+
+#[test]
+fn p9_readdir_prefetch_rev_validated_coherence_and_lstat_reduction_on_500_files() {
+    use nanocell_vfs::VfsChange;
+
+    struct CountingRevVfs {
+        inner: MemoryVfs,
+        lstat_calls: Arc<AtomicU64>,
+        expose_rev: Arc<AtomicBool>,
+    }
+
+    impl nanocell_vfs::Vfs for CountingRevVfs {
+        fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
+            self.inner.read_file(path)
+        }
+        fn read_at(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
+            self.inner.read_at(path, offset, length)
+        }
+        fn read_at_into(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> VfsResult<usize> {
+            self.inner.read_at_into(path, offset, dst)
+        }
+        fn read_at_into_shared(
+            &self,
+            path: &str,
+            offset: u64,
+            dst: &mut [u8],
+        ) -> VfsResult<Option<usize>> {
+            self.inner.read_at_into_shared(path, offset, dst)
+        }
+        fn write_file(
+            &mut self,
+            path: &str,
+            data: &[u8],
+            options: WriteFileOptions,
+        ) -> VfsResult<()> {
+            self.inner.write_file(path, data, options)
+        }
+        fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> VfsResult<usize> {
+            self.inner.write_at(path, offset, data)
+        }
+        fn append_file(&mut self, path: &str, data: &[u8]) -> VfsResult<()> {
+            self.inner.append_file(path, data)
+        }
+        fn truncate(&mut self, path: &str, size: u64) -> VfsResult<()> {
+            self.inner.truncate(path, size)
+        }
+        fn stat(&mut self, path: &str) -> VfsResult<VfsStat> {
+            self.inner.stat(path)
+        }
+        fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> {
+            self.lstat_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.lstat(path)
+        }
+        fn lstat_shared(&self, path: &str) -> VfsResult<Option<VfsStat>> {
+            self.lstat_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.lstat_shared(path)
+        }
+        fn exists(&mut self, path: &str) -> bool {
+            self.inner.exists(path)
+        }
+        fn readdir(&mut self, path: &str) -> VfsResult<Vec<VfsDirent>> {
+            self.inner.readdir(path)
+        }
+        fn readdir_shared(&self, path: &str) -> VfsResult<Option<Vec<VfsDirent>>> {
+            self.inner.readdir_shared(path)
+        }
+        fn mkdir(&mut self, path: &str, options: MkdirOptions) -> VfsResult<()> {
+            self.inner.mkdir(path, options)
+        }
+        fn rmdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
+            self.inner.rmdir(path, recursive)
+        }
+        fn unlink(&mut self, path: &str) -> VfsResult<()> {
+            self.inner.unlink(path)
+        }
+        fn rm(&mut self, path: &str, options: nanocell_vfs::RmOptions) -> VfsResult<()> {
+            self.inner.rm(path, options)
+        }
+        fn rename(&mut self, from: &str, to: &str) -> VfsResult<()> {
+            self.inner.rename(from, to)
+        }
+        fn copy_file(&mut self, src: &str, dst: &str) -> VfsResult<()> {
+            self.inner.copy_file(src, dst)
+        }
+        fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
+            self.inner.chmod(path, mode)
+        }
+        fn utimes(&mut self, path: &str, atime_ms: i64, mtime_ms: i64) -> VfsResult<()> {
+            self.inner.utimes(path, atime_ms, mtime_ms)
+        }
+        fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
+            self.inner.symlink(target, link_path)
+        }
+        fn readlink(&mut self, path: &str) -> VfsResult<String> {
+            self.inner.readlink(path)
+        }
+        fn link(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
+            self.inner.link(target, link_path)
+        }
+        fn realpath(&mut self, path: &str) -> VfsResult<String> {
+            self.inner.realpath(path)
+        }
+        fn begin_tx(&mut self) -> VfsResult<()> {
+            self.inner.begin_tx()
+        }
+        fn commit_tx(&mut self) -> VfsResult<()> {
+            self.inner.commit_tx()
+        }
+        fn rollback_tx(&mut self) -> VfsResult<()> {
+            self.inner.rollback_tx()
+        }
+        fn snapshot(&mut self, label: Option<&str>) -> VfsResult<nanocell_vfs::SnapshotInfo> {
+            self.inner.snapshot(label)
+        }
+        fn list_snapshots(&mut self) -> VfsResult<Vec<nanocell_vfs::SnapshotInfo>> {
+            self.inner.list_snapshots()
+        }
+        fn rollback(&mut self, snapshot_id: &str) -> VfsResult<()> {
+            self.inner.rollback(snapshot_id)
+        }
+        fn diff(
+            &mut self,
+            from_snapshot_id: &str,
+            to_snapshot_id: Option<&str>,
+        ) -> VfsResult<Vec<nanocell_vfs::DiffEntry>> {
+            self.inner.diff(from_snapshot_id, to_snapshot_id)
+        }
+        fn delete_snapshot(&mut self, snapshot_id: &str) -> VfsResult<()> {
+            self.inner.delete_snapshot(snapshot_id)
+        }
+        fn get_rev(&mut self) -> VfsResult<i64> {
+            if self.expose_rev.load(Ordering::Acquire) {
+                self.inner.get_rev()
+            } else {
+                Err(VfsError::new(VfsErrorCode::Einval, "rev disabled"))
+            }
+        }
+        fn get_rev_shared(&self) -> VfsResult<Option<i64>> {
+            if self.expose_rev.load(Ordering::Acquire) {
+                self.inner.get_rev_shared()
+            } else {
+                Ok(None)
+            }
+        }
+        fn get_changes_since(&mut self, rev: i64) -> VfsResult<Vec<VfsChange>> {
+            self.inner.get_changes_since(rev)
+        }
+        fn gc(&mut self) -> VfsResult<nanocell_vfs::GcResult> {
+            self.inner.gc()
+        }
+    }
+
+    let lstat_calls = Arc::new(AtomicU64::new(0));
+    let expose_rev = Arc::new(AtomicBool::new(true));
+    let mut mem = MemoryVfs::new();
+    mem.mkdir("/work", MkdirOptions { recursive: true, mode: None })
+        .unwrap();
+    for i in 0..500usize {
+        let p = format!("/work/f_{i:03}.txt");
+        let body = format!("payload-{i:03}");
+        mem.write_file(&p, body.as_bytes(), WriteFileOptions::default())
+            .unwrap();
+    }
+
+    let vfs: SharedVfs = new_shared_vfs(Box::new(CountingRevVfs {
+        inner: mem,
+        lstat_calls: Arc::clone(&lstat_calls),
+        expose_rev: Arc::clone(&expose_rev),
+    }));
+    let active = Arc::new(RwLock::new(Arc::clone(&vfs)));
+    let exports = Mutex::new(HashMap::new());
+    exports.lock().unwrap().insert(
+        "work".to_string(),
+        Arc::new(VfsExportSpec {
+            name: "work".to_string(),
+            vfs_prefix: "/work".to_string(),
+            export_hash: fnv1a_20("/work"),
+            attach_claimed: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
+        }),
+    );
+
+    let mut sess = P9ConnSession::new(
+        1,
+        active,
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(Mutex::new(rustc_hash::FxHashMap::default())),
+    );
+    let mut reply = Writer::new(4096);
+
+    // TVERSION + TATTACH fid=1
+    let mut ver = Writer::new(32);
+    ver.u32(DEFAULT_MSIZE);
+    ver.str(P9_VERSION);
+    sess.handle(&exports, TVERSION, &ver.buf[HDR_LEN..], &mut reply)
+        .unwrap();
+    let mut att = Writer::new(32);
+    att.u32(1);
+    att.u32(u32::MAX);
+    att.str("root");
+    att.str("work");
+    sess.handle(&exports, TATTACH, &att.buf[HDR_LEN..], &mut reply)
+        .unwrap();
+
+    // 1. TREADDIR on root directory populates all 500 children in one pass.
+    lstat_calls.store(0, Ordering::Relaxed);
+    let mut rd = Writer::new(32);
+    rd.u32(1);
+    rd.u64(0);
+    rd.u32(262_144);
+    sess.handle(&exports, TREADDIR, &rd.buf[HDR_LEN..], &mut reply)
+        .unwrap();
+    let after_readdir = lstat_calls.load(Ordering::Relaxed);
+    assert!(after_readdir >= 501, "expected dir + 500 child lstats during prefetch");
+
+    // 2. Subsequent 500x (TWALK + TGETATTR + TREAD_SMALL + TCLUNK) MUST incur ZERO extra lstats!
+    lstat_calls.store(0, Ordering::Relaxed);
+    let mut small_out = Vec::with_capacity(256);
+    for i in 0..500usize {
+        let name = format!("f_{i:03}.txt");
+        let fid = 100 + i as u32;
+        let mut w = Writer::new(32);
+        w.u32(1);
+        w.u32(fid);
+        w.u16(1);
+        w.str(&name);
+        sess.handle(&exports, TWALK, &w.buf[HDR_LEN..], &mut reply)
+            .unwrap();
+
+        let mut ga = Writer::new(16);
+        ga.u32(fid);
+        ga.u64(P9_STATS_BASIC);
+        sess.handle(&exports, TGETATTR, &ga.buf[HDR_LEN..], &mut reply)
+            .unwrap();
+        let size = u64::from_le_bytes(reply.payload()[49..57].try_into().unwrap());
+        assert_eq!(size, 11, "payload-NNN is 11 bytes");
+
+        // TREAD_SMALL on the same child skips lstat too!
+        let mut rs = Writer::new(32);
+        rs.u32(1);
+        rs.u16(1);
+        rs.str(&name);
+        rs.u32(1024);
+        small_out.clear();
+        let n = sess
+            .handle_read_small_into(&rs.buf[HDR_LEN..], 77, &mut small_out)
+            .unwrap();
+        assert_eq!(n, 11);
+
+        let mut cl = Writer::new(8);
+        cl.u32(fid);
+        sess.handle(&exports, TCLUNK, &cl.buf[HDR_LEN..], &mut reply)
+            .unwrap();
+    }
+    assert_eq!(
+        lstat_calls.load(Ordering::Relaxed),
+        0,
+        "all 500 TWALK + 2x TGETATTR + TREAD_SMALL ops should hit rev-validated prefetch with 0 VFS lstats"
+    );
+
+    // 3. HOST-SIDE mutation directly on SharedVfs MUST invalidate prefetch immediately (< 1 ms)!
+    vfs.lock()
+        .unwrap()
+        .write_file(
+            "/work/f_042.txt",
+            b"host-mutated-longer-payload",
+            WriteFileOptions::default(),
+        )
+        .unwrap();
+    let mut w42 = Writer::new(32);
+    w42.u32(1);
+    w42.u32(900);
+    w42.u16(1);
+    w42.str("f_042.txt");
+    sess.handle(&exports, TWALK, &w42.buf[HDR_LEN..], &mut reply)
+        .unwrap();
+    assert!(
+        lstat_calls.load(Ordering::Relaxed) >= 1,
+        "host mutation must invalidate prefetch and fall through to live VFS lstat"
+    );
+    let mut ga42 = Writer::new(16);
+    ga42.u32(900);
+    ga42.u64(P9_STATS_BASIC);
+    sess.handle(&exports, TGETATTR, &ga42.buf[HDR_LEN..], &mut reply)
+        .unwrap();
+    let new_size = u64::from_le_bytes(reply.payload()[49..57].try_into().unwrap());
+    assert_eq!(new_size, b"host-mutated-longer-payload".len() as u64);
+
+    // Host unlink MUST immediately surface ENOENT on TWALK (zero stale hit).
+    vfs.lock().unwrap().unlink("/work/f_043.txt").unwrap();
+    let mut w43 = Writer::new(32);
+    w43.u32(1);
+    w43.u32(901);
+    w43.u16(1);
+    w43.str("f_043.txt");
+    assert_eq!(
+        sess.handle(&exports, TWALK, &w43.buf[HDR_LEN..], &mut reply)
+            .err(),
+        Some(ENOENT)
+    );
+
+    // 4. When `get_rev_shared()` returns `Ok(None)`, prefetch MUST disable/invalidate cleanly.
+    // Re-populate dir cache first with rev enabled, then turn off rev.
+    sess.handle(&exports, TREADDIRPLUS, &rd.buf[HDR_LEN..], &mut reply)
+        .unwrap();
+    expose_rev.store(false, Ordering::Release);
+    lstat_calls.store(0, Ordering::Relaxed);
+    let mut w10 = Writer::new(32);
+    w10.u32(1);
+    w10.u32(902);
+    w10.u16(1);
+    w10.str("f_010.txt");
+    sess.handle(&exports, TWALK, &w10.buf[HDR_LEN..], &mut reply)
+        .unwrap();
+    let mut ga10 = Writer::new(16);
+    ga10.u32(902);
+    ga10.u64(P9_STATS_BASIC);
+    sess.handle(&exports, TGETATTR, &ga10.buf[HDR_LEN..], &mut reply)
+        .unwrap();
+    assert!(
+        lstat_calls.load(Ordering::Relaxed) >= 2,
+        "when get_rev_shared() returns None, TWALK and TGETATTR must both hit live VFS lstat"
+    );
+}

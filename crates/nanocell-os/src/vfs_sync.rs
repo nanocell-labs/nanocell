@@ -4,9 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1384,6 +1384,133 @@ impl VfsStageMirror {
         Ok(())
     }
 
+    /// Stage a host file directly into `stage_dir` at `rel` using zero-copy CoW reflink
+    /// (`clonefile` on macOS APFS, `FICLONE` / `copy_file_range` on Linux) with clean fallback
+    /// to `std::fs::copy`.
+    pub fn stage_host_file(&mut self, src: &Path, rel: &str) -> OsResult<u64> {
+        let full = join_host_rel(&self.stage_dir, rel)?;
+        ensure_no_reparse_ancestors(&self.stage_dir, rel)?;
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                OsError::runtime(format!("create stage parent {parent:?}: {e}"))
+            })?;
+        }
+        let copied = reflink_or_copy_file(src, &full).map_err(|e| {
+            OsError::runtime(format!(
+                "reflink/copy host file {src:?} -> {full:?} failed: {e}"
+            ))
+        })?;
+        self.last_stage_root_fp = self.current_stage_root_fp();
+        Ok(copied)
+    }
+
+    /// Clone this staging mirror's host directory into a fresh private staging directory using
+    /// zero-copy CoW reflinks (`clonefile` / `FICLONE`) for every regular file, avoiding
+    /// re-reading and re-hashing unchanged files from the VFS.
+    pub fn clone_stage(&self) -> OsResult<Self> {
+        let base = tempfile::Builder::new()
+            .prefix("nanocell-os-stage-")
+            .tempdir()
+            .map_err(|e| OsError::runtime(format!("create cloned OS stage dir failed: {e}")))?
+            .keep();
+        let new_stage_dir = canonicalize_clean(&base);
+
+        // Recreate directories shallowest-first with writable mode before copying files.
+        let mut dirs: Vec<(&String, &EntryMeta)> = self
+            .last_snapshot
+            .iter()
+            .filter(|(_, m)| matches!(m.kind, EntryKind::Dir))
+            .collect();
+        dirs.sort_by_key(|(k, _)| k.len());
+        for &(rel, meta) in &dirs {
+            let dst = join_host_rel(&new_stage_dir, rel)?;
+            fs::create_dir_all(&dst).map_err(|e| {
+                OsError::runtime(format!("create cloned stage dir {dst:?}: {e}"))
+            })?;
+            let temp_mode = if meta.mode == 0 {
+                0o755
+            } else {
+                meta.mode | 0o700
+            };
+            set_host_mode(&dst, temp_mode);
+        }
+
+        // Clone regular files via zero-copy reflink and recreate symlinks.
+        let mut next_snapshot = BTreeMap::new();
+        for (rel, meta) in &self.last_snapshot {
+            match &meta.kind {
+                EntryKind::Dir => {
+                    next_snapshot.insert(rel.clone(), meta.clone());
+                }
+                EntryKind::Symlink { target } => {
+                    let dst = join_host_rel(&new_stage_dir, rel)?;
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            OsError::runtime(format!("create cloned symlink parent {parent:?}: {e}"))
+                        })?;
+                    }
+                    if create_host_symlink(target, &dst).is_ok() {
+                        next_snapshot.insert(rel.clone(), meta.clone());
+                    }
+                }
+                EntryKind::File { hash, .. } => {
+                    let src = join_host_rel(&self.stage_dir, rel)?;
+                    let dst = join_host_rel(&new_stage_dir, rel)?;
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            OsError::runtime(format!("create cloned file parent {parent:?}: {e}"))
+                        })?;
+                    }
+                    reflink_or_copy_file(&src, &dst).map_err(|e| {
+                        OsError::runtime(format!(
+                            "clone stage file {src:?} -> {dst:?} failed: {e}"
+                        ))
+                    })?;
+                    let effective_mode = if meta.mode == 0 { 0o644 } else { meta.mode };
+                    set_host_mode(&dst, effective_mode);
+                    let written_meta = fs::symlink_metadata(&dst).ok();
+                    let stored_fp = written_meta.as_ref().and_then(host_file_fp);
+                    next_snapshot.insert(
+                        rel.clone(),
+                        EntryMeta {
+                            kind: EntryKind::File {
+                                hash: *hash,
+                                host_fp: stored_fp,
+                            },
+                            mode: meta.mode,
+                        },
+                    );
+                }
+                EntryKind::Skipped | EntryKind::Other => {}
+            }
+        }
+
+        // Apply final directory modes deepest-first (preserving read-only dirs).
+        for &(rel, meta) in dirs.iter().rev() {
+            let final_mode = if meta.mode == 0 { 0o755 } else { meta.mode };
+            let dst = join_host_rel(&new_stage_dir, rel)?;
+            set_host_mode(&dst, final_mode);
+        }
+
+        let new_root_fp = fs::symlink_metadata(&new_stage_dir)
+            .ok()
+            .and_then(|m| host_file_fp(&m));
+        Ok(Self {
+            stage_dir: new_stage_dir,
+            vfs_base_prefix: self.vfs_base_prefix.clone(),
+            last_snapshot: next_snapshot,
+            last_vfs_stamps: self.last_vfs_stamps.clone(),
+            readonly_dirs: self.readonly_dirs.clone(),
+            last_vfs_rev: self.last_vfs_rev,
+            last_vfs_weak: self.last_vfs_weak.clone(),
+            last_sync_wall: Some(SystemTime::now()),
+            last_stage_root_fp: new_root_fp,
+            stage_dir_exposed: AtomicBool::new(false),
+            synced_once: self.synced_once,
+            disposed: false,
+        })
+    }
+
     pub fn cleanup(&mut self) {
         if self.disposed {
             return;
@@ -2087,6 +2214,209 @@ fn remove_path_any(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Strategy actually taken by [`reflink_or_copy_file_detailed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyStrategy {
+    /// Zero-copy CoW reflink (`clonefile(2)` on macOS APFS or `ioctl(FICLONE)` on Linux).
+    Reflink,
+    /// Kernel-space zero-userspace-bounce `copy_file_range(2)` on Linux.
+    #[allow(dead_code)]
+    CopyFileRange,
+    /// Portable `std::fs::copy` fallback.
+    StdCopy,
+}
+
+static REFLINK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Copy `src` to `dst` using zero-copy filesystem CoW reflink whenever supported:
+/// - **macOS**: `clonefile(2)` (O(1) CoW on APFS) with atomic temp-clone + rename when `dst`
+///   already exists, falling back cleanly to `std::fs::copy` on `EXDEV`/`ENOTSUP`/etc.
+/// - **Linux**: `ioctl(dst_fd, FICLONE, src_fd)` (O(1) CoW on Btrfs/XFS/bcachefs), falling
+///   back to kernel-space `copy_file_range(2)` and then `std::fs::copy`.
+/// - **Windows / other**: `std::fs::copy`.
+pub fn reflink_or_copy_file(src: &Path, dst: &Path) -> io::Result<u64> {
+    reflink_or_copy_file_detailed(src, dst).map(|(n, _)| n)
+}
+
+pub(crate) fn reflink_or_copy_file_detailed(
+    src: &Path,
+    dst: &Path,
+) -> io::Result<(u64, CopyStrategy)> {
+    #[cfg(target_os = "macos")]
+    {
+        reflink_or_copy_macos(src, dst)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        reflink_or_copy_linux(src, dst)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let n = fs::copy(src, dst)?;
+        Ok((n, CopyStrategy::StdCopy))
+    }
+}
+
+#[cfg(unix)]
+fn is_same_host_file(src_meta: &fs::Metadata, dst: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(dst)
+        .is_ok_and(|dm| dm.dev() == src_meta.dev() && dm.ino() == src_meta.ino())
+}
+
+#[cfg(target_os = "macos")]
+fn reflink_or_copy_macos(src: &Path, dst: &Path) -> io::Result<(u64, CopyStrategy)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
+        -> libc::c_int;
+    }
+
+    let src_meta = fs::metadata(src)?;
+    if !src_meta.is_file() {
+        let n = fs::copy(src, dst)?;
+        return Ok((n, CopyStrategy::StdCopy));
+    }
+    let len = src_meta.len();
+
+    // Never unlink or overwrite `src` if `src` and `dst` resolve to the exact same inode.
+    if is_same_host_file(&src_meta, dst) {
+        return Ok((len, CopyStrategy::Reflink));
+    }
+
+    let Ok(src_c) = CString::new(src.as_os_str().as_bytes()) else {
+        let n = fs::copy(src, dst)?;
+        return Ok((n, CopyStrategy::StdCopy));
+    };
+
+    let dst_exists = fs::symlink_metadata(dst).is_ok();
+    if !dst_exists
+        && let Ok(dst_c) = CString::new(dst.as_os_str().as_bytes())
+    {
+        // SAFETY: Both `src_c` and `dst_c` are valid NUL-terminated C strings; flags=0
+        // follows `src` symlinks and creates `dst` as a CoW APFS clone.
+        let rc = unsafe { clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+        if rc == 0 {
+            return Ok((len, CopyStrategy::Reflink));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            // EXDEV, ENOTSUP, EINVAL, etc. -> fall back cleanly to `std::fs::copy`.
+            let n = fs::copy(src, dst)?;
+            return Ok((n, CopyStrategy::StdCopy));
+        }
+    }
+
+    // `dst` already exists: clone into a unique sibling temp path and atomically rename over `dst`
+    // so a failure never leaves `dst` truncated or missing.
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = REFLINK_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".nanocell-reflink-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    if let Ok(tmp_c) = CString::new(tmp_path.as_os_str().as_bytes()) {
+        // SAFETY: Valid NUL-terminated C strings; `tmp_path` is freshly unique.
+        let rc = unsafe { clonefile(src_c.as_ptr(), tmp_c.as_ptr(), 0) };
+        if rc == 0 {
+            if fs::rename(&tmp_path, dst).is_ok() {
+                return Ok((len, CopyStrategy::Reflink));
+            }
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+
+    clear_readonly_attr(dst);
+    let n = fs::copy(src, dst)?;
+    Ok((n, CopyStrategy::StdCopy))
+}
+
+#[cfg(target_os = "linux")]
+fn reflink_or_copy_linux(src: &Path, dst: &Path) -> io::Result<(u64, CopyStrategy)> {
+    use std::os::unix::io::AsRawFd;
+
+    // Linux `FICLONE` ioctl number (`_IOW(0x94, 9, int) = 0x40049409`).
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+
+    let src_file = fs::File::open(src)?;
+    let src_meta = src_file.metadata()?;
+    if !src_meta.is_file() {
+        drop(src_file);
+        let n = fs::copy(src, dst)?;
+        return Ok((n, CopyStrategy::StdCopy));
+    }
+    let len = src_meta.len();
+    if is_same_host_file(&src_meta, dst) {
+        return Ok((len, CopyStrategy::Reflink));
+    }
+
+    clear_readonly_attr(dst);
+    let dst_file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dst)?;
+
+    // 1. Try O(1) CoW reflink via `ioctl(dst_fd, FICLONE, src_fd)`.
+    // SAFETY: Both descriptors are live regular files; `FICLONE` expects `src_fd` by value.
+    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
+    if rc == 0 {
+        let _ = dst_file.set_permissions(src_meta.permissions());
+        return Ok((len, CopyStrategy::Reflink));
+    }
+
+    // 2. Fall back to kernel-space `copy_file_range(2)` (zero userspace buffer copies).
+    if len == 0 {
+        let _ = dst_file.set_permissions(src_meta.permissions());
+        return Ok((0, CopyStrategy::CopyFileRange));
+    }
+    let mut off_in: libc::loff_t = 0;
+    let mut off_out: libc::loff_t = 0;
+    let mut copied: u64 = 0;
+    let mut cfr_ok = true;
+    while copied < len {
+        let rem = (len - copied).min(usize::MAX as u64) as usize;
+        // SAFETY: Valid open fds and mutable `loff_t` offsets; flags = 0.
+        let n = unsafe {
+            libc::copy_file_range(
+                src_file.as_raw_fd(),
+                &mut off_in,
+                dst_file.as_raw_fd(),
+                &mut off_out,
+                rem,
+                0,
+            )
+        };
+        if n > 0 {
+            copied += n as u64;
+        } else if n == 0 {
+            break;
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            cfr_ok = false;
+            break;
+        }
+    }
+    if cfr_ok && copied == len {
+        let _ = dst_file.set_permissions(src_meta.permissions());
+        return Ok((copied, CopyStrategy::CopyFileRange));
+    }
+
+    // 3. Final portable fallback: `std::fs::copy`.
+    drop(dst_file);
+    drop(src_file);
+    let n = fs::copy(src, dst)?;
+    Ok((n, CopyStrategy::StdCopy))
+}
+
 /// Remove a temporary directory with short backoff retries for Windows delayed handle release
 /// and read-only file cleanup (e.g., `.git/objects/pack/*`).
 pub(crate) fn remove_dir_with_retries(dir: &Path) {
@@ -2550,5 +2880,88 @@ mod tests {
             b"SAME-LEN-EDIT",
             "post-sync_in in-place host corruption must be healed by sync_out"
         );
+    }
+
+    #[test]
+    fn reflink_or_copy_file_preserves_bytes_metadata_cow_isolation_and_clone_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let dst = dir.path().join("dst.bin");
+        let payload: Vec<u8> = (0usize..(128 * 1024 + 777))
+            .map(|i| ((i.wrapping_mul(73)) ^ (i >> 5)) as u8)
+            .collect();
+        fs::write(&src, &payload).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        // 1. Fresh copy to non-existent destination.
+        let (copied, strategy) = reflink_or_copy_file_detailed(&src, &dst).unwrap();
+        assert_eq!(copied, payload.len() as u64);
+        assert_eq!(fs::read(&dst).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::symlink_metadata(&dst).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+        // On macOS APFS tempdirs, `clonefile` MUST succeed directly without falling back.
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            strategy,
+            CopyStrategy::Reflink,
+            "expected macOS APFS clonefile reflink on tempdir"
+        );
+        #[cfg(not(target_os = "macos"))]
+        let _ = strategy;
+
+        // 2. CoW isolation: mutating `dst` must NOT modify `src`.
+        fs::write(&dst, b"overwritten-dst").unwrap();
+        assert_eq!(fs::read(&src).unwrap(), payload);
+
+        // 3. Atomic overwrite of pre-existing `dst`.
+        let (copied2, strategy2) = reflink_or_copy_file_detailed(&src, &dst).unwrap();
+        assert_eq!(copied2, payload.len() as u64);
+        assert_eq!(fs::read(&dst).unwrap(), payload);
+        #[cfg(target_os = "macos")]
+        assert_eq!(strategy2, CopyStrategy::Reflink);
+        #[cfg(not(target_os = "macos"))]
+        let _ = strategy2;
+
+        // 4. Same-file safety (`src == dst`) must preserve data intact.
+        assert_eq!(reflink_or_copy_file(&src, &src).unwrap(), payload.len() as u64);
+        assert_eq!(fs::read(&src).unwrap(), payload);
+
+        // 5. `VfsStageMirror::clone_stage` & `stage_host_file` end-to-end CoW isolation.
+        let mut mem = MemoryVfs::new();
+        mem.write_file(
+            "/work/sub/data.bin",
+            &payload[..16_384],
+            WriteFileOptions {
+                recursive: true,
+                mode: Some(0o644),
+            },
+        )
+        .unwrap();
+        let shared: SharedVfs = new_shared_vfs(Box::new(mem));
+        let mut m1 = VfsStageMirror::new("/work").unwrap();
+        m1.sync_out(&shared).unwrap();
+
+        let mut m2 = m1.clone_stage().unwrap();
+        assert_ne!(m1.stage_dir(), m2.stage_dir());
+        assert_eq!(
+            fs::read(m2.stage_dir().join("sub/data.bin")).unwrap(),
+            &payload[..16_384]
+        );
+        m2.stage_host_file(&src, "cloned_from_host.bin").unwrap();
+        assert_eq!(
+            fs::read(m2.stage_dir().join("cloned_from_host.bin")).unwrap(),
+            payload
+        );
+        assert!(!m1.stage_dir().join("cloned_from_host.bin").exists());
     }
 }

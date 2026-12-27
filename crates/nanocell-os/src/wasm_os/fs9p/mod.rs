@@ -34,7 +34,7 @@ const MAX_FIDS_PER_CONN: usize = 65_536;
 const MAX_CACHED_DIR_FIDS: usize = 64;
 const MAX_SESSION_DIR_CACHE: usize = 64;
 const MAX_READDIR_ENTRIES: usize = 65_536;
-const MAX_READDIR_PREFETCH_ENTRIES: usize = 512;
+const MAX_READDIR_PREFETCH_ENTRIES: usize = 1024;
 const READDIR_ATTR_CACHE_TTL: Duration = Duration::from_millis(50);
 const MAX_READ_SMALL_NWNAME: usize = 64;
 const MAX_WRITE_SMALL_NWNAME: usize = 64;
@@ -800,20 +800,28 @@ struct DirCacheSnapshot {
     has_plain: bool,
     /// True when `plus_wire`/`plus_offsets` are populated (`TREADDIRPLUS`).
     has_plus: bool,
-    /// Prefetched child `VfsStat` entries (`child_name -> VfsStat`) populated during `TREADDIR`
-    /// or `TREADDIRPLUS` under a single shared `RwLock::read()` guard with zero per-child path
-    /// string allocations.
-    child_attrs: HashMap<Box<str>, VfsStat>,
-    /// Epoch / mutation generation / timestamp gating `child_attrs` and `plus_wire` freshness.
+    /// Prefetched child `(VfsStat, Qid)` entries (`child_name -> PrefetchedChildMeta`) populated
+    /// during `TREADDIR` or `TREADDIRPLUS` under a single shared `RwLock::read()` guard with zero
+    /// per-child path string allocations.
+    child_attrs: rustc_hash::FxHashMap<Box<str>, PrefetchedChildMeta>,
+    /// Epoch / VFS rev / mutation generation / timestamp gating `child_attrs` and `plus_wire`.
     attr_vfs_epoch: u64,
+    attr_vfs_rev: Option<i64>,
     attr_mutation_gen: u64,
     attr_cached_at: Instant,
+}
+
+#[derive(Clone)]
+struct PrefetchedChildMeta {
+    stat: VfsStat,
+    qid: (u8, u32, u64),
 }
 
 #[derive(Clone)]
 struct CachedFidStat {
     stat: VfsStat,
     vfs_epoch: u64,
+    vfs_rev: Option<i64>,
     mutation_gen: u64,
     cached_at: Instant,
 }
@@ -979,12 +987,85 @@ struct P9ConnSession {
     cached_dir_count: usize,
     dir_cache_tick: u64,
     local_mutation_gen: u64,
-    session_dir_cache: HashMap<String, SessionDirCacheEntry>,
+    session_dir_cache: rustc_hash::FxHashMap<String, SessionDirCacheEntry>,
     read_buf: Vec<u8>,
     path_scratch: String,
     parent_path_scratch: String,
     readdir_wire_scratch: Vec<u8>,
     readdir_off_scratch: Vec<u32>,
+}
+
+#[inline]
+fn vfs_get_rev_shared_or_lock(vfs: &SharedVfs) -> Option<i64> {
+    let shared = {
+        let g = vfs.read().ok()?;
+        g.get_rev_shared()
+    };
+    match shared {
+        Ok(Some(rev)) => Some(rev),
+        Ok(None) => {
+            let mut g = vfs.lock().ok()?;
+            g.get_rev().ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Validates rev-backed metadata cache freshness:
+/// - Immediately invalidates when `cur_rev` is `None` (backend lacks monotonic rev tracking)
+///   or differs from `cached_rev` (any host or guest mutation occurred).
+/// - For rev-tracked backends (`cur_rev > 0 && stat_rev > 0`, e.g. `MemoryVfs`/`SqliteVfs`),
+///   matching `vfs_rev` guarantees 100% coherence with no artificial TTL expiry.
+/// - For `rev == 0` entries (e.g. `HostRoVfs` / untouched `OverlayVfs` lower host files),
+///   enforces `READDIR_ATTR_CACHE_TTL` as a conservative safety bound.
+#[inline]
+fn is_attr_cache_fresh(
+    cached_rev: Option<i64>,
+    cur_rev: Option<i64>,
+    stat_rev: i64,
+    cached_at: Instant,
+) -> bool {
+    let Some(cr) = cur_rev else {
+        return false;
+    };
+    if cached_rev != Some(cr) {
+        return false;
+    }
+    if cr == 0 || stat_rev == 0 {
+        cached_at.elapsed() < READDIR_ATTR_CACHE_TTL
+    } else {
+        true
+    }
+}
+
+fn vfs_lstat_with_rev_shared_or_lock(vfs: &SharedVfs, path: &str) -> VfsResult<(VfsStat, Option<i64>)> {
+    let shared = {
+        let g = vfs
+            .read()
+            .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
+        match g.lstat_shared(path) {
+            Ok(Some(st)) => Ok(Some((st, g.get_rev_shared()))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    match shared {
+        Ok(Some((st, Ok(Some(rev))))) => Ok((st, Some(rev))),
+        Ok(Some((st, Ok(None)))) => {
+            let rev = vfs.lock().ok().and_then(|mut g| g.get_rev().ok());
+            Ok((st, rev))
+        }
+        Ok(Some((st, Err(_)))) => Ok((st, None)),
+        Ok(None) => {
+            let mut g = vfs
+                .lock()
+                .map_err(|_| VfsError::new(VfsErrorCode::Eio, "VFS lock poisoned"))?;
+            let st = g.lstat(path)?;
+            let rev = g.get_rev().ok();
+            Ok((st, rev))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn vfs_lstat_shared_or_lock(vfs: &SharedVfs, path: &str) -> VfsResult<VfsStat> {
@@ -1106,6 +1187,23 @@ impl<'a> SharedWalkGuard<'a> {
         })
     }
 
+    #[inline]
+    fn get_rev(&mut self) -> Option<i64> {
+        if let Some(ref g) = self.read_guard {
+            match g.get_rev_shared() {
+                Ok(Some(rev)) => return Some(rev),
+                Ok(None) => {
+                    self.read_guard = None;
+                }
+                Err(_) => return None,
+            }
+        }
+        if self.write_guard.is_none() {
+            self.write_guard = self.vfs.lock().ok();
+        }
+        self.write_guard.as_mut()?.get_rev().ok()
+    }
+
     fn lstat(&mut self, path: &str) -> VfsResult<VfsStat> {
         if let Some(ref g) = self.read_guard {
             match g.lstat_shared(path) {
@@ -1208,7 +1306,7 @@ impl P9ConnSession {
             cached_dir_count: 0,
             dir_cache_tick: 0,
             local_mutation_gen: 0,
-            session_dir_cache: HashMap::new(),
+            session_dir_cache: rustc_hash::FxHashMap::default(),
             read_buf: Vec::new(),
             path_scratch: String::with_capacity(256),
             parent_path_scratch: String::with_capacity(256),
@@ -1222,15 +1320,18 @@ impl P9ConnSession {
         self.local_mutation_gen = self.local_mutation_gen.wrapping_add(1);
     }
 
+    /// Look up a prefetched child entry in `session_dir_cache` / `dir_fid_snapshot` BEFORE
+    /// touching `SharedVfs`, so misses (`ENOENT`, newly created files) incur zero `RwLock`
+    /// acquisitions or `get_rev()` calls.
     #[inline]
-    fn lookup_warm_child_attr_in(
-        session_dir_cache: &HashMap<String, SessionDirCacheEntry>,
+    fn find_warm_child_candidate<'a>(
+        session_dir_cache: &'a rustc_hash::FxHashMap<String, SessionDirCacheEntry>,
         dir_mapped: &str,
-        dir_fid_snapshot: Option<&Arc<DirCacheSnapshot>>,
+        dir_fid_snapshot: Option<&'a Arc<DirCacheSnapshot>>,
         child_name: &str,
         seen_vfs_epoch: u64,
         local_mutation_gen: u64,
-    ) -> Option<VfsStat> {
+    ) -> Option<(Option<i64>, Instant, &'a PrefetchedChildMeta)> {
         let snap = session_dir_cache
             .get(dir_mapped)
             .map(|e| &e.entries)
@@ -1238,11 +1339,36 @@ impl P9ConnSession {
         if snap.child_attrs.is_empty()
             || snap.attr_vfs_epoch != seen_vfs_epoch
             || snap.attr_mutation_gen != local_mutation_gen
-            || snap.attr_cached_at.elapsed() >= READDIR_ATTR_CACHE_TTL
+            || snap.attr_vfs_rev.is_none()
         {
             return None;
         }
-        snap.child_attrs.get(child_name).cloned()
+        let entry = snap.child_attrs.get(child_name)?;
+        Some((snap.attr_vfs_rev, snap.attr_cached_at, entry))
+    }
+
+    #[inline]
+    fn lookup_warm_child_attr_in(
+        session_dir_cache: &rustc_hash::FxHashMap<String, SessionDirCacheEntry>,
+        dir_mapped: &str,
+        dir_fid_snapshot: Option<&Arc<DirCacheSnapshot>>,
+        child_name: &str,
+        seen_vfs_epoch: u64,
+        local_mutation_gen: u64,
+        cur_vfs_rev: Option<i64>,
+    ) -> Option<PrefetchedChildMeta> {
+        let (cached_rev, cached_at, entry) = Self::find_warm_child_candidate(
+            session_dir_cache,
+            dir_mapped,
+            dir_fid_snapshot,
+            child_name,
+            seen_vfs_epoch,
+            local_mutation_gen,
+        )?;
+        if !is_attr_cache_fresh(cached_rev, cur_vfs_rev, entry.stat.rev, cached_at) {
+            return None;
+        }
+        Some(entry.clone())
     }
 
     #[inline]
@@ -1512,7 +1638,7 @@ impl P9ConnSession {
         let max_bytes =
             req_max_bytes.min((self.msize as usize).saturating_sub(RREAD_SMALL_MSIZE_RESERVE));
 
-        let (base_is_dir, base_rel_len, open_ino, open_vfs, can_read) = {
+        let (base_is_dir, base_rel_len, open_ino, open_vfs, can_read, base_dir_snap) = {
             let f = self.fids.get(&dfid).ok_or(EBADF)?;
             if f.invalidated {
                 return Err(ESTALE);
@@ -1530,6 +1656,11 @@ impl P9ConnSession {
                 f.open_ino,
                 f.open_vfs.clone(),
                 f.can_read,
+                if nwname > 0 {
+                    f.dir_entries.clone()
+                } else {
+                    None
+                },
             )
         };
 
@@ -1584,6 +1715,11 @@ impl P9ConnSession {
                     }
                 }
             } else {
+                let cur_vfs_rev = if !self.session_dir_cache.is_empty() || base_dir_snap.is_some() {
+                    g.get_rev()
+                } else {
+                    None
+                };
                 let mut rel_len = base_rel_len;
                 let mut leaf_st = None;
                 for (i, &name) in names[..nwname].iter().enumerate() {
@@ -1596,11 +1732,25 @@ impl P9ConnSession {
                         return Err(ENAMETOOLONG);
                     }
                     rel_len = new_rel_len;
+                    let warm = cur_vfs_rev.and_then(|_| {
+                        Self::lookup_warm_child_attr_in(
+                            &self.session_dir_cache,
+                            &self.path_scratch,
+                            if i == 0 { base_dir_snap.as_ref() } else { None },
+                            name,
+                            self.seen_vfs_epoch,
+                            self.local_mutation_gen,
+                            cur_vfs_rev,
+                        )
+                    });
                     if self.path_scratch != "/" {
                         self.path_scratch.push('/');
                     }
                     self.path_scratch.push_str(name);
-                    let st = g.lstat(&self.path_scratch).map_err(vfs_err_to_errno)?;
+                    let st = match warm {
+                        Some(meta) => meta.stat,
+                        None => g.lstat(&self.path_scratch).map_err(vfs_err_to_errno)?,
+                    };
                     if i + 1 < nwname {
                         match st.file_type {
                             FileType::Dir => {}
@@ -1975,6 +2125,23 @@ impl P9ConnSession {
                 // and child `lstat_shared` batch prefetch / `TREADDIRPLUS` packing.
                 // Drop the read guard and fall back to `.lock()` ONLY on `Ok(None)`.
                 let mut read_guard = Some(self.cached_vfs.read().map_err(|_| EIO)?);
+                let cur_vfs_rev = match read_guard
+                    .as_ref()
+                    .expect("read guard present")
+                    .get_rev_shared()
+                {
+                    Ok(Some(rev)) => Some(rev),
+                    Ok(None) => {
+                        // Drop read guard momentarily to query `get_rev(&mut self)` on backends
+                        // that do not implement `get_rev_shared()`, then re-acquire read guard
+                        // for the directory read + batch child `lstat_shared` prefetch!
+                        drop(read_guard.take());
+                        let rev = self.cached_vfs.lock().ok().and_then(|mut g| g.get_rev().ok());
+                        read_guard = Some(self.cached_vfs.read().map_err(|_| EIO)?);
+                        rev
+                    }
+                    Err(_) => None,
+                };
                 let self_st = match read_guard
                     .as_ref()
                     .expect("read guard present")
@@ -1996,8 +2163,15 @@ impl P9ConnSession {
                         let variant_ok = if want_plus {
                             cached.entries.has_plus
                                 && cached.entries.attr_mutation_gen == mutation_gen
+                                && cur_vfs_rev.is_some()
+                                && cached.entries.attr_vfs_rev == cur_vfs_rev
+                                && (cur_vfs_rev != Some(0)
+                                    || cached.entries.attr_cached_at.elapsed()
+                                        < READDIR_ATTR_CACHE_TTL)
                         } else {
                             cached.entries.has_plain
+                                && (cur_vfs_rev.is_none()
+                                    || cached.entries.attr_vfs_rev == cur_vfs_rev)
                         };
                         if cached.vfs_epoch == vfs_epoch
                             && cached.rev == self_st.rev
@@ -2064,11 +2238,15 @@ impl P9ConnSession {
                     };
 
                     let entries = if want_plus {
-                        let prefetch_attrs = dirents.len() <= MAX_READDIR_PREFETCH_ENTRIES;
+                        let prefetch_attrs =
+                            cur_vfs_rev.is_some() && dirents.len() <= MAX_READDIR_PREFETCH_ENTRIES;
                         let mut child_attrs = if prefetch_attrs {
-                            HashMap::with_capacity(dirents.len())
+                            rustc_hash::FxHashMap::with_capacity_and_hasher(
+                                dirents.len(),
+                                Default::default(),
+                            )
                         } else {
-                            HashMap::new()
+                            rustc_hash::FxHashMap::default()
                         };
                         self.readdir_wire_scratch.clear();
                         self.readdir_off_scratch.clear();
@@ -2159,15 +2337,37 @@ impl P9ConnSession {
                                 );
                                 self.readdir_off_scratch
                                     .push(self.readdir_wire_scratch.len() as u32);
-                                // In `TREADDIRPLUS`, regular files/symlinks already returned full
-                                // metadata inline; only cache subdirectory stats in `child_attrs`
-                                // so subsequent subdir `TWALK`s skip redundant `lstat`s without
-                                // paying per-file `HashMap` / `Box<str>` overhead.
-                                if prefetch_attrs && child_st.file_type == FileType::Dir {
-                                    child_attrs.insert(dent.name.into_boxed_str(), child_st);
+                                // Cache all prefetched child QID + Stat entries (files, dirs,
+                                // symlinks) under rev-validation so subsequent `TWALK` /
+                                // `TGETATTR` / `TREAD_SMALL` calls skip redundant `lstat`s.
+                                if prefetch_attrs {
+                                    let qid = (
+                                        match child_st.file_type {
+                                            FileType::Dir => QTDIR,
+                                            FileType::Symlink => QTSYMLINK,
+                                            FileType::File => QTFILE,
+                                        },
+                                        qid_version(&child_st, vfs_epoch),
+                                        qid_path,
+                                    );
+                                    child_attrs.insert(
+                                        dent.name.into_boxed_str(),
+                                        PrefetchedChildMeta {
+                                            stat: child_st,
+                                            qid,
+                                        },
+                                    );
                                 }
                             }
                         }
+                        let final_vfs_rev = match read_guard.as_ref().map(|g| g.get_rev_shared()) {
+                            Some(Ok(Some(rev))) => Some(rev),
+                            Some(Err(_)) => None,
+                            _ => match write_guard.as_mut() {
+                                Some(wg) => wg.get_rev().ok(),
+                                None => cur_vfs_rev,
+                            },
+                        };
                         drop(write_guard);
                         drop(read_guard);
 
@@ -2180,23 +2380,28 @@ impl P9ConnSession {
                             has_plus: true,
                             child_attrs,
                             attr_vfs_epoch: vfs_epoch,
+                            attr_vfs_rev: final_vfs_rev,
                             attr_mutation_gen: mutation_gen,
                             attr_cached_at: Instant::now(),
                         })
                     } else {
-                        // ReaddirPlus batch stat prefetch under the SAME shared read guard,
+                        // Readdir batch stat prefetch under the SAME shared read guard,
                         // reusing `self.path_scratch` in-place (zero per-child path `String`
                         // allocations, zero extra lock acquisitions; `PolicyVfs`-denied
                         // children are strictly omitted so `TWALK`/`TGETATTR` hit `PolicyVfs`).
-                        let mut child_attrs = if read_guard.is_some()
-                            && dirents.len() <= MAX_READDIR_PREFETCH_ENTRIES
-                        {
-                            HashMap::with_capacity(dirents.len())
+                        let prefetch_attrs = read_guard.is_some()
+                            && cur_vfs_rev.is_some()
+                            && dirents.len() <= MAX_READDIR_PREFETCH_ENTRIES;
+                        let mut child_attrs = if prefetch_attrs {
+                            rustc_hash::FxHashMap::with_capacity_and_hasher(
+                                dirents.len(),
+                                Default::default(),
+                            )
                         } else {
-                            HashMap::new()
+                            rustc_hash::FxHashMap::default()
                         };
-                        if let Some(ref rg) = read_guard
-                            && dirents.len() <= MAX_READDIR_PREFETCH_ENTRIES
+                        if prefetch_attrs
+                            && let Some(ref rg) = read_guard
                         {
                             let dir_base_len = self.path_scratch.len();
                             let dir_is_root = self.path_scratch == "/";
@@ -2207,7 +2412,16 @@ impl P9ConnSession {
                                 self.path_scratch.push_str(&dent.name);
                                 match rg.lstat_shared(&self.path_scratch) {
                                     Ok(Some(st)) => {
-                                        child_attrs.insert(dent.name.as_str().into(), st);
+                                        let qid = stat_to_qid(
+                                            &st,
+                                            &self.path_scratch,
+                                            exp.export_hash,
+                                            vfs_epoch,
+                                        );
+                                        child_attrs.insert(
+                                            dent.name.as_str().into(),
+                                            PrefetchedChildMeta { stat: st, qid },
+                                        );
                                     }
                                     Ok(None) => {
                                         self.path_scratch.truncate(dir_base_len);
@@ -2282,6 +2496,7 @@ impl P9ConnSession {
                             has_plus: false,
                             child_attrs,
                             attr_vfs_epoch: vfs_epoch,
+                            attr_vfs_rev: cur_vfs_rev,
                             attr_mutation_gen: mutation_gen,
                             attr_cached_at: Instant::now(),
                         })
@@ -2750,14 +2965,14 @@ impl P9ConnSession {
 
                 // Fast path for single-component child walk (`nwname == 1`, the 99% case during
                 // `find` / `ls -laR` / `ENOENT` storms):
-                // 1. Check `ReaddirPlus` warm `child_attrs` with ZERO VFS lock & ZERO `lstat`.
+                // 1. Check rev-validated `Readdir`/`ReaddirPlus` warm `child_attrs` with ZERO `lstat`.
                 // 2. On miss, `lstat` in-place via `self.path_scratch` BEFORE allocating `rel_path`
                 //    so `ENOENT` / `EACCES` lookups perform ZERO heap allocations.
-                // 3. Store the resolved `VfsStat` in `prefetched_stat` for the immediate `TGETATTR`.
+                // 3. Store the resolved `(VfsStat, vfs_rev)` in `prefetched_stat` for `TGETATTR`.
                 if nwname == 1 && names[0] != "." && names[0] != ".." {
                     let name = names[0];
                     validate_component(name)?;
-                    let (base_rel_len, warm_st) = {
+                    let (base_rel_len, warm_meta, warm_rev) = {
                         let base = self.fids.get(&fid).ok_or(EBADF)?;
                         if base.invalidated {
                             return Err(ESTALE);
@@ -2780,32 +2995,53 @@ impl P9ConnSession {
                             return Err(ENAMETOOLONG);
                         }
                         Self::map_path_into(&exp, &base.rel_path, &mut self.path_scratch);
-                        let warm_st = Self::lookup_warm_child_attr_in(
+                        let candidate = Self::find_warm_child_candidate(
                             &self.session_dir_cache,
                             &self.path_scratch,
                             base.dir_entries.as_ref(),
                             name,
                             self.seen_vfs_epoch,
                             self.local_mutation_gen,
-                        );
-                        (base.rel_path.len(), warm_st)
+                        )
+                        .map(|(rev, cached_at, entry)| (rev, cached_at, entry.clone()));
+                        let (warm, cur_rev) = if let Some((cached_rev, cached_at, entry)) = candidate
+                        {
+                            let cur_rev = vfs_get_rev_shared_or_lock(&self.cached_vfs);
+                            if is_attr_cache_fresh(
+                                cached_rev,
+                                cur_rev,
+                                entry.stat.rev,
+                                cached_at,
+                            ) {
+                                (Some(entry), cur_rev)
+                            } else {
+                                (None, cur_rev)
+                            }
+                        } else {
+                            (None, None)
+                        };
+                        (base.rel_path.len(), warm, cur_rev)
                     };
                     if self.path_scratch != "/" {
                         self.path_scratch.push('/');
                     }
                     self.path_scratch.push_str(name);
-                    let st = match warm_st {
-                        Some(st) => st,
-                        None => vfs_lstat_shared_or_lock(&self.cached_vfs, &self.path_scratch)
-                            .map_err(vfs_err_to_errno)?,
-                    };
                     let vfs_epoch = self.seen_vfs_epoch;
-                    let (qt, qver, qpath) =
-                        stat_to_qid(&st, &self.path_scratch, exp.export_hash, vfs_epoch);
+                    let (st, (qt, qver, qpath), stat_vfs_rev) = match warm_meta {
+                        Some(meta) => (meta.stat, meta.qid, warm_rev),
+                        None => {
+                            let (st, rev) =
+                                vfs_lstat_with_rev_shared_or_lock(&self.cached_vfs, &self.path_scratch)
+                                    .map_err(vfs_err_to_errno)?;
+                            let qid = stat_to_qid(&st, &self.path_scratch, exp.export_hash, vfs_epoch);
+                            (st, qid, rev)
+                        }
+                    };
                     let cur_is_dir = st.file_type == FileType::Dir;
-                    let prefetched = Some(CachedFidStat {
+                    let prefetched = stat_vfs_rev.map(|rev| CachedFidStat {
                         stat: st,
                         vfs_epoch,
+                        vfs_rev: Some(rev),
                         mutation_gen: self.local_mutation_gen,
                         cached_at: Instant::now(),
                     });
@@ -2853,7 +3089,7 @@ impl P9ConnSession {
                     return Ok(());
                 }
 
-                let (mut cur_rel, mut cur_is_dir) = {
+                let (mut cur_rel, mut cur_is_dir, base_dir_snap) = {
                     let base = self.get_valid_fid(fid)?;
                     if base.unlinked {
                         return Err(ENOENT);
@@ -2869,15 +3105,25 @@ impl P9ConnSession {
                         s.push_str(&base.rel_path);
                         s
                     };
-                    (rel, base.is_dir)
+                    (
+                        rel,
+                        base.is_dir,
+                        if nwname > 0 {
+                            base.dir_entries.clone()
+                        } else {
+                            None
+                        },
+                    )
                 };
                 let mut qids = [(0u8, 0u32, 0u64); 16];
                 let mut nqids = 0usize;
                 let mut last_stat: Option<VfsStat> = None;
+                let mut walk_vfs_rev: Option<i64> = None;
 
                 if nwname > 0 {
                     let vfs_epoch = self.seen_vfs_epoch;
                     let mut g = SharedWalkGuard::new(&self.cached_vfs)?;
+                    walk_vfs_rev = g.get_rev();
                     for (i, &name) in names[..nwname].iter().enumerate() {
                         if !cur_is_dir {
                             if i == 0 {
@@ -2887,6 +3133,7 @@ impl P9ConnSession {
                         }
                         let mut truncate_on_ok: Option<usize> = None;
                         let mut revert_on_err: Option<usize> = None;
+                        let mut warm_hit: Option<PrefetchedChildMeta> = None;
                         if name == "." {
                             Self::map_path_into(&exp, &cur_rel, &mut self.path_scratch);
                         } else if name == ".." {
@@ -2911,13 +3158,37 @@ impl P9ConnSession {
                                 }
                                 break;
                             }
+                            if walk_vfs_rev.is_some()
+                                && (!self.session_dir_cache.is_empty()
+                                    || (i == 0 && base_dir_snap.is_some()))
+                            {
+                                Self::map_path_into(&exp, &cur_rel, &mut self.parent_path_scratch);
+                                warm_hit = Self::lookup_warm_child_attr_in(
+                                    &self.session_dir_cache,
+                                    &self.parent_path_scratch,
+                                    if i == 0 { base_dir_snap.as_ref() } else { None },
+                                    name,
+                                    vfs_epoch,
+                                    self.local_mutation_gen,
+                                    walk_vfs_rev,
+                                );
+                            }
                             let prev_len = cur_rel.len();
                             if !cur_rel.is_empty() {
                                 cur_rel.push('/');
                             }
                             cur_rel.push_str(name);
-                            Self::map_path_into(&exp, &cur_rel, &mut self.path_scratch);
+                            if warm_hit.is_none() {
+                                Self::map_path_into(&exp, &cur_rel, &mut self.path_scratch);
+                            }
                             revert_on_err = Some(prev_len);
+                        }
+                        if let Some(meta) = warm_hit {
+                            qids[nqids] = meta.qid;
+                            nqids += 1;
+                            cur_is_dir = meta.stat.file_type == FileType::Dir;
+                            last_stat = Some(meta.stat);
+                            continue;
                         }
                         match g.lstat(&self.path_scratch) {
                             Ok(st) => {
@@ -2954,12 +3225,16 @@ impl P9ConnSession {
                     {
                         self.cached_dir_count = self.cached_dir_count.saturating_sub(1);
                     }
-                    let prefetched_stat = last_stat.map(|stat| CachedFidStat {
-                        stat,
-                        vfs_epoch: self.seen_vfs_epoch,
-                        mutation_gen: self.local_mutation_gen,
-                        cached_at: Instant::now(),
-                    });
+                    let prefetched_stat =
+                        last_stat.and_then(|stat| {
+                            walk_vfs_rev.map(|rev| CachedFidStat {
+                                stat,
+                                vfs_epoch: self.seen_vfs_epoch,
+                                vfs_rev: Some(rev),
+                                mutation_gen: self.local_mutation_gen,
+                                cached_at: Instant::now(),
+                            })
+                        });
                     self.fids.insert(
                         newfid,
                         FidState {
@@ -3560,25 +3835,33 @@ impl P9ConnSession {
                 let _mask = r.u64()?;
                 let vfs_epoch = self.seen_vfs_epoch;
                 let mutation_gen = self.local_mutation_gen;
-                let cached_st = {
-                    let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
+                let (open_ino_is_none, has_prefetched) = {
+                    let f = self.fids.get(&fid).ok_or(EBADF)?;
                     if f.invalidated {
                         return Err(ESTALE);
                     }
-                    if f.open_ino.is_none() {
-                        f.prefetched_stat.take().and_then(|c| {
-                            if c.vfs_epoch == vfs_epoch
-                                && c.mutation_gen == mutation_gen
-                                && c.cached_at.elapsed() < READDIR_ATTR_CACHE_TTL
-                            {
-                                Some(c.stat)
-                            } else {
-                                None
-                            }
-                        })
-                    } else {
-                        None
-                    }
+                    (f.open_ino.is_none(), f.prefetched_stat.is_some())
+                };
+                let cached_st = if open_ino_is_none && has_prefetched {
+                    let cur_vfs_rev = vfs_get_rev_shared_or_lock(&self.cached_vfs);
+                    let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
+                    f.prefetched_stat.take().and_then(|c| {
+                        if c.vfs_epoch == vfs_epoch
+                            && c.mutation_gen == mutation_gen
+                            && is_attr_cache_fresh(
+                                c.vfs_rev,
+                                cur_vfs_rev,
+                                c.stat.rev,
+                                c.cached_at,
+                            )
+                        {
+                            Some(c.stat)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
                 };
                 let f = self.fids.get(&fid).ok_or(EBADF)?;
                 let st = if let Some(st) = cached_st {
