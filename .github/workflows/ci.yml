@@ -254,8 +254,10 @@ jobs:
       - name: Build and package nanocell-ffi SDK
         run: node scripts/build-ffi.mjs --archive
 
-      - name: Run Rust FFI unit tests
-        run: cargo test -p nanocell-ffi --lib --release
+      - name: Run Rust common & FFI unit tests
+        run: |
+          cargo test -p nanocell-common --lib --release
+          cargo test -p nanocell-ffi --lib --release
 
       - name: Run standalone C11 FFI smoke test
         run: node scripts/test-ffi-smoke.mjs --from-dist

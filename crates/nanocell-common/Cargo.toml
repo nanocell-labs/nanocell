@@ -10,12 +10,14 @@ nanocell-vfs.workspace = true
 serde.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["net"] }
-libc.workspace = true
 base64 = "0.22"
 http = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

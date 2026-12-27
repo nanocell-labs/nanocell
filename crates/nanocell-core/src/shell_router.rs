@@ -196,7 +196,6 @@ fn is_core_devfs_name(name: &str) -> bool {
     )
 }
 
-/// Standard shell interpreters executed directly without inline shebang wrapping.
 /// Guard nested command substitutions against pathological recursion depth.
 const MAX_SUBST_DEPTH: usize = 16;
 
