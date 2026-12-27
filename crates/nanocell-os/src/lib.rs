@@ -35,7 +35,10 @@ pub use router::{
 };
 pub use vfs_sync::{DerivedHostPolicyPaths, VfsStageMirror, derive_host_policy_paths};
 #[cfg(feature = "wasm-os")]
-pub use wasm_os::{P9ProfileSnapshot, SwapDiskStatsSnapshot, WasmOsSandbox, WasmOsSandboxParams};
+pub use wasm_os::{
+    ENV_KERNEL_VARIANT, ENV_LAZY_EROFS, KernelVariant, P9ProfileSnapshot, SwapDiskStatsSnapshot,
+    WasmOsSandbox, WasmOsSandboxParams, lazy_erofs_enabled_from_env,
+};
 
 /// Detect whether the Wasm-Linux (`wasm-os`) backend is compiled into this binary.
 pub fn is_wasm_os_compiled() -> bool {

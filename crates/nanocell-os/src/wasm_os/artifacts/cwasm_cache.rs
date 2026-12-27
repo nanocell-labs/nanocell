@@ -341,6 +341,7 @@ pub(super) fn prebuilt_cwasm_candidates(ctx: &PrebuiltCwasmContext<'_>) -> Vec<(
         Some(s) if !s.is_empty() && s.eq_ignore_ascii_case("unkernel-headless") => {
             "unkernel-headless"
         }
+        Some(s) if !s.is_empty() && s.eq_ignore_ascii_case("unkernel-micro") => "unkernel-micro",
         _ => "unkernel",
     };
 

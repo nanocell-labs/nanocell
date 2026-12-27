@@ -107,6 +107,7 @@ fn memory_cache_isolates_engines_and_invalidates_deleted_distro_file() {
 
     let key = MemCacheKey {
         cache_root: dir.path().to_path_buf(),
+        kernel_variant: KernelVariant::Headless,
         effective_bundle_path: None,
         bundle_fp: None,
         distro: "custom".to_string(),
@@ -115,6 +116,7 @@ fn memory_cache_isolates_engines_and_invalidates_deleted_distro_file() {
         effective_base_url: None,
         p9_mount_opts: KWBOX_9P_MOUNT_OPTS_512K,
         prefer_raw_rootfs: true,
+        lazy_erofs: true,
     };
     let art1 = ResolvedArtifacts {
         module: mod1,
@@ -123,6 +125,7 @@ fn memory_cache_isolates_engines_and_invalidates_deleted_distro_file() {
         cmdline: "e1".to_string(),
         kernel_sha256: "sha1".to_string(),
         distro_file_path: Some(distro_file.clone()),
+        distro_lazy_source: None,
         distro_name: Some("custom".to_string()),
         distro_sha256: Some("0".repeat(64)),
     };
@@ -133,6 +136,7 @@ fn memory_cache_isolates_engines_and_invalidates_deleted_distro_file() {
         cmdline: "e2".to_string(),
         kernel_sha256: "sha2".to_string(),
         distro_file_path: Some(distro_file.clone()),
+        distro_lazy_source: None,
         distro_name: Some("custom".to_string()),
         distro_sha256: Some("1".repeat(64)),
     };
@@ -165,9 +169,9 @@ fn distro_index_cache_path_keys_mirrors_separately_from_default() {
     assert_eq!(
         urls,
         vec![
-            "https://cdn.jsdelivr.net/npm/@nanocell/unkernel@0.3.0/dist/unkernel.wasm",
-            "https://unpkg.com/@nanocell/unkernel@0.3.0/dist/unkernel.wasm",
-            "https://github.com/nanocell-labs/unkernel/releases/download/v0.3.0/unkernel.wasm",
+            "https://cdn.jsdelivr.net/npm/@nanocell/unkernel@0.3.0/dist/unkernel-headless.wasm",
+            "https://unpkg.com/@nanocell/unkernel@0.3.0/dist/unkernel-headless.wasm",
+            "https://github.com/nanocell-labs/unkernel/releases/download/v0.3.0/unkernel-headless.wasm",
         ]
     );
     assert_eq!(
@@ -2345,3 +2349,546 @@ fn reclaimable_host_stack_creator_executes_async_wasm_and_tracks_reclaim_telemet
         assert_eq!(telemetry.snapshot().cached_idle_stacks, 0);
     }
 }
+
+#[test]
+fn kernel_variant_selection_urls_digests_and_cache_isolation() {
+        assert_eq!(KernelVariant::default(), KernelVariant::Headless);
+        assert_eq!(DEFAULT_BUNDLE_SHA256, DEFAULT_HEADLESS_BUNDLE_SHA256);
+        assert_eq!(
+            KernelVariant::Headless.default_sha256(),
+            "b623bfde9049fdb8b0c6612fb21e43db013ac59b1fe7da2d85f03f2e6068aa28"
+        );
+        assert_eq!(
+            KernelVariant::Micro.default_sha256(),
+            "83314e4c662e8c7dd26aab5bb32934439ecb64c0d94d076ca7e7321513b77fc2"
+        );
+        assert_eq!(
+            KernelVariant::Full.default_sha256(),
+            "1f4ea6afdbe6994820b03bb2503eaea23c71b6cb0ba333c753216cc24e7a1740"
+        );
+
+        assert_eq!(KernelVariant::from_env_value(None), KernelVariant::Headless);
+        assert_eq!(
+            KernelVariant::from_env_value(Some("headless")),
+            KernelVariant::Headless
+        );
+        assert_eq!(
+            KernelVariant::from_env_value(Some(" MICRO ")),
+            KernelVariant::Micro
+        );
+        assert_eq!(
+            KernelVariant::from_env_value(Some("Full")),
+            KernelVariant::Full
+        );
+        assert_eq!(
+            KernelVariant::from_env_value(Some("unknown-variant")),
+            KernelVariant::Headless
+        );
+
+        // Distinct cache filenames guarantee switching variants never collides in ver_dir.
+        let filenames = [
+            KernelVariant::Headless.bundle_filename(),
+            KernelVariant::Micro.bundle_filename(),
+            KernelVariant::Full.bundle_filename(),
+        ];
+        assert_eq!(
+            filenames,
+            [
+                "unkernel-headless.wasm",
+                "unkernel-micro.wasm",
+                "unkernel.wasm"
+            ]
+        );
+        assert_ne!(filenames[0], filenames[1]);
+        assert_ne!(filenames[0], filenames[2]);
+        assert_ne!(filenames[1], filenames[2]);
+
+        assert_eq!(
+            bundle_urls_for_variant("0.3.0", None, KernelVariant::Headless),
+            vec![
+                "https://cdn.jsdelivr.net/npm/@nanocell/unkernel@0.3.0/dist/unkernel-headless.wasm",
+                "https://unpkg.com/@nanocell/unkernel@0.3.0/dist/unkernel-headless.wasm",
+                "https://github.com/nanocell-labs/unkernel/releases/download/v0.3.0/unkernel-headless.wasm",
+            ]
+        );
+        assert_eq!(
+            bundle_urls_for_variant("0.3.0", None, KernelVariant::Micro),
+            vec![
+                "https://cdn.jsdelivr.net/npm/@nanocell/unkernel@0.3.0/dist/unkernel-micro.wasm",
+                "https://unpkg.com/@nanocell/unkernel@0.3.0/dist/unkernel-micro.wasm",
+                "https://github.com/nanocell-labs/unkernel/releases/download/v0.3.0/unkernel-micro.wasm",
+            ]
+        );
+        assert_eq!(
+            bundle_urls_for_variant("0.3.0", None, KernelVariant::Full),
+            vec![
+                "https://cdn.jsdelivr.net/npm/@nanocell/unkernel@0.3.0/dist/unkernel.wasm",
+                "https://unpkg.com/@nanocell/unkernel@0.3.0/dist/unkernel.wasm",
+                "https://github.com/nanocell-labs/unkernel/releases/download/v0.3.0/unkernel.wasm",
+            ]
+        );
+        assert_eq!(
+            bundle_urls_for_variant(
+                "0.3.0",
+                Some("https://mirror.example.com"),
+                KernelVariant::Micro
+            ),
+            vec!["https://mirror.example.com/v0.3.0/unkernel-micro.wasm"]
+        );
+
+        // Offline lookup references each variant's distinct cached filename.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for variant in [
+            KernelVariant::Headless,
+            KernelVariant::Micro,
+            KernelVariant::Full,
+        ] {
+            let err = resolve_bundle_file(
+                None,
+                dir.path(),
+                DEFAULT_UNKERNEL_VERSION,
+                variant,
+                None,
+                true,
+                rt.handle(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(variant.bundle_filename()),
+                "expected offline error to mention {}, got: {err}",
+                variant.bundle_filename()
+            );
+        }
+    }
+
+    struct MockErofsServerStats {
+        head_requests: std::sync::atomic::AtomicUsize,
+        range_get_requests: std::sync::atomic::AtomicUsize,
+        full_get_requests: std::sync::atomic::AtomicUsize,
+        bytes_sent: std::sync::atomic::AtomicUsize,
+    }
+
+    fn spawn_mock_erofs_http_server(
+        rt: &tokio::runtime::Handle,
+        version: &str,
+        erofs_bytes: Vec<u8>,
+        advertise_ranges: bool,
+    ) -> (String, Arc<MockErofsServerStats>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let sha = sha256_hex(&erofs_bytes);
+        let index_body = format!(
+            r#"{{"distros":[{{"name":"alpine","file":"alpine.erofs","size":{},"sha256":"{}"}}]}}"#,
+            erofs_bytes.len(),
+            sha
+        );
+        let erofs = Arc::new(erofs_bytes);
+        let index_path = format!("/v{version}/distros.json");
+        let erofs_path = format!("/v{version}/alpine.erofs");
+        let stats = Arc::new(MockErofsServerStats {
+            head_requests: AtomicUsize::new(0),
+            range_get_requests: AtomicUsize::new(0),
+            full_get_requests: AtomicUsize::new(0),
+            bytes_sent: AtomicUsize::new(0),
+        });
+
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stats_bg = Arc::clone(&stats);
+
+        rt.spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let erofs = Arc::clone(&erofs);
+                let index_body = index_body.clone();
+                let index_path = index_path.clone();
+                let erofs_path = erofs_path.clone();
+                let stats = Arc::clone(&stats_bg);
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let mut total_read = 0usize;
+                    while total_read < req_buf.len() {
+                        match sock.read(&mut req_buf[total_read..]).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                total_read += n;
+                                if req_buf[..total_read].windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf[..total_read]);
+                    let mut lines = req_str.lines();
+                    let Some(first_line) = lines.next() else {
+                        return;
+                    };
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let mut range_hdr: Option<String> = None;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("range")
+                        {
+                            range_hdr = Some(v.trim().to_string());
+                        }
+                    }
+
+                    if path == index_path && method == "GET" {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            index_body.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(index_body.as_bytes()).await;
+                        return;
+                    }
+
+                    if path == erofs_path {
+                        if method == "HEAD" {
+                            stats.head_requests.fetch_add(1, Ordering::Relaxed);
+                            let accept_line = if advertise_ranges {
+                                "Accept-Ranges: bytes\r\n"
+                            } else {
+                                ""
+                            };
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\n{accept_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                                erofs.len()
+                            );
+                            let _ = sock.write_all(header.as_bytes()).await;
+                            return;
+                        }
+                        if method == "GET" {
+                            if advertise_ranges
+                                && let Some(ref rh) = range_hdr
+                                && let Some(spec) = rh.strip_prefix("bytes=")
+                                && let Some((s, e)) = spec.split_once('-')
+                                && let (Ok(start), Ok(end)) =
+                                    (s.parse::<usize>(), e.parse::<usize>())
+                                && start <= end
+                                && end < erofs.len()
+                            {
+                                let slice = &erofs[start..=end];
+                                stats.range_get_requests.fetch_add(1, Ordering::Relaxed);
+                                stats.bytes_sent.fetch_add(slice.len(), Ordering::Relaxed);
+                                let header = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    erofs.len(),
+                                    slice.len()
+                                );
+                                let _ = sock.write_all(header.as_bytes()).await;
+                                let _ = sock.write_all(slice).await;
+                                return;
+                            }
+                            stats.full_get_requests.fetch_add(1, Ordering::Relaxed);
+                            stats.bytes_sent.fetch_add(erofs.len(), Ordering::Relaxed);
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                erofs.len()
+                            );
+                            let _ = sock.write_all(header.as_bytes()).await;
+                            let _ = sock.write_all(&erofs).await;
+                            return;
+                        }
+                    }
+
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), stats)
+    }
+
+    #[test]
+    fn lazy_erofs_resolves_and_serves_reads_via_http_range_without_full_download() {
+        use std::sync::atomic::Ordering;
+        use crate::wasm_os::disk::open_lazy_erofs_disk;
+        use crate::wasm_os::lazy_erofs::{
+            HttpRangeFetcher, HttpRangeFetcherConfig, LazyRangeDiskConfig,
+        };
+
+        assert!(lazy_erofs_enabled_with_value(None));
+        assert!(lazy_erofs_enabled_with_value(Some("1")));
+        assert!(lazy_erofs_enabled_with_value(Some("true")));
+        assert!(!lazy_erofs_enabled_with_value(Some("0")));
+        assert!(!lazy_erofs_enabled_with_value(Some("false")));
+        assert!(!lazy_erofs_enabled_with_value(Some("off")));
+        assert!(!lazy_erofs_enabled_with_value(Some("NO")));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 512 KiB synthetic EROFS image (4 chunks at 128 KiB default chunk size).
+        let mut erofs = make_synthetic_erofs_bytes(512 * 1024);
+        for (i, b) in erofs.iter_mut().enumerate().skip(2048) {
+            *b = ((i * 31 + 17) & 0xff) as u8;
+        }
+        let expected_sha = sha256_hex(&erofs);
+
+        let (base_url, stats) =
+            spawn_mock_erofs_http_server(rt.handle(), "0.3.0-lazy", erofs.clone(), true);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ver_dir = dir.path().join("v0.3.0-lazy");
+        ensure_private_cache_dir(&ver_dir).unwrap();
+
+        let resolved = resolve_distro_artifact(
+            "alpine",
+            None,
+            &ver_dir,
+            "0.3.0-lazy",
+            Some(&base_url),
+            false,
+            true,
+            true,
+            rt.handle(),
+        )
+        .expect("lazy distro resolution must succeed");
+
+        assert!(resolved.file_path.is_none());
+        assert_eq!(resolved.name.as_deref(), Some("alpine"));
+        assert_eq!(resolved.sha256.as_deref(), Some(expected_sha.as_str()));
+        let lazy_src = resolved
+            .lazy_source
+            .expect("expected LazyDistroSource when server advertises Accept-Ranges: bytes");
+        assert_eq!(lazy_src.total_size, erofs.len() as u64);
+        assert_eq!(lazy_src.cache_base_path, ver_dir.join("alpine"));
+        assert_eq!(stats.head_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.full_get_requests.load(Ordering::Relaxed), 0);
+
+        let fetcher = HttpRangeFetcher::new(
+            HttpRangeFetcherConfig::new(&lazy_src.url),
+            rt.handle().clone(),
+        )
+        .unwrap();
+        let disk_cfg =
+            LazyRangeDiskConfig::from_base_path(&lazy_src.cache_base_path, lazy_src.total_size);
+        let disk = open_lazy_erofs_disk(disk_cfg, Arc::new(fetcher)).unwrap();
+
+        assert_eq!(disk.size(), erofs.len() as u64);
+        assert!(disk.read_only());
+
+        // Read superblock chunk (offset 0, 4 KiB) — must serve via HTTP Range without full download.
+        let mut head_buf = vec![0u8; 4096];
+        disk.read_at(0, &mut head_buf).unwrap();
+        assert_eq!(&head_buf[..], &erofs[..4096]);
+        assert_eq!(&head_buf[1024..1028], &EROFS_SUPER_MAGIC_V1);
+
+        // Sparse & bitmap cache files must live at `<ver_dir>/<distro>.erofs.{sparse,bitmap}`.
+        assert!(ver_dir.join("alpine.erofs.sparse").is_file());
+        assert!(ver_dir.join("alpine.erofs.bitmap").is_file());
+        assert!(!ver_dir.join("alpine.erofs").exists());
+        assert_eq!(stats.full_get_requests.load(Ordering::Relaxed), 0);
+        assert!(stats.range_get_requests.load(Ordering::Relaxed) >= 1);
+        assert!(
+            stats.bytes_sent.load(Ordering::Relaxed) < erofs.len(),
+            "lazy range disk must fetch only requested chunks (sent {} of {} bytes)",
+            stats.bytes_sent.load(Ordering::Relaxed),
+            erofs.len()
+        );
+
+        // Second read from an already-fetched region hits sparse local cache with 0 new requests.
+        let range_reqs_before = stats.range_get_requests.load(Ordering::Relaxed);
+        let mut cached_buf = vec![0u8; 4096];
+        disk.read_at(4096, &mut cached_buf).unwrap();
+        assert_eq!(&cached_buf[..], &erofs[4096..8192]);
+        assert_eq!(
+            stats.range_get_requests.load(Ordering::Relaxed),
+            range_reqs_before
+        );
+    }
+
+    #[test]
+    fn lazy_erofs_falls_back_when_accept_ranges_absent_or_disabled_and_prefers_local_cache() {
+        use std::sync::atomic::Ordering;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let erofs = make_synthetic_erofs_bytes(256 * 1024);
+        let expected_sha = sha256_hex(&erofs);
+
+        // 1. Server does NOT advertise `Accept-Ranges: bytes` -> clean fallback to full download.
+        let (no_range_url, no_range_stats) =
+            spawn_mock_erofs_http_server(rt.handle(), "0.3.0-norng", erofs.clone(), false);
+        let dir1 = tempfile::tempdir().unwrap();
+        let ver_dir1 = dir1.path().join("v0.3.0-norng");
+        ensure_private_cache_dir(&ver_dir1).unwrap();
+
+        let res_no_range = resolve_distro_artifact(
+            "alpine",
+            None,
+            &ver_dir1,
+            "0.3.0-norng",
+            Some(&no_range_url),
+            false,
+            true,
+            true,
+            rt.handle(),
+        )
+        .expect("missing Accept-Ranges must fall back to full download");
+        assert!(res_no_range.lazy_source.is_none());
+        let local_path1 = res_no_range
+            .file_path
+            .expect("fallback must produce local full .erofs path");
+        assert_eq!(local_path1, ver_dir1.join("alpine.erofs"));
+        assert_eq!(res_no_range.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(fs::read(&local_path1).unwrap(), erofs);
+        assert_eq!(no_range_stats.head_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(no_range_stats.full_get_requests.load(Ordering::Relaxed), 1);
+
+        // 2. Opt-out (`lazy_erofs = false`, i.e. `NANOCELL_OS_LAZY_EROFS=0`) -> skips HEAD probe
+        //    and downloads full `.erofs`.
+        let (range_url, range_stats) =
+            spawn_mock_erofs_http_server(rt.handle(), "0.3.0-optout", erofs.clone(), true);
+        let dir2 = tempfile::tempdir().unwrap();
+        let ver_dir2 = dir2.path().join("v0.3.0-optout");
+        ensure_private_cache_dir(&ver_dir2).unwrap();
+
+        let res_optout = resolve_distro_artifact(
+            "alpine",
+            None,
+            &ver_dir2,
+            "0.3.0-optout",
+            Some(&range_url),
+            false,
+            true,
+            false,
+            rt.handle(),
+        )
+        .expect("lazy opt-out must download full .erofs");
+        assert!(res_optout.lazy_source.is_none());
+        let local_path2 = res_optout.file_path.expect("local .erofs path");
+        assert_eq!(local_path2, ver_dir2.join("alpine.erofs"));
+        assert_eq!(range_stats.head_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(range_stats.full_get_requests.load(Ordering::Relaxed), 1);
+
+        // 3. When a local full `.erofs` already exists, even with `lazy_erofs = true`, keep the
+        //    existing zero-copy local path without issuing any new HTTP requests.
+        let res_cached = resolve_distro_artifact(
+            "alpine",
+            None,
+            &ver_dir2,
+            "0.3.0-optout",
+            Some(&range_url),
+            false,
+            true,
+            true,
+            rt.handle(),
+        )
+        .expect("cached local .erofs must be reused directly");
+        assert!(res_cached.lazy_source.is_none());
+        assert_eq!(res_cached.file_path.as_deref(), Some(local_path2.as_path()));
+        assert_eq!(range_stats.head_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(range_stats.full_get_requests.load(Ordering::Relaxed), 1);
+
+        // 4. Direct WasmOsSandbox::open_distro_block_device test:
+        //    (a) opens LazyRangeDisk via HTTP Range without full download;
+        //    (b) when LazyRangeDisk init fails (e.g. obstructed sparse path), falls back cleanly
+        //        to verified full `.erofs` download.
+        let dir3 = tempfile::tempdir().unwrap();
+        let ver_dir3 = dir3.path().join("v0.3.0-sandbox");
+        ensure_private_cache_dir(&ver_dir3).unwrap();
+        let (sb_url, sb_stats) =
+            spawn_mock_erofs_http_server(rt.handle(), "0.3.0-sandbox", erofs.clone(), true);
+        let resolved_sb = resolve_distro_artifact(
+            "alpine",
+            None,
+            &ver_dir3,
+            "0.3.0-sandbox",
+            Some(&sb_url),
+            false,
+            true,
+            true,
+            rt.handle(),
+        )
+        .unwrap();
+        let lazy_src_sb = resolved_sb.lazy_source.clone().unwrap();
+
+        let engine = Engine::default();
+        let dummy_mod = Module::new(&engine, b"\0asm\x01\0\0\0").unwrap();
+        let fake_artifacts = ResolvedArtifacts {
+            module: dummy_mod,
+            initrd: Arc::new(Vec::new()),
+            datadisk_template: Arc::new(Vec::new()),
+            cmdline: String::new(),
+            kernel_sha256: "0".repeat(64),
+            distro_file_path: None,
+            distro_lazy_source: Some(lazy_src_sb.clone()),
+            distro_name: Some("alpine".to_string()),
+            distro_sha256: Some(expected_sha.clone()),
+        };
+
+        let vfs = nanocell_engine::new_shared_vfs(Box::new(nanocell_vfs::MemoryVfs::new()));
+        let sandbox = crate::wasm_os::WasmOsSandbox::new(crate::wasm_os::WasmOsSandboxParams {
+            config: crate::config::WasmOsConfig {
+                distro: Some("alpine".to_string()),
+                ..crate::config::WasmOsConfig::default()
+            },
+            mount_path: "/work".to_string(),
+            vfs_base_prefix: "/work".to_string(),
+            home_dir: None,
+            extra_mounts: Vec::new(),
+            default_vfs: vfs,
+            default_network_policy: Arc::new(nanocell_engine::NetworkPolicy::default()),
+            cache_dir: Some(dir3.path().to_path_buf()),
+            data_dir: None,
+            runtime_handle: rt.handle().clone(),
+        })
+        .unwrap();
+
+        let lazy_dev = sandbox
+            .open_distro_block_device(&fake_artifacts)
+            .unwrap()
+            .expect("lazy block device");
+        let mut sb_buf = vec![0u8; 4096];
+        lazy_dev.read_at(0, &mut sb_buf).unwrap();
+        assert_eq!(&sb_buf[..], &erofs[..4096]);
+        assert_eq!(sb_stats.full_get_requests.load(Ordering::Relaxed), 0);
+        assert!(sb_stats.range_get_requests.load(Ordering::Relaxed) >= 1);
+
+        // Obstruct `<base>.erofs.sparse` with a directory so `open_lazy_erofs_disk` fails and
+        // verify `WasmOsSandbox::open_distro_block_device` falls back cleanly to full download.
+        let dir4 = tempfile::tempdir().unwrap();
+        let ver_dir4 = dir4.path().join("v0.3.0-sandbox");
+        ensure_private_cache_dir(&ver_dir4).unwrap();
+        fs::create_dir_all(ver_dir4.join("alpine.erofs.sparse")).unwrap();
+        let mut obstructed_artifacts = fake_artifacts;
+        obstructed_artifacts.distro_lazy_source = Some(LazyDistroSource {
+            url: lazy_src_sb.url,
+            total_size: lazy_src_sb.total_size,
+            cache_base_path: ver_dir4.join("alpine"),
+            full_cache_path: ver_dir4.join("alpine.erofs"),
+            sha256: Some(expected_sha),
+        });
+        let fallback_dev = sandbox
+            .open_distro_block_device(&obstructed_artifacts)
+            .unwrap()
+            .expect("fallback local block device");
+        let mut fb_buf = vec![0u8; 4096];
+        fallback_dev.read_at(0, &mut fb_buf).unwrap();
+        assert_eq!(&fb_buf[..], &erofs[..4096]);
+        assert!(ver_dir4.join("alpine.erofs").is_file());
+        assert_eq!(sb_stats.full_get_requests.load(Ordering::Relaxed), 1);
+    }

@@ -2253,6 +2253,7 @@ mod tests {
             cmdline: "console=hvc0".to_string(),
             kernel_sha256: format!("sha256-{key}"),
             distro_file_path: Some(distro_path),
+            distro_lazy_source: None,
             distro_name: Some("alpine".to_string()),
             distro_sha256: Some(format!("distro-{key}")),
         };

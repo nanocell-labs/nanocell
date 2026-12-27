@@ -45,9 +45,106 @@ use crate::wasm_os::sync_util::{fill_random_best_effort, lock_or_recover};
 /// Pinned `@nanocell/unkernel` release verified with Nanocell's pure-Rust host ABI.
 pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261227-f146d71";
 
-/// Verified SHA-256 digest of `unkernel.wasm` for [`DEFAULT_UNKERNEL_VERSION`].
-pub const DEFAULT_BUNDLE_SHA256: &str =
+/// Verified SHA-256 digest of `unkernel-headless.wasm` (default variant) for [`DEFAULT_UNKERNEL_VERSION`].
+pub const DEFAULT_HEADLESS_BUNDLE_SHA256: &str =
+    "b623bfde9049fdb8b0c6612fb21e43db013ac59b1fe7da2d85f03f2e6068aa28";
+
+/// Verified SHA-256 digest of `unkernel-micro.wasm` for [`DEFAULT_UNKERNEL_VERSION`].
+pub const DEFAULT_MICRO_BUNDLE_SHA256: &str =
+    "83314e4c662e8c7dd26aab5bb32934439ecb64c0d94d076ca7e7321513b77fc2";
+
+/// Verified SHA-256 digest of `unkernel.wasm` (full variant) for [`DEFAULT_UNKERNEL_VERSION`].
+pub const DEFAULT_FULL_BUNDLE_SHA256: &str =
     "1f4ea6afdbe6994820b03bb2503eaea23c71b6cb0ba333c753216cc24e7a1740";
+
+/// Verified SHA-256 digest of the default kernel bundle (`unkernel-headless.wasm`) for [`DEFAULT_UNKERNEL_VERSION`].
+pub const DEFAULT_BUNDLE_SHA256: &str = DEFAULT_HEADLESS_BUNDLE_SHA256;
+
+/// Environment variable selecting the `@nanocell/unkernel` kernel bundle variant
+/// (`headless` [default], `micro`, or `full`). Ignored when an explicit `bundle_path` or
+/// `NANOCELL_OS_BUNDLE_PATH`/`UNKERNEL_BUNDLE_PATH` is set.
+pub const ENV_KERNEL_VARIANT: &str = "NANOCELL_OS_KERNEL_VARIANT";
+
+/// Environment variable controlling on-demand HTTP-Range sparse EROFS (`LazyRangeDisk`)
+/// for uncached remote distros (`1`/default = enabled; `0`/`false`/`off`/`no` = full download).
+pub const ENV_LAZY_EROFS: &str = "NANOCELL_OS_LAZY_EROFS";
+
+/// Selectable `@nanocell/unkernel` kernel bundle variant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum KernelVariant {
+    /// Headless kernel without DRM/FB/audio/USB/input (`unkernel-headless.wasm`, default).
+    #[default]
+    Headless,
+    /// Minimal micro kernel (`unkernel-micro.wasm`).
+    Micro,
+    /// Full kernel bundle (`unkernel.wasm`).
+    Full,
+}
+
+impl KernelVariant {
+    /// Parse a variant selector string (`headless`, `micro`, `full`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "headless" => Some(Self::Headless),
+            "micro" => Some(Self::Micro),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    /// Resolve the active [`KernelVariant`] from `NANOCELL_OS_KERNEL_VARIANT`
+    /// (defaulting to [`KernelVariant::Headless`] when unset or unrecognized).
+    pub fn from_env() -> Self {
+        Self::from_env_value(std::env::var(ENV_KERNEL_VARIANT).ok().as_deref())
+    }
+
+    pub(crate) fn from_env_value(raw: Option<&str>) -> Self {
+        raw.and_then(Self::parse).unwrap_or(Self::Headless)
+    }
+
+    /// Canonical variant identifier (`"headless"`, `"micro"`, or `"full"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Headless => "headless",
+            Self::Micro => "micro",
+            Self::Full => "full",
+        }
+    }
+
+    /// Remote artifact & local cache filename for this variant. Distinct filenames ensure
+    /// switching variants never collides in `~/.cache/nanocell/os-images/v<version>/`.
+    pub const fn bundle_filename(self) -> &'static str {
+        match self {
+            Self::Headless => "unkernel-headless.wasm",
+            Self::Micro => "unkernel-micro.wasm",
+            Self::Full => "unkernel.wasm",
+        }
+    }
+
+    /// Verified SHA-256 digest for [`DEFAULT_UNKERNEL_VERSION`].
+    pub const fn default_sha256(self) -> &'static str {
+        match self {
+            Self::Headless => DEFAULT_BUNDLE_SHA256,
+            Self::Micro => DEFAULT_MICRO_BUNDLE_SHA256,
+            Self::Full => DEFAULT_FULL_BUNDLE_SHA256,
+        }
+    }
+}
+
+pub(crate) fn lazy_erofs_enabled_with_value(raw: Option<&str>) -> bool {
+    let Some(val) = raw else {
+        return true;
+    };
+    !matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Returns `true` unless the user explicitly opted out via `NANOCELL_OS_LAZY_EROFS=0|false|off|no`.
+pub fn lazy_erofs_enabled_from_env() -> bool {
+    lazy_erofs_enabled_with_value(std::env::var(ENV_LAZY_EROFS).ok().as_deref())
+}
 
 const RELEASE_REPO: &str = "nanocell-labs/unkernel";
 const NPM_PACKAGE: &str = "@nanocell/unkernel";
@@ -378,6 +475,21 @@ struct DistroEntry {
     raw_zst_sha256: Option<String>,
 }
 
+/// Resolved remote HTTP-Range EROFS source ready to open via [`crate::wasm_os::disk::open_lazy_erofs_disk`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LazyDistroSource {
+    /// Remote uncompressed `.erofs` URL verified to advertise `Accept-Ranges: bytes`.
+    pub url: String,
+    /// Verified logical byte size of the remote `.erofs` image.
+    pub total_size: u64,
+    /// Sparse cache base path (`<ver_dir>/<distro>` -> `<ver_dir>/<distro>.erofs.{sparse,bitmap}`).
+    pub cache_base_path: PathBuf,
+    /// Local path used if `LazyRangeDisk` initialization fails and falls back to full download.
+    pub full_cache_path: PathBuf,
+    /// Optional expected SHA-256 digest of the full remote `.erofs` image (from `distros.json`).
+    pub sha256: Option<String>,
+}
+
 /// Resolved kernel module and boot payloads ready to instantiate a Linux micro-VM.
 #[derive(Clone)]
 pub(crate) struct ResolvedArtifacts {
@@ -387,6 +499,7 @@ pub(crate) struct ResolvedArtifacts {
     pub cmdline: String,
     pub kernel_sha256: String,
     pub distro_file_path: Option<PathBuf>,
+    pub distro_lazy_source: Option<LazyDistroSource>,
     pub distro_name: Option<String>,
     pub distro_sha256: Option<String>,
 }
@@ -406,6 +519,7 @@ pub(crate) struct ArtifactRequest<'a> {
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct MemCacheKey {
     cache_root: PathBuf,
+    kernel_variant: KernelVariant,
     effective_bundle_path: Option<PathBuf>,
     bundle_fp: Option<DiskFileFingerprint>,
     distro: String,
@@ -414,6 +528,7 @@ struct MemCacheKey {
     effective_base_url: Option<String>,
     p9_mount_opts: &'static str,
     prefer_raw_rootfs: bool,
+    lazy_erofs: bool,
 }
 
 fn memory_cache() -> &'static Mutex<VecDeque<(MemCacheKey, ResolvedArtifacts)>> {
@@ -615,15 +730,25 @@ fn resolve_artifact_base(explicit: Option<&str>) -> Result<Option<String>> {
     Ok(Some(trimmed.trim_end_matches('/').to_string()))
 }
 
-fn bundle_urls(version: &str, base_override: Option<&str>) -> Vec<String> {
+fn bundle_urls_for_variant(
+    version: &str,
+    base_override: Option<&str>,
+    variant: KernelVariant,
+) -> Vec<String> {
+    let filename = variant.bundle_filename();
     if let Some(base) = base_override {
-        return vec![format!("{base}/v{version}/unkernel.wasm")];
+        return vec![format!("{base}/v{version}/{filename}")];
     }
     vec![
-        format!("https://cdn.jsdelivr.net/npm/{NPM_PACKAGE}@{version}/dist/unkernel.wasm"),
-        format!("https://unpkg.com/{NPM_PACKAGE}@{version}/dist/unkernel.wasm"),
-        format!("https://github.com/{RELEASE_REPO}/releases/download/v{version}/unkernel.wasm"),
+        format!("https://cdn.jsdelivr.net/npm/{NPM_PACKAGE}@{version}/dist/{filename}"),
+        format!("https://unpkg.com/{NPM_PACKAGE}@{version}/dist/{filename}"),
+        format!("https://github.com/{RELEASE_REPO}/releases/download/v{version}/{filename}"),
     ]
+}
+
+#[cfg(test)]
+fn bundle_urls(version: &str, base_override: Option<&str>) -> Vec<String> {
+    bundle_urls_for_variant(version, base_override, KernelVariant::default())
 }
 
 fn distro_base_url(version: &str, base_override: Option<&str>) -> String {
@@ -661,12 +786,15 @@ fn upstream_unkernel_cache_dirs() -> Vec<PathBuf> {
 /// Prepare (resolve/download/verify/compile/cache) the kernel module and optional distro disk.
 pub(crate) fn prepare_artifacts(req: &ArtifactRequest<'_>) -> Result<ResolvedArtifacts> {
     let base_override = resolve_artifact_base(req.artifact_base_url)?;
+    let kernel_variant = KernelVariant::from_env();
     let effective_bundle_path = resolve_effective_bundle_override(req.bundle_path);
     let effective_distro_path = resolve_effective_distro_override(req.distro, req.distro_path);
     let p9_mount_opts = resolve_9p_mount_opts_from_env();
     let prefer_raw_rootfs = prefer_raw_rootfs_from_env();
+    let lazy_erofs = lazy_erofs_enabled_from_env();
     let key = MemCacheKey {
         cache_root: req.cache_root.to_path_buf(),
+        kernel_variant,
         bundle_fp: effective_bundle_path
             .as_deref()
             .and_then(disk_file_fingerprint),
@@ -679,6 +807,7 @@ pub(crate) fn prepare_artifacts(req: &ArtifactRequest<'_>) -> Result<ResolvedArt
         effective_base_url: base_override.clone(),
         p9_mount_opts,
         prefer_raw_rootfs,
+        lazy_erofs,
     };
     if let Some(hit) = memory_cache_lookup(&key, req.engine) {
         if req.cpus > 1 && hit.module.get_export("kw_secondary_entry").is_none() {
@@ -696,12 +825,13 @@ pub(crate) fn prepare_artifacts(req: &ArtifactRequest<'_>) -> Result<ResolvedArt
         effective_bundle_path.as_deref(),
         &ver_dir,
         version,
+        kernel_variant,
         base_override.as_deref(),
         req.offline,
         req.runtime_handle,
     )?;
 
-    let (distro_file_path, distro_name, distro_sha256) = resolve_distro_file(
+    let resolved_distro = resolve_distro_artifact(
         req.distro,
         effective_distro_path.as_deref(),
         &ver_dir,
@@ -709,6 +839,7 @@ pub(crate) fn prepare_artifacts(req: &ArtifactRequest<'_>) -> Result<ResolvedArt
         base_override.as_deref(),
         req.offline,
         prefer_raw_rootfs,
+        lazy_erofs,
         req.runtime_handle,
     )?;
 
@@ -768,9 +899,10 @@ pub(crate) fn prepare_artifacts(req: &ArtifactRequest<'_>) -> Result<ResolvedArt
         datadisk_template: compiled.datadisk,
         cmdline: compiled.cmdline,
         kernel_sha256: compiled.kernel_sha256,
-        distro_file_path,
-        distro_name,
-        distro_sha256,
+        distro_file_path: resolved_distro.file_path,
+        distro_lazy_source: resolved_distro.lazy_source,
+        distro_name: resolved_distro.name,
+        distro_sha256: resolved_distro.sha256,
     };
 
     memory_cache_insert(key, req.engine, resolved.clone());
@@ -858,6 +990,7 @@ fn resolve_bundle_file(
     explicit: Option<&Path>,
     ver_dir: &Path,
     version: &str,
+    variant: KernelVariant,
     base_override: Option<&str>,
     offline: bool,
     rt: &tokio::runtime::Handle,
@@ -880,42 +1013,44 @@ fn resolve_bundle_file(
         }
     }
 
-    let cached = ver_dir.join("unkernel.wasm");
-    if bundle_file_matches(ver_dir, &cached, DEFAULT_BUNDLE_SHA256) {
-        return Ok((cached, Some(DEFAULT_BUNDLE_SHA256.to_string())));
+    let filename = variant.bundle_filename();
+    let expected_sha = variant.default_sha256();
+    let cached = ver_dir.join(filename);
+    if bundle_file_matches(ver_dir, &cached, expected_sha) {
+        return Ok((cached, Some(expected_sha.to_string())));
     }
 
     if offline {
         bail!(
-            "unkernel.wasm is not cached at {} and offline mode is enabled (provide wasmOs.bundlePath or disable offline)",
+            "{filename} is not cached at {} and offline mode is enabled (provide wasmOs.bundlePath or disable offline)",
             cached.display()
         );
     }
 
     let _lock = DiskLockGuard::acquire_wait(&cached, ARTIFACT_LOCK_WAIT)?;
-    if bundle_file_matches(ver_dir, &cached, DEFAULT_BUNDLE_SHA256) {
-        return Ok((cached, Some(DEFAULT_BUNDLE_SHA256.to_string())));
+    if bundle_file_matches(ver_dir, &cached, expected_sha) {
+        return Ok((cached, Some(expected_sha.to_string())));
     }
 
-    let urls = bundle_urls(version, base_override);
+    let urls = bundle_urls_for_variant(version, base_override, variant);
     let mut last_err = None;
     for url in &urls {
         match rt.block_on(download_file_verified(
             url,
             &cached,
-            DEFAULT_BUNDLE_SHA256,
+            expected_sha,
             None,
             MAX_BUNDLE_BYTES,
         )) {
             Ok(()) => {
-                write_verified_sha256(ver_dir, &cached, DEFAULT_BUNDLE_SHA256);
-                return Ok((cached, Some(DEFAULT_BUNDLE_SHA256.to_string())));
+                write_verified_sha256(ver_dir, &cached, expected_sha);
+                return Ok((cached, Some(expected_sha.to_string())));
             }
             Err(e) => last_err = Some(format!("{url}: {e}")),
         }
     }
     bail!(
-        "failed to download unkernel.wasm: {}",
+        "failed to download {filename}: {}",
         last_err.unwrap_or_else(|| "no download URLs configured".to_string())
     )
 }
@@ -1193,16 +1328,15 @@ fn materialize_direct_distro_path(ver_dir: &Path, path: &Path) -> Result<(PathBu
     Ok((path.to_path_buf(), sha))
 }
 
-fn try_resolve_raw_named_distro(
+/// Check for already-cached local raw EROFS artifacts (or locally cached raw wire archives)
+/// without performing any network downloads.
+fn try_resolve_cached_raw_named_distro(
     name: &str,
     entry: &DistroEntry,
     ver_dir: &Path,
     version: &str,
-    base: &str,
-    offline: bool,
-    rt: &tokio::runtime::Handle,
 ) -> Option<(PathBuf, String)> {
-    // 1. Index-declared raw EROFS or whole-file compressed raw EROFS (e.g. `alpine-raw.erofs.zst`).
+    // 1. Index-declared raw EROFS or locally cached whole-file compressed raw EROFS.
     if entry.raw_file.is_some() || entry.raw_zst_file.is_some() {
         let raw_filename = entry
             .raw_file
@@ -1210,7 +1344,6 @@ fn try_resolve_raw_named_distro(
             .unwrap_or_else(|| format!("{name}-raw.erofs"));
         let raw_local = ver_dir.join(&raw_filename);
 
-        // Reuse existing locally cached or upstream-cached uncompressed raw `.erofs`.
         if let (Some(exp_size), Some(exp_sha)) = (entry.raw_size, entry.raw_sha256.as_deref()) {
             let mut raw_cands = vec![raw_local.clone()];
             for up_root in upstream_unkernel_cache_dirs() {
@@ -1227,7 +1360,6 @@ fn try_resolve_raw_named_distro(
             return Some((raw_local, sha));
         }
 
-        // If `raw_zst_file` (+ verified size & sha256) is declared, unpack from local cache or download.
         if let (Some(zst_file), Some(zst_size), Some(zst_sha)) = (
             entry.raw_zst_file.as_deref(),
             entry.raw_zst_size,
@@ -1257,73 +1389,6 @@ fn try_resolve_raw_named_distro(
                         return Some((raw_local, raw_sha));
                     }
                 }
-                if !offline {
-                    let mut rand = [0u8; 6];
-                    fill_random_best_effort(&mut rand);
-                    let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
-                    let wire_tmp = ver_dir.join(format!(
-                        ".{zst_file}.wire-{}-{hex}",
-                        std::process::id()
-                    ));
-                    let url = format!("{base}{zst_file}");
-                    let dl_ok = rt
-                        .block_on(download_file_verified(
-                            &url,
-                            &wire_tmp,
-                            zst_sha,
-                            Some(zst_size),
-                            MAX_DISTRO_BYTES,
-                        ))
-                        .is_ok();
-                    if dl_ok {
-                        let unpacked = unpack_compressed_erofs_to_cache(
-                            &wire_tmp,
-                            fmt,
-                            ver_dir,
-                            &raw_local,
-                            entry.raw_size,
-                            entry.raw_sha256.as_deref(),
-                        );
-                        let _ = fs::remove_file(&wire_tmp);
-                        if let Ok(raw_sha) = unpacked {
-                            return Some((raw_local, raw_sha));
-                        }
-                    } else {
-                        let _ = fs::remove_file(&wire_tmp);
-                    }
-                }
-            }
-        }
-
-        // Direct uncompressed `raw_file` download fallback when no `raw_zst_file` was used.
-        if !offline
-            && let (Some(rf), Some(exp_size), Some(exp_sha)) = (
-                entry.raw_file.as_deref(),
-                entry.raw_size,
-                entry.raw_sha256.as_deref(),
-            )
-            && let Ok(_lock) = DiskLockGuard::acquire_wait(&raw_local, ARTIFACT_LOCK_WAIT)
-        {
-            if file_matches_size_and_sha(ver_dir, &raw_local, exp_size, exp_sha)
-                && has_erofs_superblock_magic(&raw_local)
-            {
-                return Some((raw_local, exp_sha.to_ascii_lowercase()));
-            }
-            let url = format!("{base}{rf}");
-            if rt
-                .block_on(download_file_verified(
-                    &url,
-                    &raw_local,
-                    exp_sha,
-                    Some(exp_size),
-                    MAX_DISTRO_BYTES,
-                ))
-                .is_ok()
-                && has_erofs_superblock_magic(&raw_local)
-            {
-                let norm = exp_sha.to_ascii_lowercase();
-                write_verified_sha256(ver_dir, &raw_local, &norm);
-                return Some((raw_local, norm));
             }
         }
         return None;
@@ -1359,8 +1424,180 @@ fn try_resolve_raw_named_distro(
     None
 }
 
+/// Download a remote index-declared raw EROFS (`raw_zst_file` or `raw_file`) into `ver_dir`.
+fn try_download_raw_named_distro(
+    name: &str,
+    entry: &DistroEntry,
+    ver_dir: &Path,
+    base: &str,
+    rt: &tokio::runtime::Handle,
+) -> Option<(PathBuf, String)> {
+    if entry.raw_file.is_none() && entry.raw_zst_file.is_none() {
+        return None;
+    }
+    let raw_filename = entry
+        .raw_file
+        .clone()
+        .unwrap_or_else(|| format!("{name}-raw.erofs"));
+    let raw_local = ver_dir.join(&raw_filename);
+
+    if let (Some(zst_file), Some(zst_size), Some(zst_sha)) = (
+        entry.raw_zst_file.as_deref(),
+        entry.raw_zst_size,
+        entry.raw_zst_sha256.as_deref(),
+    ) {
+        let fmt = if zst_file.to_ascii_lowercase().ends_with(".gz") {
+            CompressedErofsFormat::Gzip
+        } else {
+            CompressedErofsFormat::Zstd
+        };
+        if can_decompress_format(fmt) {
+            let mut rand = [0u8; 6];
+            fill_random_best_effort(&mut rand);
+            let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+            let wire_tmp = ver_dir.join(format!(
+                ".{zst_file}.wire-{}-{hex}",
+                std::process::id()
+            ));
+            let url = format!("{base}{zst_file}");
+            let dl_ok = rt
+                .block_on(download_file_verified(
+                    &url,
+                    &wire_tmp,
+                    zst_sha,
+                    Some(zst_size),
+                    MAX_DISTRO_BYTES,
+                ))
+                .is_ok();
+            if dl_ok {
+                let unpacked = unpack_compressed_erofs_to_cache(
+                    &wire_tmp,
+                    fmt,
+                    ver_dir,
+                    &raw_local,
+                    entry.raw_size,
+                    entry.raw_sha256.as_deref(),
+                );
+                let _ = fs::remove_file(&wire_tmp);
+                if let Ok(raw_sha) = unpacked {
+                    return Some((raw_local, raw_sha));
+                }
+            } else {
+                let _ = fs::remove_file(&wire_tmp);
+            }
+        }
+    }
+
+    if let (Some(rf), Some(exp_size), Some(exp_sha)) = (
+        entry.raw_file.as_deref(),
+        entry.raw_size,
+        entry.raw_sha256.as_deref(),
+    ) && let Ok(_lock) = DiskLockGuard::acquire_wait(&raw_local, ARTIFACT_LOCK_WAIT)
+    {
+        if file_matches_size_and_sha(ver_dir, &raw_local, exp_size, exp_sha)
+            && has_erofs_superblock_magic(&raw_local)
+        {
+            return Some((raw_local, exp_sha.to_ascii_lowercase()));
+        }
+        let url = format!("{base}{rf}");
+        if rt
+            .block_on(download_file_verified(
+                &url,
+                &raw_local,
+                exp_sha,
+                Some(exp_size),
+                MAX_DISTRO_BYTES,
+            ))
+            .is_ok()
+            && has_erofs_superblock_magic(&raw_local)
+        {
+            let norm = exp_sha.to_ascii_lowercase();
+            write_verified_sha256(ver_dir, &raw_local, &norm);
+            return Some((raw_local, norm));
+        }
+    }
+    None
+}
+
+/// Probe remote uncompressed `.erofs` URLs for HTTP byte-range support (`Accept-Ranges: bytes` +
+/// `Content-Length`) so uncached named distros can boot via [`crate::wasm_os::lazy_erofs::LazyRangeDisk`].
+fn try_resolve_lazy_named_distro(
+    name: &str,
+    entry: &DistroEntry,
+    ver_dir: &Path,
+    base: &str,
+    prefer_raw_rootfs: bool,
+    rt: &tokio::runtime::Handle,
+) -> Option<LazyDistroSource> {
+    let mut candidates: Vec<(String, Option<u64>, Option<String>, PathBuf)> = Vec::new();
+    if prefer_raw_rootfs && let Some(ref rf) = entry.raw_file {
+        candidates.push((
+            format!("{base}{rf}"),
+            entry.raw_size,
+            entry.raw_sha256.as_ref().map(|s| s.to_ascii_lowercase()),
+            ver_dir.join(rf),
+        ));
+    }
+    candidates.push((
+        format!("{base}{}", entry.file),
+        Some(entry.size),
+        Some(entry.sha256.to_ascii_lowercase()),
+        ver_dir.join(&entry.file),
+    ));
+
+    for (url, expected_size, expected_sha, full_cache_path) in candidates {
+        if let Ok(Some(total_size)) = rt.block_on(probe_http_range_support(&url, expected_size)) {
+            return Some(LazyDistroSource {
+                url,
+                total_size,
+                cache_base_path: ver_dir.join(name),
+                full_cache_path,
+                sha256: expected_sha,
+            });
+        }
+    }
+    None
+}
+
+/// Download a complete verified `.erofs` image into `src.full_cache_path` when
+/// `LazyRangeDisk` initialization fails at runtime.
+pub(crate) fn download_lazy_distro_full_fallback(
+    src: &LazyDistroSource,
+    rt: &tokio::runtime::Handle,
+) -> Result<PathBuf> {
+    let ver_dir = src
+        .full_cache_path
+        .parent()
+        .ok_or_else(|| format_err!("lazy distro fallback path missing parent directory"))?;
+    let expected_sha = src
+        .sha256
+        .as_deref()
+        .ok_or_else(|| format_err!("lazy distro fallback missing expected SHA-256 digest"))?;
+    let _lock = DiskLockGuard::acquire_wait(&src.full_cache_path, ARTIFACT_LOCK_WAIT)?;
+    if file_matches_size_and_sha(ver_dir, &src.full_cache_path, src.total_size, expected_sha) {
+        return Ok(src.full_cache_path.clone());
+    }
+    rt.block_on(download_file_verified(
+        &src.url,
+        &src.full_cache_path,
+        expected_sha,
+        Some(src.total_size),
+        MAX_DISTRO_BYTES,
+    ))?;
+    write_verified_sha256(ver_dir, &src.full_cache_path, expected_sha);
+    Ok(src.full_cache_path.clone())
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedDistro {
+    file_path: Option<PathBuf>,
+    lazy_source: Option<LazyDistroSource>,
+    name: Option<String>,
+    sha256: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn resolve_distro_file(
+fn resolve_distro_artifact(
     distro: &str,
     explicit_path: Option<&Path>,
     ver_dir: &Path,
@@ -1368,14 +1605,20 @@ fn resolve_distro_file(
     base_override: Option<&str>,
     offline: bool,
     prefer_raw_rootfs: bool,
+    lazy_erofs: bool,
     rt: &tokio::runtime::Handle,
-) -> Result<(Option<PathBuf>, Option<String>, Option<String>)> {
+) -> Result<ResolvedDistro> {
     if let Some(p) = explicit_path {
         if !p.is_file() {
             bail!("distro image not found at {}", p.display());
         }
         let (resolved_path, sha) = materialize_direct_distro_path(ver_dir, p)?;
-        return Ok((Some(resolved_path), Some(distro.to_string()), sha));
+        return Ok(ResolvedDistro {
+            file_path: Some(resolved_path),
+            lazy_source: None,
+            name: Some(distro.to_string()),
+            sha256: sha,
+        });
     }
 
     let trimmed = distro.trim();
@@ -1383,7 +1626,12 @@ fn resolve_distro_file(
         || trimmed.eq_ignore_ascii_case("busybox")
         || trimmed.eq_ignore_ascii_case("none")
     {
-        return Ok((None, None, None));
+        return Ok(ResolvedDistro {
+            file_path: None,
+            lazy_source: None,
+            name: None,
+            sha256: None,
+        });
     }
 
     // Allow passing a direct `.erofs`/`.erofs.zst`/`.erofs.gz`/`.ext4` file path in `distro`.
@@ -1393,7 +1641,12 @@ fn resolve_distro_file(
             bail!("distro image not found at {}", p.display());
         }
         let (resolved_path, sha) = materialize_direct_distro_path(ver_dir, &p)?;
-        return Ok((Some(resolved_path), Some(trimmed.to_string()), sha));
+        return Ok(ResolvedDistro {
+            file_path: Some(resolved_path),
+            lazy_source: None,
+            name: Some(trimmed.to_string()),
+            sha256: sha,
+        });
     }
 
     let name = trimmed.to_ascii_lowercase();
@@ -1414,11 +1667,17 @@ fn resolve_distro_file(
         .ok_or_else(|| format_err!("distro {name:?} not found in {base}distros.json"))?;
     validate_distro_entry(&entry)?;
 
+    // 1. Always prefer already-cached local full `.erofs` files (zero-copy local / DAX-RO path).
     if prefer_raw_rootfs
         && let Some((raw_path, raw_sha)) =
-            try_resolve_raw_named_distro(&name, &entry, ver_dir, version, &base, offline, rt)
+            try_resolve_cached_raw_named_distro(&name, &entry, ver_dir, version)
     {
-        return Ok((Some(raw_path), Some(name), Some(raw_sha)));
+        return Ok(ResolvedDistro {
+            file_path: Some(raw_path),
+            lazy_source: None,
+            name: Some(name),
+            sha256: Some(raw_sha),
+        });
     }
 
     let verified_sha = entry.sha256.to_ascii_lowercase();
@@ -1431,7 +1690,12 @@ fn resolve_distro_file(
 
     for cand in &candidates {
         if distro_file_matches(ver_dir, cand, &entry) {
-            return Ok((Some(cand.clone()), Some(name), Some(verified_sha)));
+            return Ok(ResolvedDistro {
+                file_path: Some(cand.clone()),
+                lazy_source: None,
+                name: Some(name),
+                sha256: Some(verified_sha),
+            });
         }
     }
 
@@ -1442,9 +1706,44 @@ fn resolve_distro_file(
         );
     }
 
+    // 2. When no full local `.erofs` exists and Lazy EROFS is enabled, probe remote HTTP Range
+    //    support (`Accept-Ranges: bytes` + `Content-Length`) to stream chunks on demand into
+    //    `<ver_dir>/<distro>.erofs.{sparse,bitmap}` without downloading the full image up front.
+    if lazy_erofs
+        && let Some(lazy_src) =
+            try_resolve_lazy_named_distro(&name, &entry, ver_dir, &base, prefer_raw_rootfs, rt)
+    {
+        let lazy_sha = lazy_src.sha256.clone().or(Some(verified_sha));
+        return Ok(ResolvedDistro {
+            file_path: None,
+            lazy_source: Some(lazy_src),
+            name: Some(name),
+            sha256: lazy_sha,
+        });
+    }
+
+    // 3. Fallback full `.erofs` download (when `NANOCELL_OS_LAZY_EROFS=0` or the remote server
+    //    does not advertise `Accept-Ranges: bytes` / `Content-Length`).
+    if prefer_raw_rootfs
+        && let Some((raw_path, raw_sha)) =
+            try_download_raw_named_distro(&name, &entry, ver_dir, &base, rt)
+    {
+        return Ok(ResolvedDistro {
+            file_path: Some(raw_path),
+            lazy_source: None,
+            name: Some(name),
+            sha256: Some(raw_sha),
+        });
+    }
+
     let _lock = DiskLockGuard::acquire_wait(&local_path, ARTIFACT_LOCK_WAIT)?;
     if distro_file_matches(ver_dir, &local_path, &entry) {
-        return Ok((Some(local_path), Some(name), Some(verified_sha)));
+        return Ok(ResolvedDistro {
+            file_path: Some(local_path),
+            lazy_source: None,
+            name: Some(name),
+            sha256: Some(verified_sha),
+        });
     }
 
     let url = format!("{base}{}", entry.file);
@@ -1456,7 +1755,38 @@ fn resolve_distro_file(
         MAX_DISTRO_BYTES,
     ))?;
     write_verified_sha256(ver_dir, &local_path, &verified_sha);
-    Ok((Some(local_path), Some(name), Some(verified_sha)))
+    Ok(ResolvedDistro {
+        file_path: Some(local_path),
+        lazy_source: None,
+        name: Some(name),
+        sha256: Some(verified_sha),
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn resolve_distro_file(
+    distro: &str,
+    explicit_path: Option<&Path>,
+    ver_dir: &Path,
+    version: &str,
+    base_override: Option<&str>,
+    offline: bool,
+    prefer_raw_rootfs: bool,
+    rt: &tokio::runtime::Handle,
+) -> Result<(Option<PathBuf>, Option<String>, Option<String>)> {
+    let res = resolve_distro_artifact(
+        distro,
+        explicit_path,
+        ver_dir,
+        version,
+        base_override,
+        offline,
+        prefer_raw_rootfs,
+        false,
+        rt,
+    )?;
+    Ok((res.file_path, res.name, res.sha256))
 }
 
 fn validate_distro_filename(file: &str) -> Result<()> {

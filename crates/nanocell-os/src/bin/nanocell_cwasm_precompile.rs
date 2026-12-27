@@ -70,6 +70,12 @@ mod wasm_os_main {
         cfg.wasm_backtrace_max_frames(None);
         cfg.wasm_backtrace_details(WasmBacktraceDetails::Disable);
         cfg.generate_address_map(false);
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
+        {
+            cfg.wasm_function_references(true);
+            cfg.wasm_exceptions(true);
+            cfg.wasm_stack_switching(true);
+        }
         cfg.max_wasm_stack(64 * 1024);
         #[cfg(not(debug_assertions))]
         cfg.async_stack_size(256 * 1024);
