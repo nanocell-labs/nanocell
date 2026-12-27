@@ -96,6 +96,9 @@ fn discover_bundle(explicit: Option<&Path>) -> Option<PathBuf> {
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let candidates = [
+        manifest.join(
+            "../../packages/runtime-wasm-os/node_modules/@nanocell/unkernel/dist/unkernel.wasm",
+        ),
         manifest.join("../../packages/runtime-wasm-os/node_modules/unkernel/dist/unkernel.wasm"),
         manifest.join("../../../unkernel/vendor/build/bundle/unkernel.wasm"),
         manifest.join("../../../unkernel/js/unkernel.wasm"),
