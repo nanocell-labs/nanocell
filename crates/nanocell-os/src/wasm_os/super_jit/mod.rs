@@ -717,6 +717,96 @@ impl From<Memory> for MemoryImport {
     }
 }
 
+/// Compute a canonical codegen-only SHA-256 hash when `wasm_bytes` carries non-semantic
+/// provenance/hint custom sections (`"kwemu.fn"`, `"kwemu.ro"`, `"name"`,
+/// `"metadata.code.branch_hint"`).
+///
+/// Stripping these custom sections lets warm-reloaded `.super.cwasm` packs and file-backed
+/// `.cwasm` entries hit across cold restarts even when PIE/ASLR provenance metadata or
+/// interpreter-collected branch hint counts jitter slightly between runs. Returns `None`
+/// in ~15 ns when no skippable custom sections are present.
+pub(crate) fn canonical_codegen_hash_bytes(wasm_bytes: &[u8]) -> Option<[u8; 32]> {
+    if wasm_bytes.len() < 8 || &wasm_bytes[..4] != b"\0asm" {
+        return None;
+    }
+    fn read_uleb(buf: &[u8], pos: &mut usize) -> Option<usize> {
+        let mut val = 0usize;
+        let mut shift = 0u32;
+        loop {
+            let b = *buf.get(*pos)?;
+            *pos += 1;
+            val |= usize::from(b & 0x7f).checked_shl(shift)?;
+            if (b & 0x80) == 0 {
+                return Some(val);
+            }
+            shift += 7;
+            if shift >= usize::BITS {
+                return None;
+            }
+        }
+    }
+    #[inline]
+    fn is_skippable_custom_name(name: &[u8]) -> bool {
+        name == b"kwemu.fn"
+            || name == b"kwemu.ro"
+            || name == b"name"
+            || name == b"metadata.code.branch_hint"
+    }
+
+    let mut pos = 8usize;
+    let mut has_skippable = false;
+    while pos < wasm_bytes.len() {
+        let sec_id = *wasm_bytes.get(pos)?;
+        pos += 1;
+        let sec_len = read_uleb(wasm_bytes, &mut pos)?;
+        let sec_end = pos.checked_add(sec_len)?;
+        if sec_end > wasm_bytes.len() {
+            return None;
+        }
+        if sec_id == 0 {
+            let mut npos = pos;
+            if let Some(name_len) = read_uleb(wasm_bytes, &mut npos)
+                && let Some(name_end) = npos.checked_add(name_len)
+                && name_end <= sec_end
+                && is_skippable_custom_name(&wasm_bytes[npos..name_end])
+            {
+                has_skippable = true;
+            }
+        }
+        pos = sec_end;
+    }
+    if !has_skippable {
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(&wasm_bytes[..8]);
+    let mut pos = 8usize;
+    while pos < wasm_bytes.len() {
+        let sec_start = pos;
+        let sec_id = wasm_bytes[pos];
+        pos += 1;
+        let sec_len = read_uleb(wasm_bytes, &mut pos)?;
+        let sec_end = pos.checked_add(sec_len)?;
+        let mut skip = false;
+        if sec_id == 0 {
+            let mut npos = pos;
+            if let Some(name_len) = read_uleb(wasm_bytes, &mut npos)
+                && let Some(name_end) = npos.checked_add(name_len)
+                && name_end <= sec_end
+                && is_skippable_custom_name(&wasm_bytes[npos..name_end])
+            {
+                skip = true;
+            }
+        }
+        if !skip {
+            hasher.update(&wasm_bytes[sec_start..sec_end]);
+        }
+        pos = sec_end;
+    }
+    Some(hasher.finalize().into())
+}
+
 /// On-disk JSON manifest paired with `<pack_key>.super.cwasm`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SuperJitManifest {
@@ -735,6 +825,11 @@ pub struct SuperJitManifest {
     pub created_unix_ms: u64,
     /// Ordered SHA-256 hex hashes matching exports `f0..f{N-1}` and globals `g0..g{N-1}`.
     pub hashes: Vec<String>,
+    /// Optional ordered canonical codegen-only SHA-256 hex hashes (empty string when identical
+    /// to `hashes[j]`) enabling warm `.super.cwasm` hits across shifted `kwemu.fn` / branch-hint
+    /// metadata in subsequent sessions.
+    #[serde(default)]
+    pub canonical_hashes: Vec<String>,
     /// Named function exports preserved from any seeded offline Whole-ELF AOT modules.
     #[serde(default)]
     pub aot_func_exports: Vec<AotExportEntry>,
@@ -791,6 +886,33 @@ impl SuperJitPack {
         self.hash_index.contains_key(wasm_hash)
     }
 
+    /// O(1) membership check trying raw `wasm_hash` first, then optional `canonical_hash`.
+    pub fn contains_any_hash(
+        &self,
+        wasm_hash: &[u8; 32],
+        canonical_hash: Option<&[u8; 32]>,
+    ) -> bool {
+        self.hash_index.contains_key(wasm_hash)
+            || canonical_hash.is_some_and(|ch| self.hash_index.contains_key(ch))
+    }
+
+    /// Resolve which key (`wasm_hash` or `canonical_hash`) maps to a member of this pack.
+    pub fn matching_member_key(
+        &self,
+        wasm_hash: &[u8; 32],
+        canonical_hash: Option<&[u8; 32]>,
+    ) -> Option<[u8; 32]> {
+        if self.hash_index.contains_key(wasm_hash) {
+            Some(*wasm_hash)
+        } else if let Some(ch) = canonical_hash
+            && self.hash_index.contains_key(ch)
+        {
+            Some(*ch)
+        } else {
+            None
+        }
+    }
+
     /// O(1) member index lookup (`f{j}`, `g{j}`) by raw 32-byte SHA-256 block hash.
     pub fn member_index(&self, wasm_hash: &[u8; 32]) -> Option<u32> {
         self.hash_index.get(wasm_hash).copied()
@@ -827,7 +949,7 @@ impl SuperJitPack {
         let SuperLinkOutput {
             super_wasm,
             ordered_hashes,
-            ordered_raw_hashes: _,
+            ordered_raw_hashes,
             has_memory,
             is_mem32,
             is_shared_memory,
@@ -838,6 +960,21 @@ impl SuperJitPack {
             aot_global_exports,
             stats,
         } = linked;
+        let canonical_by_raw: HashMap<[u8; 32], String> = inputs
+            .iter()
+            .filter_map(|inp| {
+                let ch = canonical_codegen_hash_bytes(&inp.wasm_bytes)?;
+                (ch != inp.sha256).then(|| (inp.sha256, hex_encode(&ch)))
+            })
+            .collect();
+        let canonical_hashes: Vec<String> = if canonical_by_raw.is_empty() {
+            Vec::new()
+        } else {
+            ordered_raw_hashes
+                .iter()
+                .map(|raw| canonical_by_raw.get(raw).cloned().unwrap_or_default())
+                .collect()
+        };
         let compat_tag = super_engine_compat_tag(engine);
         let pack_key = compute_super_pack_key(&compat_tag, caps, &ordered_hashes);
         let cwasm_path = cache_dir.join(format!("{pack_key}{SUPER_CWASM_EXT}"));
@@ -876,6 +1013,7 @@ impl SuperJitPack {
             cwasm_sha256,
             created_unix_ms: now_unix_ms(),
             hashes: ordered_hashes,
+            canonical_hashes,
             aot_func_exports,
             aot_global_exports,
             stats,
@@ -891,7 +1029,7 @@ impl SuperJitPack {
         let module = unsafe { Module::deserialize_file(engine, &cwasm_path) }
             .with_context(|| format!("failed to deserialize {}", cwasm_path.display()))?;
 
-        let hash_index = build_hash_index(&manifest.hashes)?;
+        let hash_index = build_hash_index(&manifest.hashes, &manifest.canonical_hashes)?;
         Ok((
             Self {
                 pack_key,
@@ -1058,13 +1196,20 @@ impl SuperJitPack {
         {
             return Ok(None);
         }
+        let remove_corrupt_pair = || {
+            let _ = fs::remove_file(manifest_path);
+            let _ = fs::remove_file(cwasm_path);
+        };
         let raw_json = match read_private_file_bytes(manifest_path) {
             Ok(b) => b,
             Err(_) => return Ok(None),
         };
         let manifest: SuperJitManifest = match serde_json::from_slice(&raw_json) {
             Ok(m) => m,
-            Err(_) => return Ok(None),
+            Err(_) => {
+                remove_corrupt_pair();
+                return Ok(None);
+            }
         };
         if manifest.version != SUPER_JIT_MANIFEST_VERSION
             || manifest.engine_compat_tag != expected_compat_tag
@@ -1075,20 +1220,30 @@ impl SuperJitPack {
         }
         let cwasm_meta = fs::metadata(cwasm_path)?;
         if cwasm_meta.len() != manifest.cwasm_bytes {
+            remove_corrupt_pair();
             return Ok(None);
         }
         if verify_sha256 {
             let actual_sha = sha256_file_hex(cwasm_path)?;
             if actual_sha != manifest.cwasm_sha256 {
+                remove_corrupt_pair();
                 return Ok(None);
             }
         }
-        let hash_index = build_hash_index(&manifest.hashes)?;
+        let Ok(hash_index) = build_hash_index(&manifest.hashes, &manifest.canonical_hashes) else {
+            remove_corrupt_pair();
+            return Ok(None);
+        };
         // SAFETY: `cwasm_path` passed private owner/mode (`0600`) and non-symlink checks,
         // matches `engine_compat_tag(engine)` and exact byte size (plus optional SHA-256),
         // and Wasmtime verifies ELF/precompile compatibility headers before mapping.
-        let module = unsafe { Module::deserialize_file(engine, cwasm_path) }
-            .with_context(|| format!("failed to deserialize {}", cwasm_path.display()))?;
+        let module = match unsafe { Module::deserialize_file(engine, cwasm_path) } {
+            Ok(m) => m,
+            Err(_) => {
+                remove_corrupt_pair();
+                return Ok(None);
+            }
+        };
 
         Ok(Some(Self {
             pack_key: manifest.pack_key.clone(),
@@ -1108,12 +1263,23 @@ fn read_private_file_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn build_hash_index(hashes: &[String]) -> Result<HashMap<[u8; 32], u32>> {
-    let mut map = HashMap::with_capacity(hashes.len());
+fn build_hash_index(
+    hashes: &[String],
+    canonical_hashes: &[String],
+) -> Result<HashMap<[u8; 32], u32>> {
+    let mut map = HashMap::with_capacity(hashes.len() + canonical_hashes.len());
     for (j, hex) in hashes.iter().enumerate() {
         let raw = hex_decode_32(hex)
             .ok_or_else(|| format_err!("invalid SHA-256 hex in super-jit manifest: '{hex}'"))?;
         map.insert(raw, j as u32);
+    }
+    for (j, chex) in canonical_hashes.iter().enumerate() {
+        if !chex.is_empty()
+            && j < hashes.len()
+            && let Some(raw) = hex_decode_32(chex)
+        {
+            map.entry(raw).or_insert(j as u32);
+        }
     }
     Ok(map)
 }
@@ -1191,7 +1357,7 @@ impl SuperJitRuntime {
         manifest: &SuperJitManifest,
     ) -> Result<Self> {
         let hashes = &manifest.hashes;
-        let mut entries = HashMap::with_capacity(hashes.len());
+        let mut entries = HashMap::with_capacity(hashes.len() + manifest.canonical_hashes.len());
         for (j, hex) in hashes.iter().enumerate() {
             let raw_hash = hex_decode_32(hex)
                 .ok_or_else(|| format_err!("invalid member SHA-256 hex '{hex}'"))?;
@@ -1203,14 +1369,18 @@ impl SuperJitRuntime {
             let witness_global = instance
                 .get_global(&mut store, &g_name)
                 .with_context(|| format!("super-module missing export '{g_name}'"))?;
-            entries.insert(
-                raw_hash,
-                SuperJitEntry {
-                    member_idx: j as u32,
-                    func,
-                    witness_global,
-                },
-            );
+            let entry = SuperJitEntry {
+                member_idx: j as u32,
+                func,
+                witness_global,
+            };
+            entries.insert(raw_hash, entry.clone());
+            if let Some(chex) = manifest.canonical_hashes.get(j)
+                && !chex.is_empty()
+                && let Some(canon_raw) = hex_decode_32(chex)
+            {
+                entries.entry(canon_raw).or_insert(entry);
+            }
         }
         let mut aot_funcs = HashMap::with_capacity(manifest.aot_func_exports.len());
         for aot_exp in &manifest.aot_func_exports {

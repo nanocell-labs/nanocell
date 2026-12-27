@@ -511,6 +511,7 @@ impl SuperJitBuilder {
         // Lightweight custom-section scan outside the lock so vCPUs never hold the mutex
         // during Wasm section header iteration.
         let fn_meta = parse_fn_meta_from_wasm(wasm_bytes).ok().flatten();
+        let canonical_hash = canonical_codegen_hash_bytes(wasm_bytes);
         let soft_pressure = self
             .memory_coordinator
             .as_ref()
@@ -571,11 +572,11 @@ impl SuperJitBuilder {
             }
         }
 
-        // Only count as pending if not already covered by the active pack.
+        // Only count as pending if not already covered by the active pack (raw or canonical hash).
         let already_in_pack = st
             .latest_pack
             .as_ref()
-            .is_some_and(|p| p.contains_hash(&wasm_hash));
+            .is_some_and(|p| p.contains_any_hash(&wasm_hash, canonical_hash.as_ref()));
         if !already_in_pack {
             st.pending_new_blocks += 1;
             st.stats.pending_blocks = st.pending_new_blocks;
