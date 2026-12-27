@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -2226,6 +2228,7 @@ pub(crate) enum CopyStrategy {
     StdCopy,
 }
 
+#[cfg(target_os = "macos")]
 static REFLINK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Copy `src` to `dst` using zero-copy filesystem CoW reflink whenever supported:
