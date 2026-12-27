@@ -301,13 +301,13 @@ enum ReadFrameOutcome {
     Aborted { mid_frame: bool },
 }
 
-enum ReadFrameIntoOutcome {
+pub(crate) enum ReadFrameIntoOutcome {
     Frame(u8, u8),
     TimedOut { mid_frame: bool },
     Aborted { mid_frame: bool },
 }
 
-fn read_frame_into_interruptible(
+pub(crate) fn read_frame_into_interruptible(
     stream: &VsockStream,
     payload: &mut Vec<u8>,
     deadline: Option<Instant>,

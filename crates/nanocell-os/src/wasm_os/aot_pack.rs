@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -3504,50 +3504,8 @@ fn prefault_hot_cwasm_prefix(_path: &Path, _prefault_len: usize) -> usize {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AotPackError> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("aot_pack");
-    let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp_path)?;
-    if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    drop(f);
-
-    match fs::rename(&tmp_path, path) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            let _ = fs::remove_file(path);
-            if let Err(err2) = fs::rename(&tmp_path, path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err2.into());
-            }
-            Ok(())
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
-            Err(err.into())
-        }
-    }
+    crate::wasm_os::sync_util::write_atomic_private(path, bytes, true)?;
+    Ok(())
 }
 
 #[cfg(test)]

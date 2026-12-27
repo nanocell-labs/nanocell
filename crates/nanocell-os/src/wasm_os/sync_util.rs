@@ -1,10 +1,16 @@
 //! Panic-free synchronization, bounded queues, worker permits, and CSPRNG helpers
 //! shared across the `wasm-os` backend.
 
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 /// Acquire a mutex guard, recovering cleanly if a previous holder panicked.
 pub(crate) fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -161,6 +167,379 @@ impl FrameQueue {
     pub(crate) fn clear(&mut self) {
         self.frames.clear();
         self.bytes = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Guest SharedMemory Atomic Copy Helpers
+// ---------------------------------------------------------------------------
+
+/// View a Wasmtime `SharedMemory::data()` (`&[UnsafeCell<u8>]`) slice as `&[AtomicU8]`.
+///
+/// Both `UnsafeCell<u8>` and `AtomicU8` are `#[repr(transparent)]` wrappers around `u8` with
+/// identical size and alignment (1).
+#[inline]
+pub(crate) fn shared_mem_as_atomic_u8(slice: &[UnsafeCell<u8>]) -> &[AtomicU8] {
+    // SAFETY: `UnsafeCell<u8>` and `AtomicU8` have identical layout (size 1, align 1), and
+    // concurrent accesses to Wasm `SharedMemory` are synchronized via atomic operations.
+    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<AtomicU8>(), slice.len()) }
+}
+
+#[inline]
+pub(crate) fn atomic_copy_from_guest(src: &[AtomicU8], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    let len = dst.len();
+    let src_base = src.as_ptr();
+    let dst_base = dst.as_mut_ptr();
+    let mut off = 0usize;
+
+    #[cfg(target_has_atomic = "64")]
+    {
+        while off < len && !(src_base as usize + off).is_multiple_of(8) {
+            dst[off] = src[off].load(Ordering::Relaxed);
+            off += 1;
+        }
+        while len - off >= 32 {
+            for k in 0..4 {
+                let p = off + k * 8;
+                // SAFETY: `p + 8 <= len` and `src_base + p` is 8-byte aligned.
+                unsafe {
+                    let sptr = src_base.add(p).cast::<u64>().cast_mut();
+                    let word = AtomicU64::from_ptr(sptr).load(Ordering::Relaxed);
+                    std::ptr::write_unaligned(dst_base.add(p).cast::<u64>(), word);
+                }
+            }
+            off += 32;
+        }
+        while len - off >= 8 {
+            // SAFETY: `off + 8 <= len` and `src_base + off` is 8-byte aligned.
+            unsafe {
+                let sptr = src_base.add(off).cast::<u64>().cast_mut();
+                let word = AtomicU64::from_ptr(sptr).load(Ordering::Relaxed);
+                std::ptr::write_unaligned(dst_base.add(off).cast::<u64>(), word);
+            }
+            off += 8;
+        }
+    }
+
+    while off < len && !(src_base as usize + off).is_multiple_of(4) {
+        dst[off] = src[off].load(Ordering::Relaxed);
+        off += 1;
+    }
+    while len - off >= 4 {
+        // SAFETY: `off + 4 <= len` and `src_base + off` is 4-byte aligned.
+        unsafe {
+            let sptr = src_base.add(off).cast::<u32>().cast_mut();
+            let word = AtomicU32::from_ptr(sptr).load(Ordering::Relaxed);
+            std::ptr::write_unaligned(dst_base.add(off).cast::<u32>(), word);
+        }
+        off += 4;
+    }
+    while off < len {
+        dst[off] = src[off].load(Ordering::Relaxed);
+        off += 1;
+    }
+}
+
+#[inline]
+pub(crate) fn atomic_copy_to_guest(dst: &[AtomicU8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let len = src.len();
+    let dst_base = dst.as_ptr();
+    let src_base = src.as_ptr();
+    let mut off = 0usize;
+
+    #[cfg(target_has_atomic = "64")]
+    {
+        while off < len && !(dst_base as usize + off).is_multiple_of(8) {
+            dst[off].store(src[off], Ordering::Relaxed);
+            off += 1;
+        }
+        while len - off >= 32 {
+            for k in 0..4 {
+                let p = off + k * 8;
+                // SAFETY: `p + 8 <= len` and `dst_base + p` is 8-byte aligned.
+                unsafe {
+                    let word = std::ptr::read_unaligned(src_base.add(p).cast::<u64>());
+                    let dptr = dst_base.add(p).cast::<u64>().cast_mut();
+                    AtomicU64::from_ptr(dptr).store(word, Ordering::Relaxed);
+                }
+            }
+            off += 32;
+        }
+        while len - off >= 8 {
+            // SAFETY: `off + 8 <= len` and `dst_base + off` is 8-byte aligned.
+            unsafe {
+                let word = std::ptr::read_unaligned(src_base.add(off).cast::<u64>());
+                let dptr = dst_base.add(off).cast::<u64>().cast_mut();
+                AtomicU64::from_ptr(dptr).store(word, Ordering::Relaxed);
+            }
+            off += 8;
+        }
+    }
+
+    while off < len && !(dst_base as usize + off).is_multiple_of(4) {
+        dst[off].store(src[off], Ordering::Relaxed);
+        off += 1;
+    }
+    while len - off >= 4 {
+        // SAFETY: `off + 4 <= len` and `dst_base + off` is 4-byte aligned.
+        unsafe {
+            let word = std::ptr::read_unaligned(src_base.add(off).cast::<u32>());
+            let dptr = dst_base.add(off).cast::<u32>().cast_mut();
+            AtomicU32::from_ptr(dptr).store(word, Ordering::Relaxed);
+        }
+        off += 4;
+    }
+    while off < len {
+        dst[off].store(src[off], Ordering::Relaxed);
+        off += 1;
+    }
+}
+
+#[inline]
+pub(crate) fn atomic_zero_guest(dst: &[AtomicU8]) {
+    let len = dst.len();
+    let dst_base = dst.as_ptr();
+    let mut off = 0usize;
+
+    #[cfg(target_has_atomic = "64")]
+    {
+        while off < len && !(dst_base as usize + off).is_multiple_of(8) {
+            dst[off].store(0, Ordering::Relaxed);
+            off += 1;
+        }
+        while len - off >= 32 {
+            for k in 0..4 {
+                let p = off + k * 8;
+                // SAFETY: `p + 8 <= len` and `dst_base + p` is 8-byte aligned.
+                unsafe {
+                    let dptr = dst_base.add(p).cast::<u64>().cast_mut();
+                    AtomicU64::from_ptr(dptr).store(0, Ordering::Relaxed);
+                }
+            }
+            off += 32;
+        }
+        while len - off >= 8 {
+            // SAFETY: `off + 8 <= len` and `dst_base + off` is 8-byte aligned.
+            unsafe {
+                let dptr = dst_base.add(off).cast::<u64>().cast_mut();
+                AtomicU64::from_ptr(dptr).store(0, Ordering::Relaxed);
+            }
+            off += 8;
+        }
+    }
+
+    while off < len && !(dst_base as usize + off).is_multiple_of(4) {
+        dst[off].store(0, Ordering::Relaxed);
+        off += 1;
+    }
+    while len - off >= 4 {
+        // SAFETY: `off + 4 <= len` and `dst_base + off` is 4-byte aligned.
+        unsafe {
+            let dptr = dst_base.add(off).cast::<u32>().cast_mut();
+            AtomicU32::from_ptr(dptr).store(0, Ordering::Relaxed);
+        }
+        off += 4;
+    }
+    while off < len {
+        dst[off].store(0, Ordering::Relaxed);
+        off += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Private Atomic File I/O, Hex/SHA-256, & Background QoS Helpers
+// ---------------------------------------------------------------------------
+
+/// Check whether `path` exists as a private regular non-symlink file owned by the current UID
+/// with `mode & 0o077 == 0` on Unix.
+pub(crate) fn verify_private_regular_file(path: &Path) -> std::io::Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid || (meta.permissions().mode() & 0o077) != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Open `path` read-only with `O_NOFOLLOW` and verify it is a regular file owned by the current
+/// effective UID with no group/other permission bits (`mode & 0o077 == 0` on Unix).
+pub(crate) fn open_private_read_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "path is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: `libc::geteuid` is an infallible POSIX syscall with no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid || (meta.permissions().mode() & 0o077) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "file owner or permissions are not private",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Atomically persist `bytes` to `path` via a `0o600` sibling `tempfile::NamedTempFile` + rename.
+/// Set `sync_data = true` when durability across crashes is required.
+pub(crate) fn write_atomic_private(
+    path: &Path,
+    bytes: &[u8],
+    sync_data: bool,
+) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".nc-tmp-")
+        .tempfile_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    if sync_data {
+        let _ = tmp.as_file().sync_data();
+    }
+    tmp.persist(path).map(|_| ()).map_err(|e| e.error)
+}
+
+/// Encode `bytes` as lowercase hex.
+pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(LUT[(b >> 4) as usize] as char);
+        out.push(LUT[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Compute lowercase hex SHA-256 of `bytes`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    bytes_to_hex(&digest)
+}
+
+/// Decode a 64-character lowercase/uppercase hexadecimal SHA-256 string into `[u8; 32]`.
+pub(crate) fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
+    let raw = hex.as_bytes();
+    if raw.len() != 64 {
+        return None;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = (nibble(raw[i * 2])? << 4) | nibble(raw[i * 2 + 1])?;
+    }
+    Some(out)
+}
+
+/// Overlay a read-only sparse `.raw` image FD onto `[dst_ptr, dst_ptr + memory_bytes)` via
+/// `mmap(MAP_PRIVATE | MAP_FIXED)` for `< 0.15 ms` zero-copy OS CoW restore on Unix.
+///
+/// # Safety
+/// - `dst_ptr` must be the page-aligned base of an existing valid Wasm linear memory mapping
+///   of at least `memory_bytes` bytes.
+/// - No other thread may concurrently read or write `[dst_ptr, dst_ptr + memory_bytes)`.
+#[cfg(unix)]
+pub(crate) unsafe fn mmap_private_fixed_file(
+    file: &File,
+    dst_ptr: *mut u8,
+    memory_bytes: usize,
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return Err(std::io::Error::other(
+            "failed to query host page size for CoW mmap",
+        ));
+    }
+    let page = page_size as usize;
+    if dst_ptr.is_null()
+        || !(dst_ptr as usize).is_multiple_of(page)
+        || memory_bytes == 0
+        || !memory_bytes.is_multiple_of(page)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "CoW mmap requires non-null page-aligned target (ptr={dst_ptr:p}, len={memory_bytes}, page={page})"
+            ),
+        ));
+    }
+
+    // SAFETY: Caller guarantees exclusive access to `[dst_ptr, dst_ptr + memory_bytes)` and
+    // `file` is a valid open read-only FD of length >= `memory_bytes`.
+    let mapped = unsafe {
+        libc::mmap(
+            dst_ptr as *mut libc::c_void,
+            memory_bytes,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_FIXED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if mapped == libc::MAP_FAILED || mapped != dst_ptr as *mut libc::c_void {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Hint the OS scheduler to run the calling background compilation thread at utility/efficiency
+/// priority (E-cores on Apple Silicon) so interactive vCPU P-cores stay uncontended.
+pub(crate) fn set_utility_qos_self() {
+    #[cfg(target_os = "macos")]
+    {
+        // `QOS_CLASS_UTILITY = 0x11` from `<sys/qos.h>` (steers onto Apple Silicon E-cores
+        // without XNU background-priority starvation).
+        const QOS_CLASS_UTILITY: u32 = 0x11;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        // SAFETY: Best-effort thread-local QoS hint with no preconditions.
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        }
     }
 }
 

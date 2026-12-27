@@ -197,34 +197,6 @@ impl StackSwitchMetadata {
     }
 }
 
-/// Bounds-checked unsigned LEB128 reader for scanning top-level Wasm sections without
-/// external dependencies.
-fn read_uleb_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
-    let mut val: u32 = 0;
-    let mut shift: u32 = 0;
-    loop {
-        let b = *bytes.get(*pos)?;
-        *pos += 1;
-        let low = u32::from(b & 0x7f);
-        if shift >= 32 || (shift == 28 && low > 0x0f) {
-            return None;
-        }
-        val |= low << shift;
-        if (b & 0x80) == 0 {
-            return Some(val);
-        }
-        shift += 7;
-    }
-}
-
-fn read_wasm_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a str> {
-    let len = read_uleb_u32(bytes, pos)? as usize;
-    let end = pos.checked_add(len)?;
-    let slice = bytes.get(*pos..end)?;
-    *pos = end;
-    std::str::from_utf8(slice).ok()
-}
-
 /// Parse the `"kw.stack_switch"` custom marker section payload if present and valid.
 ///
 /// Never panics on malformed or truncated inputs.
@@ -232,43 +204,26 @@ pub fn parse_stack_switch_metadata(wasm_bytes: &[u8]) -> Option<StackSwitchMetad
     if wasm_bytes.len() < 8 || &wasm_bytes[..8] != b"\0asm\x01\x00\x00\x00" {
         return None;
     }
-    let mut pos = 8usize;
-    while pos < wasm_bytes.len() {
-        let sec_id = *wasm_bytes.get(pos)?;
-        pos += 1;
-        let sec_len = read_uleb_u32(wasm_bytes, &mut pos)? as usize;
-        let sec_end = pos.checked_add(sec_len)?;
-        if sec_end > wasm_bytes.len() {
+    for payload in wasmparser::Parser::new(0).parse_all(wasm_bytes) {
+        let Ok(payload) = payload else {
             return None;
-        }
-        if sec_id == 0 {
-            let mut cs = pos;
-            if let Some(name) = read_wasm_str(wasm_bytes, &mut cs)
-                && name == KW_STACK_SWITCH_CUSTOM_SECTION
-            {
-                let payload = wasm_bytes.get(cs..sec_end)?;
-                if payload.len() >= 16 && payload[0..4] == KW_STACK_SWITCH_MAGIC {
-                    return Some(StackSwitchMetadata {
-                        format_version: payload[4],
-                        flags: payload[5],
-                        cont_table_size: u16::from_le_bytes([payload[6], payload[7]]),
-                        orig_imp_funcs: u32::from_le_bytes([
-                            payload[8],
-                            payload[9],
-                            payload[10],
-                            payload[11],
-                        ]),
-                        eliminated_imports: u32::from_le_bytes([
-                            payload[12],
-                            payload[13],
-                            payload[14],
-                            payload[15],
-                        ]),
-                    });
-                }
+        };
+        if let wasmparser::Payload::CustomSection(reader) = payload
+            && reader.name() == KW_STACK_SWITCH_CUSTOM_SECTION
+        {
+            let data = reader.data();
+            if data.len() >= 16 && data[0..4] == KW_STACK_SWITCH_MAGIC {
+                return Some(StackSwitchMetadata {
+                    format_version: data[4],
+                    flags: data[5],
+                    cont_table_size: u16::from_le_bytes([data[6], data[7]]),
+                    orig_imp_funcs: u32::from_le_bytes([data[8], data[9], data[10], data[11]]),
+                    eliminated_imports: u32::from_le_bytes([
+                        data[12], data[13], data[14], data[15],
+                    ]),
+                });
             }
         }
-        pos = sec_end;
     }
     None
 }
@@ -277,56 +232,36 @@ pub fn parse_stack_switch_metadata(wasm_bytes: &[u8]) -> Option<StackSwitchMetad
 /// (checks for the `"kw_vcpu_cont_run"` function export OR the `"kw.stack_switch"`
 /// custom marker section).
 ///
-/// Pure-Rust, zero-allocation, bounds-checked scanner (returns `false` on any
+/// Pure-Rust, bounds-checked scanner via `wasmparser` (returns `false` on any
 /// non-Wasm, truncated, or malformed input).
 pub fn is_continuation_wrapped_module(wasm_bytes: &[u8]) -> bool {
     if wasm_bytes.len() < 8 || &wasm_bytes[..8] != b"\0asm\x01\x00\x00\x00" {
         return false;
     }
-    let mut pos = 8usize;
-    while pos < wasm_bytes.len() {
-        let sec_id = wasm_bytes[pos];
-        pos += 1;
-        let Some(sec_len) = read_uleb_u32(wasm_bytes, &mut pos) else {
+    for payload in wasmparser::Parser::new(0).parse_all(wasm_bytes) {
+        let Ok(payload) = payload else {
             return false;
         };
-        let Some(sec_end) = pos.checked_add(sec_len as usize) else {
-            return false;
-        };
-        if sec_end > wasm_bytes.len() {
-            return false;
-        }
-
-        if sec_id == 0 {
-            let mut cs = pos;
-            if let Some(name) = read_wasm_str(wasm_bytes, &mut cs)
-                && name == KW_STACK_SWITCH_CUSTOM_SECTION
+        match payload {
+            wasmparser::Payload::CustomSection(reader)
+                if reader.name() == KW_STACK_SWITCH_CUSTOM_SECTION =>
             {
                 return true;
             }
-        } else if sec_id == 7 {
-            // Export section: check for function export `"kw_vcpu_cont_run"` (kind 0x00).
-            let mut es = pos;
-            if let Some(count) = read_uleb_u32(wasm_bytes, &mut es) {
-                for _ in 0..count {
-                    let Some(name) = read_wasm_str(wasm_bytes, &mut es) else {
+            wasmparser::Payload::ExportSection(reader) => {
+                for exp in reader {
+                    let Ok(exp) = exp else {
                         break;
                     };
-                    let Some(&kind) = wasm_bytes.get(es) else {
-                        break;
-                    };
-                    es += 1;
-                    if read_uleb_u32(wasm_bytes, &mut es).is_none() {
-                        break;
-                    }
-                    if kind == 0x00 && name == KW_VCPU_CONT_RUN_EXPORT {
+                    if exp.kind == wasmparser::ExternalKind::Func
+                        && exp.name == KW_VCPU_CONT_RUN_EXPORT
+                    {
                         return true;
                     }
                 }
             }
+            _ => {}
         }
-
-        pos = sec_end;
     }
     false
 }

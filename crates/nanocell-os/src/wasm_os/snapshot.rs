@@ -609,23 +609,6 @@ pub(crate) unsafe fn map_cow_snapshot_into_memory(
     dst_ptr: *mut u8,
     memory_bytes: usize,
 ) -> Result<()> {
-    use std::os::unix::io::AsRawFd;
-
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if page_size <= 0 {
-        bail!("failed to query host page size for CoW snapshot mmap");
-    }
-    let page = page_size as usize;
-    if dst_ptr.is_null()
-        || !(dst_ptr as usize).is_multiple_of(page)
-        || memory_bytes == 0
-        || !memory_bytes.is_multiple_of(page)
-    {
-        bail!(
-            "CoW snapshot mmap requires non-null page-aligned target (ptr={dst_ptr:p}, len={memory_bytes}, page={page})"
-        );
-    }
-
     let file = File::open(raw_path)?;
     let meta_len = file.metadata()?.len();
     if meta_len != memory_bytes as u64 {
@@ -633,24 +616,9 @@ pub(crate) unsafe fn map_cow_snapshot_into_memory(
             "CoW snapshot raw image size mismatch (file={meta_len}, expected={memory_bytes})"
         );
     }
-
-    let mapped = unsafe {
-        libc::mmap(
-            dst_ptr as *mut libc::c_void,
-            memory_bytes,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_FIXED,
-            file.as_raw_fd(),
-            0,
-        )
-    };
-    if mapped == libc::MAP_FAILED || mapped != dst_ptr as *mut libc::c_void {
-        return Err(format_err!(
-            "mmap(MAP_PRIVATE|MAP_FIXED) failed for CoW snapshot: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(())
+    // SAFETY: Forwarded from caller's exclusive-access invariant on `dst_ptr`.
+    unsafe { crate::wasm_os::sync_util::mmap_private_fixed_file(&file, dst_ptr, memory_bytes) }
+        .map_err(|e| format_err!("mmap(MAP_PRIVATE|MAP_FIXED) failed for CoW snapshot: {e}"))
 }
 
 /// Look up a warm-boot base snapshot in process memory first, then on disk under `cache_root`.
