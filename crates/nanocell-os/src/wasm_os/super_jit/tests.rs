@@ -2127,3 +2127,151 @@ fn test_tier_aware_cache_budgets_file_backed_loading_and_soft_pressure_lru_evict
     assert!(capped_builder.cached_bytes() <= capped_builder.cache_budget_bytes());
     assert!(capped_builder.stats().lru_evictions >= 1);
 }
+
+#[test]
+fn test_super_pack_canonical_hash_hit_across_shifted_metadata_and_self_healing_corrupt_pack() {
+    let engine = test_nanocell_engine(false);
+    let tmp = tempfile::tempdir().unwrap();
+    let caps = 0x7777u32;
+
+    let base_a = build_synthetic_module(SyntheticOpts {
+        own_pc: Some(0x31000),
+        exit_targets: &[0x32000],
+        return_val: 0x1010,
+        shared_mem0: true,
+        with_guest_va: false,
+        with_table: true,
+        table_before_mem: false,
+        with_branch_hint: true,
+        with_atomic_ops: false,
+    });
+    let base_b = build_synthetic_module(SyntheticOpts {
+        own_pc: Some(0x32000),
+        exit_targets: &[],
+        return_val: 0x2020,
+        shared_mem0: true,
+        with_guest_va: false,
+        with_table: true,
+        table_before_mem: false,
+        with_branch_hint: true,
+        with_atomic_ops: false,
+    });
+
+    let meta_s1 = FnFragmentMeta {
+        version: KWEMU_FN_VERSION,
+        flags: FN_FLAG_COMPLETE,
+        fn_entry_pc: 0x31000,
+        entry_pc: 0x31000,
+        insn_count: 16,
+        member_pcs: vec![0x31000],
+        internal_exit_pcs: Vec::new(),
+        explicit_section: true,
+    };
+    let meta_s2 = FnFragmentMeta {
+        version: KWEMU_FN_VERSION,
+        flags: FN_FLAG_COMPLETE | FN_FLAG_RO_SEALED,
+        fn_entry_pc: 0x9931000,
+        entry_pc: 0x9931000,
+        insn_count: 16,
+        member_pcs: vec![0x9931000],
+        internal_exit_pcs: Vec::new(),
+        explicit_section: true,
+    };
+
+    let s1_a = append_fn_meta_section(&base_a, &meta_s1).unwrap();
+    let s2_a = append_fn_meta_section(&base_a, &meta_s2).unwrap();
+    assert_ne!(sha256_raw(&s1_a), sha256_raw(&s2_a));
+    let canon_a = canonical_codegen_hash_bytes(&s2_a).expect("canonical hash present");
+    assert_eq!(canonical_codegen_hash_bytes(&s1_a), Some(canon_a));
+
+    let inputs = vec![
+        InputModule::from_bytes(s1_a, 0),
+        InputModule::from_bytes(base_b.clone(), 1),
+    ];
+    let (pack, _) = SuperJitPack::build_and_save(
+        tmp.path(),
+        &engine,
+        caps,
+        &inputs,
+        &SuperLinkOptions::default(),
+    )
+    .unwrap();
+
+    // Reload from disk and verify Session-2 shifted-metadata block resolves via canonical hash!
+    let reloaded = SuperJitPack::load_best_matching(tmp.path(), &engine, caps, true)
+        .unwrap()
+        .expect("reloaded pack");
+    let raw_s2_a = sha256_raw(&s2_a);
+    assert!(!reloaded.contains_hash(&raw_s2_a));
+    assert!(reloaded.contains_any_hash(&raw_s2_a, Some(&canon_a)));
+    let resolved_key = reloaded
+        .matching_member_key(&raw_s2_a, Some(&canon_a))
+        .expect("canonical member key must resolve");
+    assert_eq!(resolved_key, canon_a);
+
+    // Execute via SuperJitRuntime using the resolved canonical key!
+    let shared_mem = SharedMemory::new(&engine, WtMemType::shared(1, 16).unwrap()).unwrap();
+    let mut store = Store::new(&engine, ());
+    let table = Table::new(
+        &mut store,
+        WtTableType::new(wasmtime::RefType::FUNCREF, 16, None).unwrap(),
+        Ref::Func(None),
+    )
+    .unwrap();
+    let mut rt = SuperJitRuntime::instantiate(
+        &mut store,
+        &reloaded,
+        Some(MemoryImport::Shared(shared_mem)),
+        None,
+        Some(table),
+    )
+    .unwrap();
+    let f_a = rt
+        .install_member_in_slot(&mut store, &table, 1, &resolved_key)
+        .unwrap()
+        .expect("canonical member must install");
+    let rc = f_a
+        .typed::<(i64, i64, i64, i64), i64>(&store)
+        .unwrap()
+        .call(&mut store, (0, 0, 0, 1))
+        .unwrap();
+    assert_eq!(rc, 0x1010);
+
+    // Build a second larger pack and corrupt its `.super.cwasm` -> `load_best_matching` must
+    // self-heal by removing the corrupt pair and falling back cleanly to the healthy pack!
+    let base_c = build_synthetic_module(SyntheticOpts {
+        own_pc: Some(0x33000),
+        exit_targets: &[],
+        return_val: 0x3030,
+        shared_mem0: true,
+        with_guest_va: false,
+        with_table: true,
+        table_before_mem: false,
+        with_branch_hint: false,
+        with_atomic_ops: false,
+    });
+    let bigger_inputs = vec![
+        InputModule::from_bytes(base_a, 0),
+        InputModule::from_bytes(base_b, 1),
+        InputModule::from_bytes(base_c, 2),
+    ];
+    let (bigger_pack, _) = SuperJitPack::build_and_save(
+        tmp.path(),
+        &engine,
+        caps,
+        &bigger_inputs,
+        &SuperLinkOptions::default(),
+    )
+    .unwrap();
+    // Corrupt the larger pack's `.super.cwasm` payload.
+    write_atomic_private(&bigger_pack.cwasm_path, b"corrupted-super-cwasm-truncated").unwrap();
+
+    let fallback = SuperJitPack::load_best_matching(tmp.path(), &engine, caps, false)
+        .unwrap()
+        .expect("load_best_matching must self-heal corrupt larger pack and return healthy pack");
+    assert_eq!(fallback.pack_key, pack.pack_key);
+    assert!(
+        !bigger_pack.cwasm_path.exists() && !bigger_pack.manifest_path.exists(),
+        "corrupt super-jit pack pair must be removed during self-healing"
+    );
+}
