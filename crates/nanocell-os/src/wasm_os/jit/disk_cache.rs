@@ -677,13 +677,20 @@ fn disk_cwasm_max_bytes() -> usize {
 }
 
 /// Compute a canonical codegen-only SHA-256 hash when `wasm_bytes` carries non-semantic
-/// provenance/hint custom sections (`"kwemu.fn"`, `"kwemu.ro"`, `"name"`,
-/// `"metadata.code.branch_hint"`).
+/// provenance/hint custom sections (`"name"`, `"metadata.code.branch_hint"`, `"kwemu.*"`) or
+/// an unshared `("env", "guest_va")` memory limits flag.
 ///
 /// Delegates to [`crate::wasm_os::super_jit::canonical_codegen_hash_bytes`] so single-block
-/// `.cwasm` disk caching and merged `.super.cwasm` packs share identical canonical keys.
+/// `.cwasm` disk caching, process-wide in-memory sharing, and merged `.super.cwasm` packs
+/// share identical canonical keys.
 pub(super) fn canonical_codegen_wasm_hash(wasm_bytes: &[u8]) -> Option<[u8; 32]> {
     crate::wasm_os::super_jit::canonical_codegen_hash_bytes(wasm_bytes)
+}
+
+/// Always-present canonical semantic Wasm SHA-256 hash for JIT module deduplication.
+#[allow(dead_code)]
+pub(crate) fn canonical_jit_wasm_hash(wasm_bytes: &[u8]) -> [u8; 32] {
+    crate::wasm_os::super_jit::canonical_jit_wasm_hash(wasm_bytes)
 }
 
 pub(super) fn hash32_hex(hash: &[u8; 32]) -> String {
@@ -788,7 +795,7 @@ pub(super) fn try_load_file_backed_cwasm(
     engine: &Engine,
     wasm_hash: &[u8; 32],
     canonical_hash: Option<&[u8; 32]>,
-) -> Option<(Module, JitImportLayout, usize)> {
+) -> Option<(Module, JitImportLayout, usize, bool)> {
     let root = {
         let mut mgr = lock_or_recover(disk_jit_cache_manager());
         mgr.resolve_root()?
@@ -809,11 +816,17 @@ pub(super) fn try_load_file_backed_cwasm(
         {
             let image = module.image_range();
             let native_bytes = (image.end as usize).saturating_sub(image.start as usize);
+            let used_canonical = cand != wasm_hash;
             FILE_BACKED_CWASM_HITS.fetch_add(1, Ordering::Relaxed);
             GLOBAL_DUAL_SPEED_TELEMETRY
                 .tier3_cwasm_hits
                 .fetch_add(1, Ordering::Relaxed);
-            return Some((module, import_layout, native_bytes));
+            if used_canonical {
+                GLOBAL_DUAL_SPEED_TELEMETRY
+                    .semantic_dedup_hits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            return Some((module, import_layout, native_bytes, used_canonical));
         }
         // Self-healing corruption recovery: `path` passed our private ownership check but failed
         // deserialization or layout validation, so remove the corrupt file cleanly.
@@ -883,7 +896,7 @@ pub(super) fn try_load_from_disk_cache(
     engine: &Engine,
     wasm_hash: &[u8; 32],
     canonical_hash: Option<&[u8; 32]>,
-) -> Option<(Module, JitImportLayout, usize)> {
+) -> Option<(Module, JitImportLayout, usize, bool)> {
     try_load_file_backed_cwasm(engine, wasm_hash, canonical_hash)
 }
 

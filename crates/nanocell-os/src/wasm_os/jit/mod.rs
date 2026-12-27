@@ -192,6 +192,8 @@ pub(crate) struct DualSpeedJitTelemetry {
     pub tier3_cwasm_hits: u64,
     pub tier3_cwasm_evictions: u64,
     pub tier3_corrupt_healed: u64,
+    pub semantic_dedup_hits: u64,
+    pub shared_cache_hits: u64,
 }
 
 #[derive(Default)]
@@ -208,6 +210,8 @@ struct DualSpeedTelemetryCounters {
     tier3_cwasm_hits: AtomicU64,
     tier3_cwasm_evictions: AtomicU64,
     tier3_corrupt_healed: AtomicU64,
+    semantic_dedup_hits: AtomicU64,
+    shared_cache_hits: AtomicU64,
 }
 
 impl DualSpeedTelemetryCounters {
@@ -230,6 +234,8 @@ impl DualSpeedTelemetryCounters {
             tier3_cwasm_hits: self.tier3_cwasm_hits.load(Ordering::Relaxed),
             tier3_cwasm_evictions: self.tier3_cwasm_evictions.load(Ordering::Relaxed),
             tier3_corrupt_healed: self.tier3_corrupt_healed.load(Ordering::Relaxed),
+            semantic_dedup_hits: self.semantic_dedup_hits.load(Ordering::Relaxed),
+            shared_cache_hits: self.shared_cache_hits.load(Ordering::Relaxed),
         }
     }
 }
@@ -248,6 +254,8 @@ static GLOBAL_DUAL_SPEED_TELEMETRY: DualSpeedTelemetryCounters =
         tier3_cwasm_hits: AtomicU64::new(0),
         tier3_cwasm_evictions: AtomicU64::new(0),
         tier3_corrupt_healed: AtomicU64::new(0),
+        semantic_dedup_hits: AtomicU64::new(0),
+        shared_cache_hits: AtomicU64::new(0),
     };
 
 /// Return process-wide Dual-Speed JIT & Tier-3 `.cwasm` promotion telemetry.
@@ -484,10 +492,58 @@ const MAX_AOT_SUPER_SEED_PACKS: usize = 16;
 const MAX_AOT_SUPER_SEED_SINGLE_BYTES: usize = 4 << 20;
 const MAX_AOT_SUPER_SEED_TOTAL_BYTES: usize = 16 << 20;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum JitTier {
     Tier0,
     Tier1,
+}
+
+/// Process-wide weak-reference registry assigning a stable, monotonic `u64` identifier to each
+/// live Wasmtime [`Engine`] without preventing dropped engines from freeing resources.
+struct EngineIdRegistry {
+    next_id: u64,
+    entries: Vec<(u64, wasmtime::EngineWeak)>,
+}
+
+impl Default for EngineIdRegistry {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            entries: Vec::new(),
+        }
+    }
+}
+
+fn engine_id_for(engine: &Engine) -> u64 {
+    static REGISTRY: OnceLock<Mutex<EngineIdRegistry>> = OnceLock::new();
+    let mut reg = lock_or_recover(REGISTRY.get_or_init(|| Mutex::new(EngineIdRegistry::default())));
+    let mut found: Option<u64> = None;
+    reg.entries.retain(|(id, weak)| {
+        let Some(live) = weak.upgrade() else {
+            return false;
+        };
+        if found.is_none() && Engine::same(&live, engine) {
+            found = Some(*id);
+        }
+        true
+    });
+    if let Some(id) = found {
+        return id;
+    }
+    let id = reg.next_id;
+    reg.next_id = reg.next_id.saturating_add(1);
+    reg.entries.push((id, engine.weak()));
+    id
+}
+
+/// Composite cache key isolating process-wide shared immutable [`Module`]s by `(engine_id, tier,
+/// semantic_hash)` so multiple engines and compilation tiers coexist cleanly without overwriting
+/// each other and with zero mutable table/slot sharing across VMs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct GlobalJitCacheKey {
+    engine_id: u64,
+    tier: JitTier,
+    semantic_hash: [u8; 32],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -522,6 +578,9 @@ struct CachedJitModule {
     import_layout: JitImportLayout,
     native_bytes: usize,
     tier: JitTier,
+    /// Raw SHA-256 of the Wasm bytes that originally populated this cache entry (used to
+    /// distinguish exact hits from canonical semantic / branch-hint deduplication hits).
+    raw_wasm_hash: [u8; 32],
 }
 
 struct GlobalJitEntry {
@@ -530,27 +589,32 @@ struct GlobalJitEntry {
 }
 
 enum GlobalJitLookup {
-    Hit(CachedJitModule),
+    Hit {
+        cached: CachedJitModule,
+        semantic_dedup: bool,
+    },
     NegativeHit,
     Miss,
 }
 
 #[derive(Default)]
 struct GlobalJitModuleCache {
-    map: rustc_hash::FxHashMap<[u8; 32], GlobalJitEntry>,
+    map: rustc_hash::FxHashMap<GlobalJitCacheKey, GlobalJitEntry>,
     /// O(log N) LRU index `(last_used_tick, key)` replacing O(N) `min_by_key` scans.
-    lru: BTreeSet<(u64, [u8; 32])>,
+    lru: BTreeSet<(u64, GlobalJitCacheKey)>,
     total_native_bytes: usize,
     /// Optional explicit byte budget override (e.g. `Tiny256 = 16 MiB`, `Tight512 = 32 MiB`).
     /// When `None`, derives the cap dynamically from [`global_memory_coordinator`].
     max_bytes_override: Option<usize>,
     access_clock: u64,
     lru_evictions: u64,
-    /// Bounded negative compilation/validation cache so malformed or invalid Wasm blocks
-    /// do not repeatedly re-enter validation or Cranelift.
+    /// Bounded negative compilation/validation cache (keyed by raw `wasm_hash`) so malformed
+    /// or invalid Wasm blocks do not repeatedly re-enter validation or Cranelift.
     failed_hashes: HashSet<[u8; 32]>,
     failed_order: VecDeque<[u8; 32]>,
     negative_cache_hits: AtomicU64,
+    shared_cache_hits: AtomicU64,
+    semantic_dedup_hits: AtomicU64,
 }
 
 impl GlobalJitModuleCache {
@@ -571,27 +635,85 @@ impl GlobalJitModuleCache {
         self.access_clock
     }
 
-    fn get(&mut self, key: &[u8; 32], engine: &Engine) -> Option<CachedJitModule> {
+    fn get_exact_key(
+        &mut self,
+        key: GlobalJitCacheKey,
+        engine: &Engine,
+    ) -> Option<CachedJitModule> {
         let old_tick = {
-            let entry = self.map.get(key)?;
+            let entry = self.map.get(&key)?;
             if !Engine::same(engine, entry.cached.module.engine()) {
                 return None;
             }
             entry.last_used
         };
         let tick = self.next_access_tick();
-        self.lru.remove(&(old_tick, *key));
-        self.lru.insert((tick, *key));
-        let entry = self.map.get_mut(key)?;
+        self.lru.remove(&(old_tick, key));
+        self.lru.insert((tick, key));
+        let entry = self.map.get_mut(&key)?;
         entry.last_used = tick;
         Some(entry.cached.clone())
     }
 
-    fn lookup(&mut self, key: &[u8; 32], engine: &Engine) -> GlobalJitLookup {
-        if let Some(hit) = self.get(key, engine) {
-            return GlobalJitLookup::Hit(hit);
+    /// Look up `semantic_hash` for `engine`, always preferring `JitTier::Tier1` (optimized)
+    /// over `JitTier::Tier0` (baseline). When `allow_tier0` is `false` (single-speed mode),
+    /// only `JitTier::Tier1` entries satisfy the lookup.
+    fn get_for_mode(
+        &mut self,
+        semantic_hash: &[u8; 32],
+        engine: &Engine,
+        allow_tier0: bool,
+    ) -> Option<CachedJitModule> {
+        let eid = engine_id_for(engine);
+        let t1_key = GlobalJitCacheKey {
+            engine_id: eid,
+            tier: JitTier::Tier1,
+            semantic_hash: *semantic_hash,
+        };
+        if let Some(hit) = self.get_exact_key(t1_key, engine) {
+            return Some(hit);
         }
-        if self.failed_hashes.contains(key) {
+        if allow_tier0 {
+            let t0_key = GlobalJitCacheKey {
+                engine_id: eid,
+                tier: JitTier::Tier0,
+                semantic_hash: *semantic_hash,
+            };
+            return self.get_exact_key(t0_key, engine);
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn get(&mut self, semantic_hash: &[u8; 32], engine: &Engine) -> Option<CachedJitModule> {
+        self.get_for_mode(semantic_hash, engine, true)
+    }
+
+    fn lookup_for_mode(
+        &mut self,
+        raw_wasm_hash: &[u8; 32],
+        semantic_hash: &[u8; 32],
+        engine: &Engine,
+        allow_tier0: bool,
+    ) -> GlobalJitLookup {
+        if let Some(cached) = self.get_for_mode(semantic_hash, engine, allow_tier0) {
+            let semantic_dedup = cached.raw_wasm_hash != *raw_wasm_hash;
+            self.shared_cache_hits.fetch_add(1, Ordering::Relaxed);
+            GLOBAL_DUAL_SPEED_TELEMETRY
+                .shared_cache_hits
+                .fetch_add(1, Ordering::Relaxed);
+            if semantic_dedup {
+                self.semantic_dedup_hits.fetch_add(1, Ordering::Relaxed);
+                GLOBAL_DUAL_SPEED_TELEMETRY
+                    .semantic_dedup_hits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            return GlobalJitLookup::Hit {
+                cached,
+                semantic_dedup,
+            };
+        }
+        if self.failed_hashes.contains(raw_wasm_hash) {
             self.negative_cache_hits.fetch_add(1, Ordering::Relaxed);
             return GlobalJitLookup::NegativeHit;
         }
@@ -599,16 +721,36 @@ impl GlobalJitModuleCache {
     }
 
     #[cfg(test)]
+    fn lookup(&mut self, key: &[u8; 32], engine: &Engine) -> GlobalJitLookup {
+        self.lookup_for_mode(key, key, engine, true)
+    }
+
+    #[cfg(test)]
     fn is_failed(&self, key: &[u8; 32]) -> bool {
         self.failed_hashes.contains(key)
     }
 
-    fn record_failure(&mut self, key: [u8; 32]) {
-        if self.map.contains_key(&key) {
-            return;
+    #[cfg(test)]
+    fn remove_semantic_hash(&mut self, semantic_hash: &[u8; 32]) {
+        let keys: Vec<GlobalJitCacheKey> = self
+            .map
+            .keys()
+            .copied()
+            .filter(|k| k.semantic_hash == *semantic_hash)
+            .collect();
+        for key in keys {
+            if let Some(ev) = self.map.remove(&key) {
+                self.lru.remove(&(ev.last_used, key));
+                self.total_native_bytes = self
+                    .total_native_bytes
+                    .saturating_sub(ev.cached.native_bytes);
+            }
         }
-        if self.failed_hashes.insert(key) {
-            self.failed_order.push_back(key);
+    }
+
+    fn record_failure(&mut self, raw_wasm_hash: [u8; 32]) {
+        if self.failed_hashes.insert(raw_wasm_hash) {
+            self.failed_order.push_back(raw_wasm_hash);
             while self.failed_hashes.len() > MAX_NEGATIVE_JIT_CACHE_ENTRIES {
                 let Some(evict_key) = self.failed_order.pop_front() else {
                     break;
@@ -666,7 +808,7 @@ impl GlobalJitModuleCache {
         self.evict_lru_to_bytes(cap)
     }
 
-    fn insert(&mut self, key: [u8; 32], entry: CachedJitModule) {
+    fn insert(&mut self, semantic_hash: [u8; 32], entry: CachedJitModule) {
         let mut max_bytes = self.effective_max_bytes();
         if global_memory_coordinator().cached_level() >= PressureLevel::Soft {
             max_bytes = (max_bytes / 2).max(1);
@@ -674,21 +816,47 @@ impl GlobalJitModuleCache {
         if entry.native_bytes > max_bytes {
             return;
         }
-        self.failed_hashes.remove(&key);
+        self.failed_hashes.remove(&entry.raw_wasm_hash);
+        let eid = engine_id_for(entry.module.engine());
+        let key = GlobalJitCacheKey {
+            engine_id: eid,
+            tier: entry.tier,
+            semantic_hash,
+        };
         let tick = self.next_access_tick();
-        if let Some(prev) = self.map.get_mut(&key) {
-            // Never downgrade an existing Tier-1 entry for the same engine back to Tier-0.
-            if prev.cached.tier == JitTier::Tier1
-                && entry.tier == JitTier::Tier0
-                && Engine::same(prev.cached.module.engine(), entry.module.engine())
+
+        // Never downgrade an existing Tier-1 entry for the same `(engine_id, semantic_hash)`.
+        if entry.tier == JitTier::Tier0 {
+            let t1_key = GlobalJitCacheKey {
+                engine_id: eid,
+                tier: JitTier::Tier1,
+                semantic_hash,
+            };
+            if let Some(prev_t1) = self.map.get_mut(&t1_key)
+                && Engine::same(prev_t1.cached.module.engine(), entry.module.engine())
             {
-                let old_tick = prev.last_used;
-                prev.last_used = tick;
-                self.lru.remove(&(old_tick, key));
-                self.lru.insert((tick, key));
+                let old_tick = prev_t1.last_used;
+                prev_t1.last_used = tick;
+                self.lru.remove(&(old_tick, t1_key));
+                self.lru.insert((tick, t1_key));
                 return;
             }
+        } else {
+            // Promoting to Tier-1 supersedes any Tier-0 baseline entry for the same
+            // `(engine_id, semantic_hash)` so we never hold duplicate copies in RAM.
+            let t0_key = GlobalJitCacheKey {
+                engine_id: eid,
+                tier: JitTier::Tier0,
+                semantic_hash,
+            };
+            if let Some(prev_t0) = self.map.remove(&t0_key) {
+                self.lru.remove(&(prev_t0.last_used, t0_key));
+                self.total_native_bytes = self
+                    .total_native_bytes
+                    .saturating_sub(prev_t0.cached.native_bytes);
+            }
         }
+
         let new_bytes = entry.native_bytes;
         let wrapped = GlobalJitEntry {
             cached: entry,
@@ -1032,13 +1200,15 @@ impl Tier0HotnessTracker {
 
 struct Tier1Job {
     wasm_hash: [u8; 32],
+    semantic_hash: [u8; 32],
+    engine_id: u64,
     wasm_bytes: Vec<u8>,
     engine: Engine,
     has_hw_mmu: bool,
 }
 
 type WaiterList = Vec<(Weak<SharedJitCore>, u32)>;
-type InFlightMap = rustc_hash::FxHashMap<[u8; 32], WaiterList>;
+type InFlightMap = rustc_hash::FxHashMap<(u64, [u8; 32]), WaiterList>;
 
 struct Tier1QueueState {
     /// High-priority hot regions / large blocks / re-hit Tier-3 promotions (dequeued first,
@@ -1086,6 +1256,7 @@ impl Tier1Dispatcher {
     fn enqueue(
         &self,
         wasm_hash: [u8; 32],
+        semantic_hash: [u8; 32],
         wasm_bytes: &[u8],
         engine: &Engine,
         has_hw_mmu: bool,
@@ -1093,11 +1264,13 @@ impl Tier1Dispatcher {
         core: Weak<SharedJitCore>,
         high_priority: bool,
     ) {
+        let eid = engine_id_for(engine);
+        let dedup_key = (eid, semantic_hash);
         let mut st = lock_or_recover(&self.state.0);
         if st.closed {
             return;
         }
-        if let Some(waiters) = st.in_flight.get_mut(&wasm_hash) {
+        if let Some(waiters) = st.in_flight.get_mut(&dedup_key) {
             self.tier1_deduped.fetch_add(1, Ordering::Relaxed);
             if waiters.len() < MAX_WAITERS_PER_HASH
                 && !waiters
@@ -1112,6 +1285,8 @@ impl Tier1Dispatcher {
         let total_queued = st.hot_queue.len() + st.normal_queue.len();
         let job = Tier1Job {
             wasm_hash,
+            semantic_hash,
+            engine_id: eid,
             wasm_bytes: wasm_bytes.to_vec(),
             engine: engine.clone(),
             has_hw_mmu,
@@ -1123,7 +1298,8 @@ impl Tier1Dispatcher {
                 // Shed one oldest lower-priority normal item if present so hot Tier-3 promotion
                 // is never silently dropped under burst backpressure.
                 if let Some(evicted) = st.normal_queue.pop_front() {
-                    st.in_flight.remove(&evicted.wasm_hash);
+                    st.in_flight
+                        .remove(&(evicted.engine_id, evicted.semantic_hash));
                     self.tier1_queue_depth.fetch_sub(1, Ordering::Relaxed);
                     self.tier1_dropped.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -1137,7 +1313,7 @@ impl Tier1Dispatcher {
                     .tier1_overflow_queued
                     .fetch_add(1, Ordering::Relaxed);
             }
-            st.in_flight.insert(wasm_hash, vec![(core, slot)]);
+            st.in_flight.insert(dedup_key, vec![(core, slot)]);
             st.hot_queue.push_back(job);
         } else {
             if total_queued >= self.normal_cap {
@@ -1145,7 +1321,7 @@ impl Tier1Dispatcher {
                 self.tier1_dropped.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            st.in_flight.insert(wasm_hash, vec![(core, slot)]);
+            st.in_flight.insert(dedup_key, vec![(core, slot)]);
             st.normal_queue.push_back(job);
         }
 
@@ -1246,15 +1422,16 @@ fn run_tier1_worker(
         tier1_queue_depth.fetch_sub(1, Ordering::Relaxed);
         let Tier1Job {
             wasm_hash,
+            semantic_hash,
+            engine_id,
             wasm_bytes,
             engine,
             has_hw_mmu,
         } = job;
 
-        // Reuse existing Tier-1/2 module if already upgraded for this engine.
+        // Reuse existing Tier-1/2 module if already upgraded for this `(engine, semantic_hash)`.
         let cached_t1 = lock_or_recover(global_jit_cache())
-            .get(&wasm_hash, &engine)
-            .filter(|entry| entry.tier == JitTier::Tier1);
+            .get_for_mode(&semantic_hash, &engine, false);
 
         let compiled = if let Some(hit) = cached_t1 {
             if let Some(builder) = super_jit_builder_for(&engine, has_hw_mmu) {
@@ -1262,14 +1439,14 @@ fn run_tier1_worker(
             }
             Ok((hit.module, hit.import_layout, 0u64))
         } else {
-            compile_tier1_and_persist(wasm_hash, &wasm_bytes, &engine, has_hw_mmu)
+            compile_tier1_and_persist(wasm_hash, semantic_hash, &wasm_bytes, &engine, has_hw_mmu)
         };
 
         // Remove from `in_flight` AFTER updating `global_jit_cache()` so any foreground thread
         // arriving later observes `Tier1` immediately without re-enqueueing.
         let waiters = lock_or_recover(&state.0)
             .in_flight
-            .remove(&wasm_hash)
+            .remove(&(engine_id, semantic_hash))
             .unwrap_or_default();
 
         if let Ok((tier1_mod, import_layout, compile_us)) = compiled {
@@ -1277,7 +1454,7 @@ fn run_tier1_worker(
                 if let Some(core) = weak_core.upgrade() {
                     core.apply_tier1_upgrade_with_us(
                         slot,
-                        wasm_hash,
+                        semantic_hash,
                         &tier1_mod,
                         import_layout,
                         compile_us,
@@ -1290,6 +1467,7 @@ fn run_tier1_worker(
 
 fn compile_tier1_and_persist(
     wasm_hash: [u8; 32],
+    semantic_hash: [u8; 32],
     wasm_bytes: &[u8],
     engine: &Engine,
     has_hw_mmu: bool,
@@ -1309,8 +1487,7 @@ fn compile_tier1_and_persist(
         .tier2_total_compile_us
         .fetch_add(compile_us, Ordering::Relaxed);
 
-    let canonical_hash = canonical_codegen_wasm_hash(&normalized);
-    let persist_key = canonical_hash.unwrap_or(wasm_hash);
+    let persist_key = canonical_codegen_wasm_hash(&normalized).unwrap_or(semantic_hash);
 
     // When a disk cache directory is configured, write `.cwasm` atomically and prefer
     // `Module::deserialize_file` so JIT code pages are OS-reclaimable read-only file cache
@@ -1334,13 +1511,9 @@ fn compile_tier1_and_persist(
             import_layout,
             native_bytes,
             tier: JitTier::Tier1,
+            raw_wasm_hash: wasm_hash,
         };
-        gcache.insert(wasm_hash, entry.clone());
-        if let Some(ch) = canonical_hash
-            && ch != wasm_hash
-        {
-            gcache.insert(ch, entry);
-        }
+        gcache.insert(persist_key, entry);
     }
 
     if let Some(builder) = super_jit_builder_for(engine, has_hw_mmu) {
@@ -1353,6 +1526,7 @@ fn compile_tier1_and_persist(
 #[allow(clippy::too_many_arguments)]
 fn enqueue_tier1_upgrade(
     wasm_hash: [u8; 32],
+    semantic_hash: [u8; 32],
     wasm_bytes: &[u8],
     engine: &Engine,
     has_hw_mmu: bool,
@@ -1360,15 +1534,15 @@ fn enqueue_tier1_upgrade(
     core: Weak<SharedJitCore>,
     high_priority: bool,
 ) {
-    // Fast path: if Tier-1/2 already finished concurrently, apply it directly.
-    if let Some(hit) = lock_or_recover(global_jit_cache())
-        .get(&wasm_hash, engine)
-        .filter(|entry| entry.tier == JitTier::Tier1)
+    // Fast path: if Tier-1/2 already finished concurrently for `(engine, semantic_hash)`,
+    // apply it directly without enqueueing a duplicate background compile.
+    if let Some(hit) =
+        lock_or_recover(global_jit_cache()).get_for_mode(&semantic_hash, engine, false)
     {
         if let Some(live_core) = core.upgrade() {
             live_core.apply_tier1_upgrade_with_us(
                 slot,
-                wasm_hash,
+                semantic_hash,
                 &hit.module,
                 hit.import_layout,
                 0,
@@ -1383,6 +1557,7 @@ fn enqueue_tier1_upgrade(
 
     dispatcher.enqueue(
         wasm_hash,
+        semantic_hash,
         wasm_bytes,
         engine,
         has_hw_mmu,
@@ -1393,14 +1568,17 @@ fn enqueue_tier1_upgrade(
 }
 
 enum CompileSource {
-    MemoryHit(JitTier),
-    DiskHit,
+    MemoryHit { tier: JitTier, semantic_dedup: bool },
+    DiskHit { semantic_dedup: bool },
     Tier0Compiled,
     Tier1Fallback,
 }
 
 struct ResolvedJitModule {
     wasm_hash: [u8; 32],
+    semantic_hash: [u8; 32],
+    /// Raw SHA-256 of the Wasm bytes that originally compiled `module`.
+    origin_raw_hash: [u8; 32],
     module: Module,
     import_layout: JitImportLayout,
     charge_native_bytes: usize,
@@ -1411,27 +1589,39 @@ struct ResolvedJitModule {
 }
 
 /// Resolve a guest-emitted Wasm block through:
-/// 1. Process-wide in-memory `GlobalJitModuleCache` (positive + bounded negative cache)
-/// 2. Persistent disk Tier-1 packfile cache (promotes hit directly into in-memory cache so
+/// 1. Process-wide bounded in-memory `GlobalJitModuleCache` keyed by `(engine_id, tier, semantic_hash)`
+///    (positive + bounded raw-hash negative cache)
+/// 2. Persistent disk Tier-3 `.cwasm` cache (promotes hit directly into in-memory cache so
 ///    subsequent lookups never re-read disk or re-verify checksums)
-/// 3. Tier-0 fast baseline Cranelift compile (`OptLevel::None` + single-pass regalloc)
+/// 3. Tier-0 fast baseline Cranelift compile (`OptLevel::None` + single-pass regalloc) or
+///    single-speed Tier-2 optimizing compile (`NANOCELL_OS_DUAL_SPEED_JIT=0`)
 fn resolve_or_compile_jit_module(
     engine: &Engine,
     wasm_hash: [u8; 32],
     canonical_hash: Option<[u8; 32]>,
+    semantic_hash: [u8; 32],
     wasm_bytes: &[u8],
 ) -> Result<ResolvedJitModule> {
+    let allow_tier0 = current_dual_speed_mode();
     {
         let mut gcache = lock_or_recover(global_jit_cache());
-        match gcache.lookup(&wasm_hash, engine) {
-            GlobalJitLookup::Hit(hit) => {
+        match gcache.lookup_for_mode(&wasm_hash, &semantic_hash, engine, allow_tier0) {
+            GlobalJitLookup::Hit {
+                cached,
+                semantic_dedup,
+            } => {
                 // Global cache holds an already-resident shared Module Arc; do not double-charge.
                 return Ok(ResolvedJitModule {
                     wasm_hash,
-                    module: hit.module,
-                    import_layout: hit.import_layout,
+                    semantic_hash,
+                    origin_raw_hash: cached.raw_wasm_hash,
+                    module: cached.module,
+                    import_layout: cached.import_layout,
                     charge_native_bytes: 0,
-                    source: CompileSource::MemoryHit(hit.tier),
+                    source: CompileSource::MemoryHit {
+                        tier: cached.tier,
+                        semantic_dedup,
+                    },
                     tier1_wasm: None,
                 });
             }
@@ -1442,25 +1632,12 @@ fn resolve_or_compile_jit_module(
             }
             GlobalJitLookup::Miss => {}
         }
-        if let Some(ch) = canonical_hash
-            && ch != wasm_hash
-            && let Some(hit) = gcache.get(&ch, engine)
-        {
-            return Ok(ResolvedJitModule {
-                wasm_hash,
-                module: hit.module,
-                import_layout: hit.import_layout,
-                charge_native_bytes: 0,
-                source: CompileSource::MemoryHit(hit.tier),
-                tier1_wasm: None,
-            });
-        }
     }
 
-    // 2. Check persistent disk Tier-1 JIT packfile cache BEFORE running `validate_jit_wasm`:
-    //    entries in the private 0600 checksummed packfile were only persisted after passing full
-    //    validation and Tier-1 compilation, so warm hits bypass `wasmparser` scanning completely.
-    if let Some((module, import_layout, bytes)) =
+    // 2. Check persistent disk Tier-3 `.cwasm` cache BEFORE running `validate_jit_wasm`:
+    //    entries in the private 0600 cache directory were only persisted after passing full
+    //    validation and Tier-2 compilation, so warm hits bypass `wasmparser` scanning completely.
+    if let Some((module, import_layout, bytes, used_canonical)) =
         try_load_from_disk_cache(engine, &wasm_hash, canonical_hash.as_ref())
     {
         let mut gcache = lock_or_recover(global_jit_cache());
@@ -1469,19 +1646,19 @@ fn resolve_or_compile_jit_module(
             import_layout,
             native_bytes: bytes,
             tier: JitTier::Tier1,
+            raw_wasm_hash: wasm_hash,
         };
-        gcache.insert(wasm_hash, entry.clone());
-        if let Some(ch) = canonical_hash
-            && ch != wasm_hash
-        {
-            gcache.insert(ch, entry);
-        }
+        gcache.insert(semantic_hash, entry);
         return Ok(ResolvedJitModule {
             wasm_hash,
+            semantic_hash,
+            origin_raw_hash: wasm_hash,
             module,
             import_layout,
             charge_native_bytes: bytes,
-            source: CompileSource::DiskHit,
+            source: CompileSource::DiskHit {
+                semantic_dedup: used_canonical,
+            },
             tier1_wasm: None,
         });
     }
@@ -1496,6 +1673,7 @@ fn resolve_or_compile_jit_module(
 
     // 3. Fast Tier-0 baseline compile (`NANOCELL_OS_DUAL_SPEED_JIT=1`) or direct Tier-2
     //    optimizing compile (`NANOCELL_OS_DUAL_SPEED_JIT=0` / custom engine fallback).
+    //    Original `wasm_bytes` (with branch hints intact!) is preserved for compilation.
     let (module, precompiled_tier2, tier, _compile_us) =
         match compile_first_tier(engine, &normalized) {
             Ok(res) => res,
@@ -1519,12 +1697,8 @@ fn resolve_or_compile_jit_module(
         if let Some(ref precompiled) = precompiled_buf {
             // Persist single-speed / fallback Tier-1/2 compilations directly as file-backed `.cwasm`
             // and prefer the zero-copy file-backed `Module::deserialize_file` mapping.
-            persist_and_load_file_backed_cwasm(
-                engine,
-                &canonical_hash.unwrap_or(wasm_hash),
-                precompiled,
-            )
-            .unwrap_or(module)
+            persist_and_load_file_backed_cwasm(engine, &semantic_hash, precompiled)
+                .unwrap_or(module)
         } else {
             module
         }
@@ -1540,13 +1714,9 @@ fn resolve_or_compile_jit_module(
             import_layout,
             native_bytes: bytes,
             tier,
+            raw_wasm_hash: wasm_hash,
         };
-        gcache.insert(wasm_hash, entry.clone());
-        if let Some(ch) = canonical_hash
-            && ch != wasm_hash
-        {
-            gcache.insert(ch, entry);
-        }
+        gcache.insert(semantic_hash, entry);
     }
     let source = match tier {
         JitTier::Tier0 => CompileSource::Tier0Compiled,
@@ -1558,6 +1728,8 @@ fn resolve_or_compile_jit_module(
     };
     Ok(ResolvedJitModule {
         wasm_hash,
+        semantic_hash,
+        origin_raw_hash: wasm_hash,
         module,
         import_layout,
         charge_native_bytes: bytes,
@@ -1618,6 +1790,7 @@ struct PlannedSlotUpdate {
 struct JitSlotEntry {
     epoch: u64,
     wasm_hash: [u8; 32],
+    semantic_hash: [u8; 32],
     tier: JitTier,
     target: Option<JitSlotTarget>,
     input_bytes: usize,
@@ -1789,7 +1962,7 @@ impl SharedJitCore {
     fn apply_tier1_upgrade_with_us(
         &self,
         slot: u32,
-        wasm_hash: [u8; 32],
+        match_hash: [u8; 32],
         tier1_module: &Module,
         import_layout: JitImportLayout,
         compile_us: u64,
@@ -1800,13 +1973,16 @@ impl SharedJitCore {
         let image = tier1_module.image_range();
         let native_bytes = (image.end as usize).saturating_sub(image.start as usize);
         self.cross_vcpu_index
-            .upgrade_tier1(wasm_hash, tier1_module, import_layout, native_bytes);
+            .upgrade_tier1(match_hash, tier1_module, import_layout, native_bytes);
 
         let mut inner = lock_or_recover(&self.inner);
         let Some(entry) = inner.slots.get_mut(&slot) else {
             return false;
         };
-        if entry.target.is_none() || entry.wasm_hash != wasm_hash || entry.tier == JitTier::Tier1 {
+        if entry.target.is_none()
+            || (entry.semantic_hash != match_hash && entry.wasm_hash != match_hash)
+            || entry.tier == JitTier::Tier1
+        {
             return false;
         }
         let (_prev_ep, next_ep) = self.tracker.publish_slot(slot);
@@ -1828,17 +2004,16 @@ impl SharedJitCore {
     fn maybe_promote_tier0_block(
         self: &Arc<Self>,
         wasm_hash: [u8; 32],
-        canonical_hash: Option<[u8; 32]>,
+        semantic_hash: [u8; 32],
         wasm_bytes: &[u8],
         engine: &Engine,
         has_hw_mmu: bool,
         slot: u32,
         force_rehit: bool,
     ) {
-        let hot_key = canonical_hash.unwrap_or(wasm_hash);
         let hits = {
             let mut tracker = lock_or_recover(&self.hotness);
-            let h = tracker.record_hit(hot_key);
+            let h = tracker.record_hit(semantic_hash);
             if force_rehit { h.max(2) } else { h }
         };
         match classify_tier2_promotion(wasm_bytes, hits, self.tier2_min_bytes) {
@@ -1853,6 +2028,7 @@ impl SharedJitCore {
             Tier2PromotionDecision::Promote { high_priority } => {
                 enqueue_tier1_upgrade(
                     wasm_hash,
+                    semantic_hash,
                     wasm_bytes,
                     engine,
                     has_hw_mmu,
@@ -2114,6 +2290,7 @@ impl SharedJitState {
         task_jit: &mut TaskJitState,
         slot: u32,
         wasm_hash: [u8; 32],
+        semantic_hash: [u8; 32],
         tier: JitTier,
         target: JitSlotTarget,
         input_bytes: usize,
@@ -2144,6 +2321,7 @@ impl SharedJitState {
                 JitSlotEntry {
                     epoch: next_ep,
                     wasm_hash,
+                    semantic_hash,
                     tier,
                     target: Some(target),
                     input_bytes,
@@ -2153,12 +2331,31 @@ impl SharedJitState {
             inner.stats.compiled += 1;
             inner.stats.compile_ms += compile_ms;
             match source {
-                CompileSource::MemoryHit(_) => {
+                CompileSource::MemoryHit { semantic_dedup, .. } => {
                     inner.stats.cache_hits += 1;
+                    inner.stats.shared_cache_hits += 1;
+                    self.core
+                        .dual_speed_metrics
+                        .shared_cache_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                    if semantic_dedup {
+                        inner.stats.semantic_dedup_hits += 1;
+                        self.core
+                            .dual_speed_metrics
+                            .semantic_dedup_hits
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                CompileSource::DiskHit => {
+                CompileSource::DiskHit { semantic_dedup } => {
                     inner.stats.cache_hits += 1;
                     inner.stats.disk_cache_hits += 1;
+                    if semantic_dedup {
+                        inner.stats.semantic_dedup_hits += 1;
+                        self.core
+                            .dual_speed_metrics
+                            .semantic_dedup_hits
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 CompileSource::Tier0Compiled => {
                     inner.stats.tier0_compiled += 1;
@@ -3043,6 +3240,7 @@ impl SharedJitState {
                     .core
                     .cross_vcpu_index
                     .lookup_pc(key.guest_pc, key.code_epoch, engine)
+                && (self.core.dual_speed_enabled || hit.tier == JitTier::Tier1)
             {
                 self.core
                     .cross_vcpu_index
@@ -3063,12 +3261,16 @@ impl SharedJitState {
                                 task_jit,
                                 slot,
                                 hash,
+                                hit.semantic_hash,
                                 JitTier::Tier1,
                                 JitSlotTarget::Super(pack, hash),
                                 wasm_bytes.len(),
                                 0,
                                 ms,
-                                CompileSource::MemoryHit(JitTier::Tier1),
+                                CompileSource::MemoryHit {
+                                    tier: JitTier::Tier1,
+                                    semantic_dedup: false,
+                                },
                             );
                             return Ok(());
                         }
@@ -3108,18 +3310,23 @@ impl SharedJitState {
                             task_jit,
                             slot,
                             hit.wasm_hash,
+                            hit.semantic_hash,
                             hit.tier,
                             JitSlotTarget::Single(module, import_layout),
                             wasm_bytes.len(),
                             0,
                             ms,
-                            CompileSource::MemoryHit(hit.tier),
+                            CompileSource::MemoryHit {
+                                tier: hit.tier,
+                                semantic_dedup: false,
+                            },
                         );
                         if hit.tier == JitTier::Tier0 {
-                            let ch = canonical_codegen_wasm_hash(wasm_bytes);
+                            let sem = canonical_codegen_wasm_hash(wasm_bytes)
+                                .unwrap_or(hit.semantic_hash);
                             self.core.maybe_promote_tier0_block(
                                 hit.wasm_hash,
-                                ch,
+                                sem,
                                 wasm_bytes,
                                 engine,
                                 guest_va.is_some(),
@@ -3134,6 +3341,7 @@ impl SharedJitState {
 
             let wasm_hash: [u8; 32] = Sha256::digest(wasm_bytes).into();
             let canonical_hash = canonical_codegen_wasm_hash(wasm_bytes);
+            let semantic_hash = canonical_hash.unwrap_or(wasm_hash);
 
             // Fast path: O(1) Super-Module lookup/install (zero single-block compile or
             // per-block instantiation; hot internal edges run via direct Wasm `return_call`).
@@ -3153,6 +3361,7 @@ impl SharedJitState {
             {
                 let shared_entry = CrossVcpuCompiledSlot {
                     wasm_hash: member_key,
+                    semantic_hash,
                     target: CrossVcpuTarget::Super(Arc::clone(&pack), member_key),
                     tier: JitTier::Tier1,
                     native_bytes: 0,
@@ -3164,11 +3373,12 @@ impl SharedJitState {
                 } else {
                     self.core
                         .cross_vcpu_index
-                        .insert_hash(member_key, shared_entry);
+                        .insert_hash(semantic_hash, shared_entry);
                 }
                 reserved_input_bytes = 0;
                 reserved_slot = false;
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let super_semantic_dedup = member_key != wasm_hash;
                 self.core
                     .dual_speed_metrics
                     .tier3_cwasm_hits
@@ -3176,16 +3386,24 @@ impl SharedJitState {
                 GLOBAL_DUAL_SPEED_TELEMETRY
                     .tier3_cwasm_hits
                     .fetch_add(1, Ordering::Relaxed);
+                if super_semantic_dedup {
+                    GLOBAL_DUAL_SPEED_TELEMETRY
+                        .semantic_dedup_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 self.record_installed_slot(
                     task_jit,
                     slot,
                     member_key,
+                    semantic_hash,
                     JitTier::Tier1,
                     JitSlotTarget::Super(pack, member_key),
                     wasm_bytes.len(),
                     0,
                     ms,
-                    CompileSource::DiskHit,
+                    CompileSource::DiskHit {
+                        semantic_dedup: super_semantic_dedup,
+                    },
                 );
                 return Ok(());
             }
@@ -3193,6 +3411,8 @@ impl SharedJitState {
             let compile_t0 = Instant::now();
             let ResolvedJitModule {
                 wasm_hash,
+                semantic_hash,
+                origin_raw_hash,
                 module,
                 import_layout,
                 charge_native_bytes,
@@ -3204,17 +3424,24 @@ impl SharedJitState {
                     self.core.vcpu_id,
                     engine,
                     wasm_hash,
+                    canonical_hash,
                     wasm_bytes,
                 )
             })?;
             let compile_us = compile_t0.elapsed().as_micros() as u64;
 
             let tier = match source {
-                CompileSource::MemoryHit(t) => t,
-                CompileSource::DiskHit | CompileSource::Tier1Fallback => JitTier::Tier1,
+                CompileSource::MemoryHit { tier, .. } => tier,
+                CompileSource::DiskHit { .. } | CompileSource::Tier1Fallback => JitTier::Tier1,
                 CompileSource::Tier0Compiled => JitTier::Tier0,
             };
-            let is_rehit_tier0 = matches!(source, CompileSource::MemoryHit(JitTier::Tier0));
+            let is_rehit_tier0 = matches!(
+                source,
+                CompileSource::MemoryHit {
+                    tier: JitTier::Tier0,
+                    ..
+                }
+            );
             match source {
                 CompileSource::Tier0Compiled => {
                     self.core
@@ -3242,20 +3469,21 @@ impl SharedJitState {
                         builder.record_fragment_or_block(wasm_hash, norm_bytes);
                     }
                 }
-                CompileSource::DiskHit => {
+                CompileSource::DiskHit { .. } => {
                     self.core
                         .dual_speed_metrics
                         .tier3_cwasm_hits
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                CompileSource::MemoryHit(_) => {}
+                CompileSource::MemoryHit { .. } => {}
             }
 
             if let Some(key) = pc_key {
                 self.core.cross_vcpu_index.insert_pc(
                     key,
                     CrossVcpuCompiledSlot {
-                        wasm_hash,
+                        wasm_hash: origin_raw_hash,
+                        semantic_hash,
                         target: CrossVcpuTarget::Single(module.clone(), import_layout),
                         tier,
                         native_bytes: charge_native_bytes,
@@ -3310,6 +3538,7 @@ impl SharedJitState {
                 task_jit,
                 slot,
                 wasm_hash,
+                semantic_hash,
                 tier,
                 JitSlotTarget::Single(module, import_layout),
                 wasm_bytes.len(),
@@ -3322,7 +3551,7 @@ impl SharedJitState {
                 let t1_bytes = tier1_wasm.as_deref().unwrap_or(wasm_bytes);
                 self.core.maybe_promote_tier0_block(
                     wasm_hash,
-                    canonical_hash,
+                    semantic_hash,
                     t1_bytes,
                     engine,
                     guest_va.is_some(),
@@ -3405,12 +3634,16 @@ impl SharedJitState {
             task_jit,
             slot,
             [0u8; 32],
+            [0u8; 32],
             JitTier::Tier1,
             JitSlotTarget::Wave18Aot(binding),
             0,
             0,
             0.0,
-            CompileSource::MemoryHit(JitTier::Tier1),
+            CompileSource::MemoryHit {
+                tier: JitTier::Tier1,
+                semantic_dedup: false,
+            },
         );
         Ok(())
     }
@@ -3549,6 +3782,8 @@ pub(crate) fn merge_jit_snapshots(
             acc.tier1_dropped = acc.tier1_dropped.max(cpu.tier1_dropped);
             acc.tier1_deduped = acc.tier1_deduped.max(cpu.tier1_deduped);
             acc.negative_cache_hits = acc.negative_cache_hits.max(cpu.negative_cache_hits);
+            acc.semantic_dedup_hits += cpu.semantic_dedup_hits;
+            acc.shared_cache_hits += cpu.shared_cache_hits;
             acc
         })
 }
