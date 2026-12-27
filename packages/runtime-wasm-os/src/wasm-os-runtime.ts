@@ -209,12 +209,16 @@ function resolveHostPath(raw: string): string {
 function defaultDistroCacheDir(): string | undefined {
   const specific = process.env.NANOCELL_CACHE_DIR?.trim();
   if (specific) return path.join(resolveHostPath(specific), 'os-images');
+  const envRoot = process.env.NANOCELL_ROOT_DIR?.trim();
+  if (envRoot) return path.join(resolveHostPath(envRoot), 'cache', 'os-images');
   return undefined;
 }
 
 function defaultDataDiskPath(distro: WasmOsDistroName): string {
   const specific = process.env.NANOCELL_DATA_DIR?.trim();
   if (specific) return path.join(resolveHostPath(specific), 'os', `${distro}-data.img`);
+  const envRoot = process.env.NANOCELL_ROOT_DIR?.trim();
+  if (envRoot) return path.join(resolveHostPath(envRoot), 'data', 'os', `${distro}-data.img`);
   const overrideHome = process.env.NANOCELL_HOME?.trim();
   if (overrideHome) return path.join(resolveHostPath(overrideHome), 'os', `${distro}-data.img`);
   const xdgData = process.env.XDG_DATA_HOME?.trim();

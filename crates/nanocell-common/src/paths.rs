@@ -52,7 +52,7 @@ pub struct NanocellStorageConfig {
     /// Runtime state directory override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_dir: Option<PathBuf>,
-    /// Recomputable cache directory override (`aot/`, `os-images/`, `swap/`, `aot-packs/`).
+    /// Recomputable cache directory override (`aot/`, `os-images/`, `os-images/swap/`, `os-images/aot-packs/`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<PathBuf>,
 }
@@ -79,28 +79,53 @@ impl NanocellStorageConfig {
     /// higher-priority override (e.g. `SessionConfig.storage`).
     ///
     /// Matches TypeScript `mergeNanocellStorageInputs`: an override specifying a non-empty
-    /// `root_dir` replaces `base` completely; slot-only overrides layer onto `base`.
-    pub fn merge(
-        base: Option<&Self>,
-        override_cfg: Option<&Self>,
-    ) -> Option<Self> {
+    /// `root_dir` replaces `base` completely; slot-only overrides layer onto `base`, and
+    /// empty/whitespace override slots never clobber valid `base` values.
+    pub fn merge(base: Option<&Self>, override_cfg: Option<&Self>) -> Option<Self> {
+        let pick = |o: Option<&PathBuf>, b: Option<&PathBuf>| -> Option<PathBuf> {
+            if o.is_some_and(|p| has_non_empty_path(p)) {
+                o.cloned()
+            } else if b.is_some_and(|p| has_non_empty_path(p)) {
+                b.cloned()
+            } else {
+                None
+            }
+        };
         match (base, override_cfg) {
             (None, None) => None,
             (Some(b), None) => Some(b.clone()),
             (None, Some(o)) => Some(o.clone()),
             (Some(b), Some(o)) => {
-                if non_empty_path(o.root_dir.as_deref()).is_some() {
-                    return Some(o.clone());
+                if o.root_dir.as_ref().is_some_and(|p| has_non_empty_path(p)) {
+                    return Some(Self {
+                        root_dir: o.root_dir.clone(),
+                        config_dir: o.config_dir.as_ref().filter(|p| has_non_empty_path(p)).cloned(),
+                        data_dir: o.data_dir.as_ref().filter(|p| has_non_empty_path(p)).cloned(),
+                        state_dir: o.state_dir.as_ref().filter(|p| has_non_empty_path(p)).cloned(),
+                        cache_dir: o.cache_dir.as_ref().filter(|p| has_non_empty_path(p)).cloned(),
+                    });
                 }
                 Some(Self {
-                    root_dir: b.root_dir.clone(),
-                    config_dir: o.config_dir.clone().or_else(|| b.config_dir.clone()),
-                    data_dir: o.data_dir.clone().or_else(|| b.data_dir.clone()),
-                    state_dir: o.state_dir.clone().or_else(|| b.state_dir.clone()),
-                    cache_dir: o.cache_dir.clone().or_else(|| b.cache_dir.clone()),
+                    root_dir: b.root_dir.as_ref().filter(|p| has_non_empty_path(p)).cloned(),
+                    config_dir: pick(o.config_dir.as_ref(), b.config_dir.as_ref()),
+                    data_dir: pick(o.data_dir.as_ref(), b.data_dir.as_ref()),
+                    state_dir: pick(o.state_dir.as_ref(), b.state_dir.as_ref()),
+                    cache_dir: pick(o.cache_dir.as_ref(), b.cache_dir.as_ref()),
                 })
             }
         }
+    }
+
+    /// Returns `true` if `root_dir` or `cache_dir` is explicitly populated.
+    pub fn specifies_cache_location(&self) -> bool {
+        self.root_dir.as_ref().is_some_and(|p| has_non_empty_path(p))
+            || self.cache_dir.as_ref().is_some_and(|p| has_non_empty_path(p))
+    }
+
+    /// Returns `true` if `root_dir` or `data_dir` is explicitly populated.
+    pub fn specifies_data_location(&self) -> bool {
+        self.root_dir.as_ref().is_some_and(|p| has_non_empty_path(p))
+            || self.data_dir.as_ref().is_some_and(|p| has_non_empty_path(p))
     }
 }
 
@@ -114,7 +139,7 @@ pub struct NanocellStoragePaths {
     pub data_dir: PathBuf,
     /// Runtime state directory across restarts.
     pub state_dir: PathBuf,
-    /// Recomputable cache directory (`aot/`, `os-images/`, `swap/`, `aot-packs/`).
+    /// Recomputable cache directory (`aot/`, `os-images/`, `os-images/swap/`, `os-images/aot-packs/`).
     pub cache_dir: PathBuf,
 }
 
@@ -134,14 +159,16 @@ impl NanocellStoragePaths {
         self.cache_dir.join("os-images")
     }
 
-    /// L2 OS Sandbox sparse swap backing directory (`<cache_dir>/swap`).
+    /// L2 OS Sandbox sparse swap backing directory (`<cache_dir>/os-images/swap`), matching
+    /// `WasmOsSandbox::new` (`effective_swap_cache_dir(&os_image_cache_dir)`).
     pub fn os_swap_cache_dir(&self) -> PathBuf {
-        self.cache_dir.join("swap")
+        self.os_image_cache_dir().join("swap")
     }
 
-    /// L2 OS Sandbox precompiled AOT pack directory (`<cache_dir>/aot-packs`).
+    /// L2 OS Sandbox precompiled AOT pack directory (`<cache_dir>/os-images/aot-packs`),
+    /// matching `WasmOsSandbox::aot_pack_registry`.
     pub fn os_aot_pack_dir(&self) -> PathBuf {
-        self.cache_dir.join("aot-packs")
+        self.os_image_cache_dir().join("aot-packs")
     }
 
     /// L2 OS Sandbox durable persistent overlay disk path (`<data_dir>/os/<distro>-data.img`).
@@ -217,10 +244,16 @@ fn temp_nanocell_root(is_unix: bool) -> PathBuf {
     std::env::temp_dir().join("nanocell")
 }
 
+fn has_non_empty_path(path: &Path) -> bool {
+    match path.to_str() {
+        Some(s) => !s.trim().is_empty(),
+        None => !path.as_os_str().is_empty(),
+    }
+}
+
 fn non_empty_path(path: Option<&Path>) -> Option<PathBuf> {
     let p = path?;
-    let trimmed = p.to_string_lossy();
-    if trimmed.trim().is_empty() {
+    if !has_non_empty_path(p) {
         return None;
     }
     Some(expand_tilde(p))
@@ -231,7 +264,9 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let p = path?;
-    let s = p.to_str()?;
+    let Some(s) = p.to_str() else {
+        return (!p.as_os_str().is_empty()).then(|| p.to_path_buf());
+    };
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return None;
@@ -425,25 +460,18 @@ pub fn resolve_cache_dir(explicit: Option<&Path>) -> PathBuf {
     resolve_cache_dir_with(&get_env, cfg!(unix), env_root.as_deref())
 }
 
-/// Resolve the default host cache directory using custom env lookup and fallback temp root.
-pub fn resolve_cache_dir_or_fallback<F, T>(
-    get_env: F,
-    is_unix: bool,
-    fallback_temp: T,
-) -> Option<PathBuf>
+/// Resolve the default host cache directory using custom env lookup, returning `None` when
+/// no env or home directory is configured (allowing callers like `AotCache` to supply their
+/// own temp fallback).
+pub fn resolve_cache_dir_opt<F>(get_env: F, is_unix: bool) -> Option<PathBuf>
 where
     F: Fn(&str) -> Option<String>,
-    T: FnOnce() -> PathBuf,
 {
     let env_root = non_empty_env_path(ENV_ROOT_DIR, &get_env, is_unix);
-    if let Some(p) = resolve_cache_dir_opt(&get_env, is_unix, env_root.as_deref()) {
-        return Some(p);
-    }
-    let _ = fallback_temp;
-    None
+    resolve_cache_dir_opt_inner(&get_env, is_unix, env_root.as_deref())
 }
 
-fn resolve_cache_dir_opt<F>(
+fn resolve_cache_dir_opt_inner<F>(
     get_env: &F,
     is_unix: bool,
     env_root: Option<&Path>,
@@ -488,7 +516,7 @@ fn resolve_cache_dir_with<F>(get_env: &F, is_unix: bool, env_root: Option<&Path>
 where
     F: Fn(&str) -> Option<String>,
 {
-    resolve_cache_dir_opt(get_env, is_unix, env_root)
+    resolve_cache_dir_opt_inner(get_env, is_unix, env_root)
         .unwrap_or_else(|| temp_nanocell_root(is_unix).join("cache"))
 }
 
@@ -824,6 +852,8 @@ mod tests {
             ..NanocellStorageConfig::default()
         };
         let slot_override = NanocellStorageConfig {
+            root_dir: Some(PathBuf::from("   ")),
+            cache_dir: Some(PathBuf::from("")),
             data_dir: Some(PathBuf::from("/custom-data")),
             ..NanocellStorageConfig::default()
         };
@@ -831,6 +861,16 @@ mod tests {
         assert_eq!(merged_slot.root_dir, Some(PathBuf::from("/base-root")));
         assert_eq!(merged_slot.cache_dir, Some(PathBuf::from("/base-cache")));
         assert_eq!(merged_slot.data_dir, Some(PathBuf::from("/custom-data")));
+
+        let resolved_derived = resolve_storage_paths_with(Some(&merged_slot), |_| None, true);
+        assert_eq!(
+            resolved_derived.os_swap_cache_dir(),
+            PathBuf::from("/base-cache").join("os-images").join("swap")
+        );
+        assert_eq!(
+            resolved_derived.os_aot_pack_dir(),
+            PathBuf::from("/base-cache").join("os-images").join("aot-packs")
+        );
 
         let root_override = NanocellStorageConfig::from_root("/override-root");
         let merged_root = NanocellStorageConfig::merge(Some(&base), Some(&root_override)).unwrap();

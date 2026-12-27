@@ -148,9 +148,13 @@ impl NanocellRuntime {
             .as_ref()
             .filter(|s| !s.is_empty())
             .cloned();
-        let effective_aot_cache_dir = config.aot_cache_dir.or_else(|| {
+        let explicit_aot_cache_dir = config
+            .aot_cache_dir
+            .filter(|p| !p.to_string_lossy().trim().is_empty());
+        let effective_aot_cache_dir = explicit_aot_cache_dir.or_else(|| {
             runtime_storage
                 .as_ref()
+                .filter(|s| s.specifies_cache_location())
                 .map(|s| nanocell_common::resolve_storage_paths(Some(s)).aot_cache_dir())
         });
 
@@ -362,10 +366,20 @@ impl NanocellRuntime {
             Some(mut os_cfg) if os_cfg.enabled => {
                 if let Some(ref storage_cfg) = merged_storage {
                     let resolved = nanocell_common::resolve_storage_paths(Some(storage_cfg));
-                    if os_cfg.cache_dir.is_none() {
+                    if storage_cfg.specifies_cache_location()
+                        && os_cfg
+                            .cache_dir
+                            .as_deref()
+                            .is_none_or(|p| p.to_string_lossy().trim().is_empty())
+                    {
                         os_cfg.cache_dir = Some(resolved.cache_dir);
                     }
-                    if os_cfg.data_dir.is_none() {
+                    if storage_cfg.specifies_data_location()
+                        && os_cfg
+                            .data_dir
+                            .as_deref()
+                            .is_none_or(|p| p.to_string_lossy().trim().is_empty())
+                    {
                         os_cfg.data_dir = Some(resolved.data_dir);
                     }
                 }

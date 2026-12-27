@@ -85,7 +85,7 @@ function resolveXdgSubdir(
 
 /**
  * User configuration directory:
- * - `$NANOCELL_CONFIG_DIR` -> `$NANOCELL_HOME` -> `$XDG_CONFIG_HOME/nanocell`
+ * - `$NANOCELL_CONFIG_DIR` -> `$NANOCELL_ROOT_DIR/config` -> `$NANOCELL_HOME` -> `$XDG_CONFIG_HOME/nanocell`
  * - On Windows: `%APPDATA%\nanocell\config` (fallback: `%LOCALAPPDATA%\nanocell\config`, then `~/.config/nanocell`)
  * - On Unix: `~/.config/nanocell`
  */
@@ -100,7 +100,7 @@ export function getNanocellConfigDir(): string {
 
 /**
  * Persistent sandbox data directory:
- * - `$NANOCELL_DATA_DIR` -> `$NANOCELL_HOME` -> `$XDG_DATA_HOME/nanocell`
+ * - `$NANOCELL_DATA_DIR` -> `$NANOCELL_ROOT_DIR/data` -> `$NANOCELL_HOME` -> `$XDG_DATA_HOME/nanocell`
  * - On Windows: `%LOCALAPPDATA%\nanocell\data` (fallback: `~/.local/share/nanocell`)
  * - On Unix: `~/.local/share/nanocell`
  */
@@ -115,7 +115,7 @@ export function getNanocellDataDir(): string {
 
 /**
  * Runtime state directory:
- * - `$NANOCELL_STATE_DIR` -> `$NANOCELL_HOME` -> `$XDG_STATE_HOME/nanocell`
+ * - `$NANOCELL_STATE_DIR` -> `$NANOCELL_ROOT_DIR/state` -> `$NANOCELL_HOME` -> `$XDG_STATE_HOME/nanocell`
  * - On Windows: `%LOCALAPPDATA%\nanocell\state` (fallback: `~/.local/state/nanocell`)
  * - On Unix: `~/.local/state/nanocell`
  */
@@ -131,6 +131,7 @@ export function getNanocellStateDir(): string {
 /**
  * Recomputable cache directory:
  * - `$NANOCELL_CACHE_DIR`
+ * - `$NANOCELL_ROOT_DIR/cache`
  * - `$XDG_CACHE_HOME/nanocell`
  * - On Windows: `%LOCALAPPDATA%\nanocell\cache` (fallback: `%USERPROFILE%\.cache\nanocell`)
  * - On Unix: `~/.cache/nanocell`
@@ -196,8 +197,9 @@ function nonEmptyTrimmed(value: string | undefined): string | undefined {
 
 /**
  * Merge a lower-priority storage config (e.g. `config.toml`) with a higher-priority override
- * (e.g. programmatic SDK or plugin config). An override specifying `rootDir` replaces `base`
- * completely; slot-only overrides layer onto `base`.
+ * (e.g. programmatic SDK or plugin config). An override specifying a non-empty `rootDir`
+ * replaces `base` completely; slot-only overrides layer onto `base` without letting empty
+ * or whitespace-only fields clobber valid `base` values.
  */
 export function mergeNanocellStorageInputs(
   base?: NanocellStorageInput,
@@ -205,10 +207,45 @@ export function mergeNanocellStorageInputs(
 ): NanocellStorageInput | undefined {
   if (!base) return override;
   if (!override) return base;
-  if ('rootDir' in override && nonEmptyTrimmed(override.rootDir)) {
-    return override;
+  const overrideRoot =
+    'rootDir' in override ? nonEmptyTrimmed(override.rootDir) : undefined;
+  if (overrideRoot) {
+    const out: {
+      rootDir: string;
+      configDir?: string;
+      dataDir?: string;
+      stateDir?: string;
+      cacheDir?: string;
+    } = { rootDir: overrideRoot };
+    const cfg = nonEmptyTrimmed(override.configDir);
+    if (cfg) out.configDir = cfg;
+    const data = nonEmptyTrimmed(override.dataDir);
+    if (data) out.dataDir = data;
+    const state = nonEmptyTrimmed(override.stateDir);
+    if (state) out.stateDir = state;
+    const cache = nonEmptyTrimmed(override.cacheDir);
+    if (cache) out.cacheDir = cache;
+    return out;
   }
-  return { ...base, ...override };
+  const baseRoot = 'rootDir' in base ? nonEmptyTrimmed(base.rootDir) : undefined;
+  const merged: {
+    rootDir?: string;
+    configDir?: string;
+    dataDir?: string;
+    stateDir?: string;
+    cacheDir?: string;
+  } = {};
+  if (baseRoot) merged.rootDir = baseRoot;
+  const pick = (o?: string, b?: string) => nonEmptyTrimmed(o) ?? nonEmptyTrimmed(b);
+  const cfg = pick(override.configDir, base.configDir);
+  if (cfg) merged.configDir = cfg;
+  const data = pick(override.dataDir, base.dataDir);
+  if (data) merged.dataDir = data;
+  const state = pick(override.stateDir, base.stateDir);
+  if (state) merged.stateDir = state;
+  const cache = pick(override.cacheDir, base.cacheDir);
+  if (cache) merged.cacheDir = cache;
+  return merged as NanocellStorageInput;
 }
 
 /**
@@ -216,8 +253,9 @@ export function mergeNanocellStorageInputs(
  * 1. Explicit per-slot override (`input.{configDir,dataDir,stateDir,cacheDir}`)
  * 2. Explicit single-root override (`input.rootDir/{config,data,state,cache}`)
  * 3. Per-slot environment variable (`NANOCELL_{CONFIG,DATA,STATE,CACHE}_DIR`)
- * 4. Optional harness `fallback` directories (e.g. `$DSH_HOME/{config,data,state,cache}/nanocell`)
- * 5. XDG / platform defaults (`NANOCELL_HOME`, `XDG_*_HOME`, `%LOCALAPPDATA%\nanocell\cache` on Windows, `~/.{config,local,cache}/nanocell`)
+ * 4. Unified root environment variable (`NANOCELL_ROOT_DIR/{config,data,state,cache}`)
+ * 5. Optional harness `fallback` directories (e.g. `$DSH_HOME/{config,data,state,cache}/nanocell`)
+ * 6. XDG / platform defaults (`NANOCELL_HOME`, `XDG_*_HOME`, `%APPDATA%` / `%LOCALAPPDATA%` on Windows, `~/.{config,local,cache}/nanocell`)
  */
 export function resolveNanocellStorage(
   input?: NanocellStorageInput,

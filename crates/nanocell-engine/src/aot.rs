@@ -71,8 +71,9 @@ pub struct AotCache {
 impl AotCache {
     /// Resolve default AOT cache dir:
     ///   1. `$NANOCELL_CACHE_DIR/aot`
-    ///   2. `$XDG_CACHE_HOME/nanocell/aot`
-    ///   3. `$HOME/.cache/nanocell/aot` on Unix (fallback: `/tmp/nanocell-<uid>/aot-cache`)
+    ///   2. `$NANOCELL_ROOT_DIR/cache/aot`
+    ///   3. `$XDG_CACHE_HOME/nanocell/aot`
+    ///   4. `$HOME/.cache/nanocell/aot` on Unix (fallback: `/tmp/nanocell-<uid>/aot-cache`)
     ///      or `%LOCALAPPDATA%\nanocell\cache\aot` on Windows (fallback: `%USERPROFILE%\.cache\nanocell\aot`,
     ///      then `%TEMP%\nanocell\aot-cache`).
     pub fn default_cache_dir() -> PathBuf {
@@ -100,7 +101,7 @@ impl AotCache {
         )
     }
 
-    /// Expand leading `~`, `~/`, or `~\` using `HOME` (Unix) or `USERPROFILE` (Windows).
+    /// Expand leading `~`, `~/` (and `~\` on Windows) using `HOME` (Unix) or `USERPROFILE` (Windows).
     pub fn expand_tilde_path(path: &Path) -> PathBuf {
         nanocell_common::paths::expand_tilde(path)
     }
@@ -114,11 +115,7 @@ impl AotCache {
         F: Fn(&str) -> Option<String>,
         T: FnOnce() -> PathBuf,
     {
-        if let Some(cache_root) =
-            nanocell_common::paths::resolve_cache_dir_or_fallback(get_env, is_unix, || {
-                PathBuf::new()
-            })
-        {
+        if let Some(cache_root) = nanocell_common::paths::resolve_cache_dir_opt(get_env, is_unix) {
             return cache_root.join("aot");
         }
         fallback_temp()
@@ -655,6 +652,29 @@ mod tests {
             win_tilde,
             PathBuf::from("C:\\Users\\alice").join("my-cache").join("aot")
         );
+
+        // 6. NANOCELL_ROOT_DIR derives `<root>/cache/aot` below NANOCELL_CACHE_DIR and above XDG_CACHE_HOME
+        let root_unix = AotCache::resolve_default_cache_dir_with(
+            lookup(&[
+                ("NANOCELL_ROOT_DIR", "/srv/nc-root"),
+                ("XDG_CACHE_HOME", "/xdg/cache"),
+            ]),
+            true,
+            || PathBuf::from("/tmp/fallback"),
+        );
+        assert_eq!(
+            root_unix,
+            PathBuf::from("/srv/nc-root").join("cache").join("aot")
+        );
+        let root_overridden = AotCache::resolve_default_cache_dir_with(
+            lookup(&[
+                ("NANOCELL_CACHE_DIR", "/fast-ssd"),
+                ("NANOCELL_ROOT_DIR", "/srv/nc-root"),
+            ]),
+            true,
+            || PathBuf::from("/tmp/fallback"),
+        );
+        assert_eq!(root_overridden, PathBuf::from("/fast-ssd").join("aot"));
     }
 
     #[test]

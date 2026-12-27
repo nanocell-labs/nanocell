@@ -25,6 +25,7 @@ import {
   resolveNanocellStorage,
   type OsSandboxRuntimeOptions,
 } from '../src/index.js';
+import { mergeNanocellStorageInputs } from '../src/sandbox-store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../../..');
@@ -560,6 +561,16 @@ persist = "./os-data/debian.img"
       const withSlot = resolveNanocellStorage();
       expect(withSlot.cacheDir).toBe(customCache);
       expect(withSlot.configDir).toBe(path.join(unifiedRoot, 'config'));
+
+      // Whitespace-only overrides in mergeNanocellStorageInputs must not clobber valid base slots
+      const merged = mergeNanocellStorageInputs(
+        { rootDir: unifiedRoot, cacheDir: customCache },
+        { rootDir: '   ', cacheDir: ' ', dataDir: path.join(tmp, 'custom-data') }
+      );
+      const resolvedMerged = resolveNanocellStorage(merged);
+      expect(resolvedMerged.configDir).toBe(path.join(unifiedRoot, 'config'));
+      expect(resolvedMerged.cacheDir).toBe(customCache);
+      expect(resolvedMerged.dataDir).toBe(path.join(tmp, 'custom-data'));
     } finally {
       for (const k of envKeys) {
         const prev = savedEnv[k];
