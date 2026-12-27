@@ -112,6 +112,8 @@ fn discover_debian_erofs(explicit: Option<&Path>) -> Option<PathBuf> {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let candidates = [
+        home.join(".cache/unkernel/v0.3.0-261227-f146d71/debian.erofs"),
+        home.join(".cache/nanocell/os-images/0.3.0-261227-f146d71/debian.erofs"),
         home.join(".cache/unkernel/v0.3.0-261211-8c60aa6/debian.erofs"),
         home.join(".cache/nanocell/os-images/0.3.0-261211-8c60aa6/debian.erofs"),
     ];

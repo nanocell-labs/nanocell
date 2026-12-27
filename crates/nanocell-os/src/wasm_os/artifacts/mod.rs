@@ -43,13 +43,11 @@ use crate::wasm_os::mem_pressure::{
 use crate::wasm_os::sync_util::{fill_random_best_effort, lock_or_recover};
 
 /// Pinned `@nanocell/unkernel` release verified with Nanocell's pure-Rust host ABI.
-/// Update `DEFAULT_UNKERNEL_VERSION` and `DEFAULT_BUNDLE_SHA256` after cutting the
-/// first `nanocell-labs/unkernel` release tag.
-pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261211-8c60aa6";
+pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261227-f146d71";
 
 /// Verified SHA-256 digest of `unkernel.wasm` for [`DEFAULT_UNKERNEL_VERSION`].
 pub const DEFAULT_BUNDLE_SHA256: &str =
-    "462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b";
+    "1f4ea6afdbe6994820b03bb2503eaea23c71b6cb0ba333c753216cc24e7a1740";
 
 const RELEASE_REPO: &str = "nanocell-labs/unkernel";
 const NPM_PACKAGE: &str = "@nanocell/unkernel";
