@@ -8,7 +8,7 @@
 //! `unkernel/kernel/tools/stack-switch-wrap.mjs`) on a supported host target:
 //!
 //! - **Supported native path (`NativeWasmContinuations`)**:
-//!   Enabled on `cfg(all(unix, target_arch = "x86_64", feature = "wasm-stack-switching"))`
+//!   Enabled automatically on `cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))`
 //!   using 100% stock `crates.io` `wasmtime = "52.0.1"` (`Config::wasm_stack_switching(true)`
 //!   paired with `Inlining::No`). Every vCPU owns **strictly ONE `Store`, ONE `Instance`,
 //!   and ONE `__indirect_function_table`**, running all Linux tasks on that vCPU via
@@ -115,17 +115,15 @@ impl StackSwitchMode {
 /// Detect whether this binary and target platform support stock Wasmtime 52.0.1
 /// `WasmFeatures::STACK_SWITCHING` natively.
 ///
-/// Stock Wasmtime 52.0.1 implements Cranelift stack switching on `x86_64` Unix
-/// (Linux & macOS x86_64) when built with Wasmtime's `stack-switching` feature
-/// (forwarded via `feature = "wasm-stack-switching"`). On `aarch64`, Windows, or
-/// builds without that feature, this returns `false` so callers fall back cleanly
-/// to [`StackSwitchMode::HostTaskFiberFallback`].
+/// Stock Wasmtime 52.0.1 implements Cranelift stack switching on `x86_64` Linux and macOS
+/// (compiled into `wasm-os` by default via `wasmtime/stack-switching`). On `aarch64`,
+/// Windows, and other targets, this returns `false` so callers fall back cleanly to
+/// [`StackSwitchMode::HostTaskFiberFallback`].
 #[inline]
 pub const fn detect_stack_switch_support() -> bool {
     cfg!(all(
-        unix,
-        target_arch = "x86_64",
-        feature = "wasm-stack-switching"
+        any(target_os = "linux", target_os = "macos"),
+        target_arch = "x86_64"
     ))
 }
 
@@ -357,12 +355,12 @@ pub const fn recommended_continuation_stack_size() -> usize {
 ///
 /// - Always sets `config.compiler_inlining(Inlining::No)` (required by stock Wasmtime 52.0.1
 ///   stack switching AND prevents ~9.1 GiB Cranelift IR buffering on ~19k-function kernels).
-/// - On supported targets (`cfg(all(unix, target_arch = "x86_64", feature = "wasm-stack-switching"))`),
+/// - On supported targets (`cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))`),
 ///   enables `config.wasm_stack_switching(true)`, right-sizes `max_wasm_stack` /
 ///   `async_stack_size`, and right-sizes `pooling` for `max_tasks` pooled continuation stacks
 ///   plus the 3 tables (`__indirect_function_table`, `$cont_slots`, `$idle_pool`) and 2
 ///   memories (`env.memory`, `$kw_cont_keys`) needed by `vmlinux32-cont.wasm`.
-/// - On unsupported targets (`aarch64`, Windows, or non-feature builds), leaves
+/// - On unsupported targets (`aarch64`, Windows, or non-Linux/macOS Unix), leaves
 ///   `wasm_stack_switching` disabled so `Engine::new(config)` succeeds cleanly and returns
 ///   [`StackSwitchMode::HostTaskFiberFallback`].
 pub fn configure_stack_switching_engine(
@@ -377,7 +375,7 @@ pub fn configure_stack_switching_engine(
 
     let clamped_tasks = max_tasks.clamp(16, MAX_CONTINUATION_SLOTS);
 
-    #[cfg(all(unix, target_arch = "x86_64", feature = "wasm-stack-switching"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
     {
         // Stock Wasmtime 52.0.1 stack switching depends on function-references and exceptions
         // (both enabled via `wasmtime/gc` + `wasmtime/gc-null` in `wasm-os`).
@@ -395,7 +393,7 @@ pub fn configure_stack_switching_engine(
         StackSwitchMode::NativeWasmContinuations
     }
 
-    #[cfg(not(all(unix, target_arch = "x86_64", feature = "wasm-stack-switching")))]
+    #[cfg(not(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64")))]
     {
         if let Some(pool) = pooling {
             pool.total_stacks(clamped_tasks)
@@ -955,9 +953,8 @@ mod tests {
     #[test]
     fn platform_detection_matches_cfg_and_mode_selection() {
         let expected = cfg!(all(
-            unix,
-            target_arch = "x86_64",
-            feature = "wasm-stack-switching"
+            any(target_os = "linux", target_os = "macos"),
+            target_arch = "x86_64"
         ));
         assert_eq!(detect_stack_switch_support(), expected);
 

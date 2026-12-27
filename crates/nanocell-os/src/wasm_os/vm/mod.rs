@@ -239,7 +239,7 @@ pub(crate) fn base_vm_config() -> Config {
     // Release builds use 256 KiB fiber / 64 KiB Wasm stack (8x smaller than Wasmtime's 2 MiB
     // default while leaving safe headroom for Cranelift inside `kw_host_jit_compile`); debug
     // builds keep 1 MiB fiber stacks because unoptimized Cranelift frames are ~4x larger.
-    #[cfg(all(unix, target_arch = "x86_64", feature = "wasm-stack-switching"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
     {
         let _ = stack_switch::configure_stack_switching_engine(
             &mut cfg,
@@ -350,11 +350,14 @@ fn build_vm_engine_for_memory_inner(
             base_instances
         };
         pool.total_core_instances(target_instances);
-        #[cfg(all(unix, target_arch = "x86_64", feature = "wasm-stack-switching"))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
         {
+            // Wrapped continuation kernels use 3 tables (`__indirect_function_table`,
+            // `$cont_slots`, `$idle_pool`) and 2 memories (`env.memory`, `$kw_cont_keys`).
+            // Keep `table_elements` as tuned by `build_pooling_allocation_config` (32,768 on
+            // tight containers, 65,536 on medium/large hosts — always >= `WRAPPED_KERNEL_MIN_TABLE_ELEMENTS`).
             pool.max_tables_per_module(stack_switch::WRAPPED_KERNEL_TABLES_PER_MODULE)
-                .max_memories_per_module(stack_switch::WRAPPED_KERNEL_MEMORIES_PER_MODULE)
-                .table_elements(stack_switch::WRAPPED_KERNEL_MIN_TABLE_ELEMENTS);
+                .max_memories_per_module(stack_switch::WRAPPED_KERNEL_MEMORIES_PER_MODULE);
         }
         cfg.async_stack_size(artifacts::pooling_async_stack_size(host_mem_bytes));
         cfg.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pool));

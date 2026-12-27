@@ -31,9 +31,11 @@ wasm-os = [
     "wasmtime/async",
     "wasmtime/gc",
     "wasmtime/gc-null",
+    "wasmtime/stack-switching",
 ]
-# Opt-in Wasm 3.0 stack-switching (stock Wasmtime 52.0.1 `stack-switching` feature;
-# runtime-activated on Unix x86_64, clean HostTaskFiberFallback on ARM64/Windows).
+# Retained as a backwards-compatible alias; `wasmtime/stack-switching` is compiled in
+# whenever `wasm-os` is enabled and runtime-activated on Linux/macOS x86_64 (with clean
+# HostTaskFiberFallback on ARM64, Windows, and unwrapped kernel bundles).
 wasm-stack-switching = ["wasm-os", "wasmtime/stack-switching"]
 # Opt-in Intel MPK / PKU pooled-memory striping (stock Wasmtime 52.0.1
 # `memory-protection-keys` feature; runtime-activated on Linux x86_64 with CPUID PKU).
