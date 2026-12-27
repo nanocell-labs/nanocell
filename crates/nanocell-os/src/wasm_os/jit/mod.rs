@@ -63,8 +63,77 @@ const CAP_WIDE_MUL: i32 = 1 << 10; // 1024
 const CAP_RELOCATABLE: i32 = 1 << 11; // 2048
 const CAP_SDOT: i32 = 1 << 14; // 16384
 const CAP_HW_MMU: i32 = 1 << 15; // 32768
+/// Drop software `l_jl` instruction countdown in compiled loops (opt-in via `NANOCELL_OS_NO_BUDGET=1`;
+/// default OFF because full Linux guests rely on `KW_EV_BUDGET` for timer ticks & `PTRACE_SINGLESTEP`).
+const CAP_NO_BUDGET: i32 = 1 << 16; // 65536
+/// Relaxed IEEE-754 fast-FP mode (opt-in via `NANOCELL_OS_FAST_FP=1`; default stays ARMv8 bit-exact).
+const CAP_FAST_FP: i32 = 1 << 17; // 131072
+/// Immutable RO `.text` zero-SMC sealing & 2-level RO leaf/mid callee inlining (opt-in via
+/// `NANOCELL_OS_RO_ZERO_SMC=1`; default OFF until `kwemu` preserves RO-sealed slots across Linux
+/// `switch_mm` `flushAll()` instead of calling `jc.invalidateRoSealed()` on every context switch).
+const CAP_RO_ZERO_SMC: i32 = 1 << 18; // 262144
+/// Exact hardware-MMU mode with wider dominator spans & R+W hoist merging (default ON with `CAP_HW_MMU`).
+const CAP_HW_MMU_EXACT: i32 = 1 << 19; // 524288
 #[cfg(test)]
 const WARM_FLAG: i32 = 1;
+
+fn parse_env_bool(val: Option<&str>, default: bool) -> bool {
+    let Some(raw) = val else {
+        return default;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => default,
+        "0" | "false" | "off" | "no" => false,
+        "1" | "true" | "on" | "yes" => true,
+        _ => default,
+    }
+}
+
+fn ro_zero_smc_enabled() -> bool {
+    parse_env_bool(
+        std::env::var("NANOCELL_OS_RO_ZERO_SMC").ok().as_deref(),
+        false,
+    )
+}
+
+fn hw_mmu_exact_enabled() -> bool {
+    let raw = std::env::var("NANOCELL_OS_HW_MMU_EXACT")
+        .ok()
+        .or_else(|| std::env::var("KWEMU_HW_MMU_EXACT").ok());
+    parse_env_bool(raw.as_deref(), true)
+}
+
+fn no_budget_enabled() -> bool {
+    parse_env_bool(std::env::var("NANOCELL_OS_NO_BUDGET").ok().as_deref(), false)
+}
+
+fn fast_fp_enabled() -> bool {
+    parse_env_bool(std::env::var("NANOCELL_OS_FAST_FP").ok().as_deref(), false)
+}
+
+pub(super) fn compute_jit_caps(memory64: bool, has_hw_mmu: bool) -> i32 {
+    let mut caps = CAP_AVAILABLE
+        | if memory64 { 0 } else { CAP_MEM32 }
+        | CAP_SHARED
+        | CAP_TABLE
+        | probed_shared_engine_caps();
+    if !memory64 && has_hw_mmu {
+        caps |= CAP_HW_MMU;
+        if ro_zero_smc_enabled() {
+            caps |= CAP_RO_ZERO_SMC;
+        }
+        if hw_mmu_exact_enabled() {
+            caps |= CAP_HW_MMU_EXACT;
+        }
+    }
+    if no_budget_enabled() {
+        caps |= CAP_NO_BUDGET;
+    }
+    if fast_fp_enabled() {
+        caps |= CAP_FAST_FP;
+    }
+    caps
+}
 
 pub(crate) const MAX_JIT_MODULE_BYTES: usize = 64 * 1024;
 const MAX_JIT_FUNCTIONS: u32 = 256;
@@ -1237,16 +1306,7 @@ impl SharedJitState {
         if !self.core.enabled || !has_table {
             return 0;
         }
-        CAP_AVAILABLE
-            | if memory64 { 0 } else { CAP_MEM32 }
-            | CAP_SHARED
-            | CAP_TABLE
-            | probed_shared_engine_caps()
-            | if !memory64 && has_hw_mmu {
-                CAP_HW_MMU
-            } else {
-                0
-            }
+        compute_jit_caps(memory64, has_hw_mmu)
     }
 
     #[allow(clippy::too_many_arguments)]

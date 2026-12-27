@@ -96,6 +96,9 @@ fn discover_bundle(explicit: Option<&Path>) -> Option<PathBuf> {
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let candidates = [
+        manifest.join(
+            "../../packages/runtime-wasm-os/node_modules/@nanocell/unkernel/dist/unkernel.wasm",
+        ),
         manifest.join("../../packages/runtime-wasm-os/node_modules/unkernel/dist/unkernel.wasm"),
         manifest.join("../../../unkernel/vendor/build/bundle/unkernel.wasm"),
         manifest.join("../../../unkernel/js/unkernel.wasm"),
@@ -109,6 +112,8 @@ fn discover_debian_erofs(explicit: Option<&Path>) -> Option<PathBuf> {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let candidates = [
+        home.join(".cache/unkernel/v0.3.0-261227-f146d71/debian.erofs"),
+        home.join(".cache/nanocell/os-images/0.3.0-261227-f146d71/debian.erofs"),
         home.join(".cache/unkernel/v0.3.0-261211-8c60aa6/debian.erofs"),
         home.join(".cache/nanocell/os-images/0.3.0-261211-8c60aa6/debian.erofs"),
     ];

@@ -158,6 +158,19 @@ fn distro_index_cache_path_keys_mirrors_separately_from_default() {
     let dir = Path::new("/tmp/nc-cache/v0.3.0");
     let default_base = distro_base_url("0.3.0", None);
     assert_eq!(
+        default_base,
+        "https://github.com/nanocell-labs/unkernel/releases/download/v0.3.0/"
+    );
+    let urls = bundle_urls("0.3.0", None);
+    assert_eq!(
+        urls,
+        vec![
+            "https://cdn.jsdelivr.net/npm/@nanocell/unkernel@0.3.0/dist/unkernel.wasm",
+            "https://unpkg.com/@nanocell/unkernel@0.3.0/dist/unkernel.wasm",
+            "https://github.com/nanocell-labs/unkernel/releases/download/v0.3.0/unkernel.wasm",
+        ]
+    );
+    assert_eq!(
         distro_index_cache_path(dir, &default_base, None),
         dir.join("distros.json")
     );

@@ -2344,8 +2344,19 @@ fn c_abi_v4_os_control_disabled_native_and_live_wasm_os() {
         }
 
         // 3. Live Wasm-Linux (`wasm-os` + Cranelift JIT) over C-ABI v4 when local unkernel.wasm exists.
-        let bundle_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../packages/runtime-wasm-os/node_modules/unkernel/dist/unkernel.wasm");
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let bundle_path = [
+            "../../packages/runtime-wasm-os/node_modules/@nanocell/unkernel/dist/unkernel.wasm",
+            "../../packages/runtime-wasm-os/node_modules/unkernel/dist/unkernel.wasm",
+        ]
+        .into_iter()
+        .map(|rel| manifest_dir.join(rel))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| {
+            manifest_dir.join(
+                "../../packages/runtime-wasm-os/node_modules/@nanocell/unkernel/dist/unkernel.wasm",
+            )
+        });
         if bundle_path.is_file() {
             let cache_dir = tempfile::tempdir().unwrap();
             let os_cfg = serde_json::json!({
