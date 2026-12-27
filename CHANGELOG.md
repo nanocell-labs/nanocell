@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
 ### BREAKINGCHANGE:
 
 - **BREAKINGCHANGE: Upgrade `crates/nanocell-ffi` from C-ABI v3 to C-ABI v4 (`NANOCELL_FFI_ABI_VERSION = 4`, 70 exports) with Pure-Rust OS Sandbox & Core Library Alignment**:
