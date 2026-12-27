@@ -87,11 +87,11 @@ use std::cell::UnsafeCell;
 use std::fmt;
 use std::mem::{align_of, offset_of, size_of};
 use std::ops::{BitOr, Range};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering, fence};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::wasm_os::kernel_wait::{DeviceIrqKind, DeviceIrqRouter, IrqRouteHint};
 
@@ -125,6 +125,279 @@ pub const IO_RING_VSOCK_HDR_BYTES: usize = 44;
 pub const WASM_IRQ_IO_RING: u32 = 15;
 /// Dedicated guest IRQ bit mask for `wasm_host_irqs`.
 pub const IRQ_IO_RING_BIT: u32 = 1 << WASM_IRQ_IO_RING;
+
+/// Environment variable controlling the bounded adaptive microsecond spin-poll window on host
+/// `io_ring` / `vsock` consumers (`0` = disabled; default = `32` µs; max = `500` µs).
+pub const ENV_IORING_ADAPTIVE_POLL_US: &str = "NANOCELL_OS_IORING_ADAPTIVE_POLL_US";
+/// Default bounded adaptive microsecond spin-poll window (`32 µs`).
+pub const DEFAULT_ADAPTIVE_POLL_US: u64 = 32;
+/// Hard safety ceiling on adaptive microsecond spin-polling (`500 µs`).
+pub const MAX_ADAPTIVE_POLL_US: u64 = 500;
+
+/// Parse an explicit `NANOCELL_OS_IORING_ADAPTIVE_POLL_US` value.
+///
+/// - `None` or unparseable -> [`DEFAULT_ADAPTIVE_POLL_US`] (`32` µs)
+/// - `"0"` / `"false"` / `"off"` / `"no"` -> `0` (disabled)
+/// - numeric `u64` -> clamped to `0..=MAX_ADAPTIVE_POLL_US`
+#[inline]
+pub fn adaptive_poll_us_with_value(raw: Option<&str>) -> u64 {
+    let Some(val) = raw else {
+        return DEFAULT_ADAPTIVE_POLL_US;
+    };
+    let trimmed = val.trim().to_ascii_lowercase();
+    if matches!(trimmed.as_str(), "0" | "false" | "off" | "no") {
+        return 0;
+    }
+    trimmed
+        .parse::<u64>()
+        .map(|us| us.min(MAX_ADAPTIVE_POLL_US))
+        .unwrap_or(DEFAULT_ADAPTIVE_POLL_US)
+}
+
+/// Cached process-wide `NANOCELL_OS_IORING_ADAPTIVE_POLL_US` setting (zero `getenv` overhead on
+/// hot consumer loops).
+#[inline]
+pub fn adaptive_poll_us_from_env() -> u64 {
+    static CACHED: OnceLock<u64> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        adaptive_poll_us_with_value(std::env::var(ENV_IORING_ADAPTIVE_POLL_US).ok().as_deref())
+    })
+}
+
+/// Configuration for [`AdaptiveRingPoller`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptivePollConfig {
+    /// Maximum microsecond spin window while a burst is active (`0` disables spin-polling).
+    pub max_poll_us: u64,
+    /// Hard total burst duration ceiling per wake cycle (`>= max_poll_us`) so continuous
+    /// traffic still flushes CQEs/IRQs cleanly without starving scheduling.
+    pub max_burst_us: u64,
+}
+
+impl Default for AdaptivePollConfig {
+    fn default() -> Self {
+        Self::new(DEFAULT_ADAPTIVE_POLL_US)
+    }
+}
+
+impl AdaptivePollConfig {
+    pub fn new(max_poll_us: u64) -> Self {
+        let clamped = max_poll_us.min(MAX_ADAPTIVE_POLL_US);
+        Self {
+            max_poll_us: clamped,
+            max_burst_us: clamped.saturating_mul(4).min(MAX_ADAPTIVE_POLL_US.saturating_mul(4)),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::new(adaptive_poll_us_from_env())
+    }
+
+    pub const fn disabled() -> Self {
+        Self {
+            max_poll_us: 0,
+            max_burst_us: 0,
+        }
+    }
+}
+
+/// Lock-free telemetry snapshot for [`AdaptiveRingPoller`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdaptivePollStats {
+    pub max_poll_us: u64,
+    pub current_window_us: u64,
+    pub wake_cycles: u64,
+    pub burst_hits: u64,
+    pub spin_timeouts: u64,
+    pub dekker_rescues: u64,
+    pub spin_iterations: u64,
+    pub total_drained: u64,
+}
+
+/// Bounded adaptive microsecond spin-poller for host `io_ring` consumers.
+///
+/// Keeps `RING_F_HOST_POLLING` set during active microsecond bursts so guest producers suppress
+/// redundant `wasm_io_ring_kick()` calls and multiple batches drain per wake cycle with coalesced
+/// IRQ suppression. Automatically decays its spin window to `0 µs` when idle (ensuring **0.0%
+/// idle CPU**) and performs a strict `SeqCst` Dekker re-check after clearing
+/// `RING_F_HOST_POLLING` before parking (**zero lost wakeups**).
+pub struct AdaptiveRingPoller {
+    cfg: AdaptivePollConfig,
+    current_window_us: AtomicU64,
+    wake_cycles: AtomicU64,
+    burst_hits: AtomicU64,
+    spin_timeouts: AtomicU64,
+    dekker_rescues: AtomicU64,
+    spin_iterations: AtomicU64,
+    total_drained: AtomicU64,
+}
+
+impl Default for AdaptiveRingPoller {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl AdaptiveRingPoller {
+    pub fn new(cfg: AdaptivePollConfig) -> Self {
+        Self {
+            cfg,
+            current_window_us: AtomicU64::new(0),
+            wake_cycles: AtomicU64::new(0),
+            burst_hits: AtomicU64::new(0),
+            spin_timeouts: AtomicU64::new(0),
+            dekker_rescues: AtomicU64::new(0),
+            spin_iterations: AtomicU64::new(0),
+            total_drained: AtomicU64::new(0),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::new(AdaptivePollConfig::from_env())
+    }
+
+    #[inline]
+    pub const fn config(&self) -> AdaptivePollConfig {
+        self.cfg
+    }
+
+    pub fn stats(&self) -> AdaptivePollStats {
+        AdaptivePollStats {
+            max_poll_us: self.cfg.max_poll_us,
+            current_window_us: self.current_window_us.load(Ordering::Relaxed),
+            wake_cycles: self.wake_cycles.load(Ordering::Relaxed),
+            burst_hits: self.burst_hits.load(Ordering::Relaxed),
+            spin_timeouts: self.spin_timeouts.load(Ordering::Relaxed),
+            dekker_rescues: self.dekker_rescues.load(Ordering::Relaxed),
+            spin_iterations: self.spin_iterations.load(Ordering::Relaxed),
+            total_drained: self.total_drained.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Drain `ring` with adaptive microsecond spin-polling when `allow_spin` is `true` and
+    /// `cfg.max_poll_us > 0`.
+    ///
+    /// Pass `allow_spin = false` when called synchronously on the sole vCPU thread of a 1-vCPU VM
+    /// (where no sibling producer thread can advance `sq_tail` while this thread spins).
+    pub fn drain_adaptive<'a>(
+        &self,
+        ring: &SharedMemIoRing<'a>,
+        max_batch: u32,
+        allow_spin: bool,
+        mut handler: impl FnMut(IoRingSqe, GuestMemoryView<'a>) -> IoRingCompletion,
+    ) -> KickReport {
+        self.wake_cycles.fetch_add(1, Ordering::Relaxed);
+        if !allow_spin || self.cfg.max_poll_us == 0 {
+            let rep = ring.drain_batch(max_batch, handler);
+            if rep.drained > 0 {
+                self.total_drained
+                    .fetch_add(u64::from(rep.drained), Ordering::Relaxed);
+            }
+            return rep;
+        }
+
+        // Advertise `RING_F_HOST_POLLING` once for the entire adaptive burst window so guest
+        // producers suppress redundant `kick()` calls while we drain and poll.
+        ring.set_host_polling(true);
+
+        let mut total = ring.drain_batch_with_mode(max_batch, false, &mut handler);
+        if total.drained > 0 {
+            self.current_window_us
+                .store(self.cfg.max_poll_us, Ordering::Relaxed);
+        }
+
+        let window_us = self.current_window_us.load(Ordering::Relaxed);
+        let mut local_spins = 0u64;
+
+        if window_us > 0 && !total.more_sqes_pending {
+            let idle_window = Duration::from_micros(window_us);
+            let burst_start = Instant::now();
+            let burst_deadline = burst_start + Duration::from_micros(self.cfg.max_burst_us);
+            let mut gap_deadline = burst_start + idle_window;
+
+            loop {
+                if ring.has_pending_sqes() {
+                    self.burst_hits.fetch_add(1, Ordering::Relaxed);
+                    let step = ring.drain_batch_with_mode(max_batch, false, &mut handler);
+                    merge_kick_report(&mut total, step);
+                    if step.more_sqes_pending || step.drained == 0 {
+                        break;
+                    }
+                    let now = Instant::now();
+                    if now >= burst_deadline {
+                        break;
+                    }
+                    gap_deadline = (now + idle_window).min(burst_deadline);
+                    continue;
+                }
+
+                // Spin in small 16-iteration chunks before checking `Instant::now()` to avoid
+                // clock-read overhead inside tight sub-microsecond bursts.
+                let mut saw_work = false;
+                for _ in 0..16u32 {
+                    std::hint::spin_loop();
+                    local_spins += 1;
+                    if ring.has_pending_sqes() {
+                        saw_work = true;
+                        break;
+                    }
+                }
+                if saw_work {
+                    continue;
+                }
+
+                let now = Instant::now();
+                if now >= gap_deadline {
+                    // Burst ended: decay spin window immediately to 0 so idle calls do 0 spins!
+                    self.spin_timeouts.fetch_add(1, Ordering::Relaxed);
+                    self.current_window_us.store(0, Ordering::Relaxed);
+                    break;
+                }
+                if now >= burst_deadline {
+                    break;
+                }
+            }
+        }
+
+        if local_spins > 0 {
+            self.spin_iterations
+                .fetch_add(local_spins, Ordering::Relaxed);
+        }
+
+        // Strict Dekker SeqCst double-check: clear `RING_F_HOST_POLLING`, issue `SeqCst` fence,
+        // and re-read `sq_tail` (`Acquire`). If any SQE raced with clearing `RING_F_HOST_POLLING`,
+        // re-arm and drain it immediately so ZERO wakeups can ever be lost!
+        loop {
+            if !ring.leave_host_polling_has_pending() {
+                break;
+            }
+            self.dekker_rescues.fetch_add(1, Ordering::Relaxed);
+            ring.set_host_polling(true);
+            let step = ring.drain_batch_with_mode(max_batch, false, &mut handler);
+            merge_kick_report(&mut total, step);
+            if step.drained == 0 || step.more_sqes_pending {
+                // CQ backpressure or batch cap reached: clear polling so guest drains CQ & re-kicks.
+                ring.clear_host_polling_release();
+                break;
+            }
+        }
+
+        if total.drained > 0 {
+            self.total_drained
+                .fetch_add(u64::from(total.drained), Ordering::Relaxed);
+        }
+        total
+    }
+}
+
+#[inline]
+fn merge_kick_report(acc: &mut KickReport, step: KickReport) {
+    acc.drained = acc.drained.saturating_add(step.drained);
+    acc.posted_cqes = acc.posted_cqes.saturating_add(step.posted_cqes);
+    acc.fault_rejects = acc.fault_rejects.saturating_add(step.fault_rejects);
+    acc.need_guest_irq |= step.need_guest_irq;
+    acc.more_sqes_pending = step.more_sqes_pending;
+}
 
 // Negotiated feature bits in `IoRingHeader::features`.
 pub const IO_RING_F_BLOCK: u32 = 1 << 0;
@@ -1450,6 +1723,24 @@ impl<'a> SharedMemIoRing<'a> {
         fence(Ordering::SeqCst);
     }
 
+    /// Clear `RING_F_HOST_POLLING` with `Release` ordering (used after hitting CQ backpressure
+    /// when exiting an adaptive poll loop).
+    #[inline]
+    pub fn clear_host_polling_release(&self) {
+        let base = self.reg.ring_base;
+        store_atomic_le_u32(self.mem.as_slice(), base + OFF_SQ_FLAGS, 0, Ordering::Release);
+    }
+
+    /// Lock-free check whether `sq_tail != sq_head` (at least one SQE is waiting to be drained).
+    #[inline]
+    pub fn has_pending_sqes(&self) -> bool {
+        let base = self.reg.ring_base;
+        let m = self.mem.as_slice();
+        let sq_head = load_atomic_le_u32(m, base + OFF_SQ_HEAD, Ordering::Relaxed);
+        let sq_tail = load_atomic_le_u32(m, base + OFF_SQ_TAIL, Ordering::Acquire);
+        sq_tail != sq_head
+    }
+
     /// Clear `RING_F_HOST_POLLING` and perform the Dekker re-check on `sq_tail`.
     /// Returns `true` if new SQEs arrived concurrently and should be drained before sleeping.
     #[inline]
@@ -1733,6 +2024,22 @@ impl<'a> SharedMemIoRing<'a> {
     ) -> KickReport {
         let mut payload_scratch: Vec<u8> = Vec::new();
         self.drain_batch_with_mode(max_batch, manage_polling, |sqe, mem| {
+            dispatch_vsock_sqe(backend, sqe, mem, &mut payload_scratch)
+        })
+    }
+
+    /// Drain **AF_VSOCK** SQE bursts using [`AdaptiveRingPoller`] (`RING_F_HOST_POLLING` stays
+    /// set across microsecond bursts, suppressing guest kicks, then clears with Dekker `SeqCst`
+    /// double-check so idle CPU drops to 0.0% with zero lost wakeups).
+    pub fn drain_vsock_batch_adaptive(
+        &self,
+        backend: &impl IoRingVsockBackend,
+        poller: &AdaptiveRingPoller,
+        max_batch: u32,
+        allow_spin: bool,
+    ) -> KickReport {
+        let mut payload_scratch: Vec<u8> = Vec::new();
+        poller.drain_adaptive(self, max_batch, allow_spin, |sqe, mem| {
             dispatch_vsock_sqe(backend, sqe, mem, &mut payload_scratch)
         })
     }
@@ -3790,5 +4097,170 @@ mod tests {
         let st = router.stats();
         assert_eq!(st.per_vcpu_irqs, vec![4, 4, 4, 4]);
         assert_eq!(st.io_ring_irqs, 16);
+    }
+
+    #[test]
+    fn adaptive_poll_env_parsing_bounds_and_idle_zero_cpu() {
+        assert_eq!(adaptive_poll_us_with_value(None), DEFAULT_ADAPTIVE_POLL_US);
+        assert_eq!(adaptive_poll_us_with_value(Some("0")), 0);
+        assert_eq!(adaptive_poll_us_with_value(Some("false")), 0);
+        assert_eq!(adaptive_poll_us_with_value(Some("OFF")), 0);
+        assert_eq!(adaptive_poll_us_with_value(Some("48")), 48);
+        assert_eq!(adaptive_poll_us_with_value(Some("999999")), MAX_ADAPTIVE_POLL_US);
+        assert_eq!(
+            adaptive_poll_us_with_value(Some("garbage")),
+            DEFAULT_ADAPTIVE_POLL_US
+        );
+
+        let mem = TestGuestMemory::new(65_536);
+        let ring = SharedMemIoRing::init_in_place(mem.as_slice(), 0, 64, 64, IO_RING_F_VSOCK).unwrap();
+        let poller = AdaptiveRingPoller::new(AdaptivePollConfig::new(40));
+
+        // 1. Cold idle calls MUST execute 0 spin iterations and leave RING_F_HOST_POLLING == 0!
+        for _ in 0..5 {
+            let rep = poller.drain_adaptive(&ring, 64, true, |_, _| IoRingCompletion::ok(0, 0));
+            assert_eq!(rep.drained, 0);
+            assert_eq!(ring.stats().sq_flags & RING_F_HOST_POLLING, 0);
+        }
+        assert_eq!(poller.stats().spin_iterations, 0);
+        assert_eq!(poller.stats().current_window_us, 0);
+
+        // 2. One op arms the adaptive window; when it expires idle, window decays back to 0,
+        //    so subsequent idle calls return immediately with 0 additional spins!
+        let mut guest = GuestIoRing::attach(mem.as_slice(), 0).unwrap();
+        assert!(guest.try_stage_sqe(IoRingSqe {
+            opcode: OP_NOP,
+            user_data: 1,
+            ..IoRingSqe::default()
+        }));
+        let _ = guest.submit_need_kick();
+        let rep = poller.drain_adaptive(&ring, 64, true, |_, _| IoRingCompletion::ok(0, 0));
+        assert_eq!(rep.drained, 1);
+        assert_eq!(ring.stats().sq_flags & RING_F_HOST_POLLING, 0);
+        let st_after_burst = poller.stats();
+        assert_eq!(st_after_burst.current_window_us, 0);
+        assert_eq!(st_after_burst.spin_timeouts, 1);
+        let spins_before_idle = st_after_burst.spin_iterations;
+        assert!(spins_before_idle > 0);
+
+        for _ in 0..10 {
+            let rep = poller.drain_adaptive(&ring, 64, true, |_, _| IoRingCompletion::ok(0, 0));
+            assert_eq!(rep.drained, 0);
+        }
+        assert_eq!(
+            poller.stats().spin_iterations,
+            spins_before_idle,
+            "idle polls after burst decay MUST do 0 spin iterations (0.0% idle CPU)"
+        );
+    }
+
+    #[test]
+    fn adaptive_poll_suppresses_kicks_and_irqs_under_bursty_spsc_with_zero_lost_wakeups() {
+        use std::sync::Condvar;
+
+        let mem = Arc::new(TestGuestMemory::new(65_536));
+        SharedMemIoRing::init_in_place(mem.as_slice(), 0, 128, 128, IO_RING_F_VSOCK).unwrap();
+
+        let kick_signal = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let host_irqs = Arc::new(AtomicU64::new(0));
+        let poller = Arc::new(AdaptiveRingPoller::new(AdaptivePollConfig::new(250)));
+
+        let mem_cons = Arc::clone(&mem);
+        let sig_cons = Arc::clone(&kick_signal);
+        let irqs_cons = Arc::clone(&host_irqs);
+        let poller_cons = Arc::clone(&poller);
+
+        let consumer = thread::spawn(move || {
+            let ring = SharedMemIoRing::attach(mem_cons.as_slice(), 0).unwrap();
+            loop {
+                let rep = poller_cons.drain_adaptive(&ring, 64, true, |sqe, _| {
+                    IoRingCompletion::ok((sqe.user_data & 0xFFFF) as i32, CQE_F_SUBSYS_VSOCK)
+                });
+                if rep.need_guest_irq {
+                    irqs_cons.fetch_add(1, Ordering::Relaxed);
+                }
+                if rep.more_sqes_pending || ring.has_pending_sqes() {
+                    continue;
+                }
+                let (lock, cv) = &*sig_cons;
+                let mut guard = lock.lock().unwrap();
+                while !guard.0 && !guard.1 && !ring.has_pending_sqes() {
+                    guard = cv.wait(guard).unwrap();
+                }
+                if guard.1 && !ring.has_pending_sqes() {
+                    break;
+                }
+                guard.0 = false;
+            }
+        });
+
+        let mut guest = GuestIoRing::attach(mem.as_slice(), 0).unwrap();
+        let total_ops: u64 = 2000;
+        let mut submitted = 0u64;
+        let mut completed = 0u64;
+        let mut cqe_buf = [IoRingCqe::default(); 64];
+
+        while completed < total_ops {
+            if submitted < total_ops {
+                let batch = 4u64.min(total_ops - submitted);
+                let mut staged = 0u64;
+                for _ in 0..batch {
+                    if guest.try_stage_sqe(IoRingSqe {
+                        opcode: OP_NOP,
+                        user_data: submitted + 1,
+                        ..IoRingSqe::default()
+                    }) {
+                        submitted += 1;
+                        staged += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if staged > 0 && guest.submit_need_kick() {
+                    let (lock, cv) = &*kick_signal;
+                    let mut g = lock.lock().unwrap();
+                    g.0 = true;
+                    cv.notify_one();
+                }
+                // Brief sub-window pacing so consecutive mini-batches land inside the adaptive
+                // spin window while `RING_F_HOST_POLLING` stays armed.
+                for _ in 0..32 {
+                    std::hint::spin_loop();
+                }
+            }
+
+            let n = guest.drain_cqes(&mut cqe_buf);
+            for cqe in &cqe_buf[..n] {
+                completed += 1;
+                assert_eq!(cqe.user_data, completed);
+            }
+            if n == 0 && submitted == total_ops {
+                let _ = guest.arm_irq_and_recheck();
+                thread::yield_now();
+            }
+        }
+
+        {
+            let (lock, cv) = &*kick_signal;
+            let mut g = lock.lock().unwrap();
+            g.1 = true;
+            cv.notify_one();
+        }
+        consumer.join().unwrap();
+
+        let ring = SharedMemIoRing::attach(mem.as_slice(), 0).unwrap();
+        let rstats = ring.stats();
+        let pstats = poller.stats();
+        assert_eq!(completed, total_ops);
+        assert_eq!(pstats.total_drained, total_ops);
+        assert_eq!(rstats.sq_flags & RING_F_HOST_POLLING, 0);
+        assert!(
+            rstats.sq_kicks_suppressed > 0 || pstats.burst_hits > 0,
+            "expected adaptive polling to suppress guest kicks or hit bursts: ring={rstats:?} poller={pstats:?}"
+        );
+        assert!(
+            rstats.cq_irqs_suppressed > 0,
+            "expected coalesced IRQ suppression under bursty SPSC traffic: {rstats:?}"
+        );
     }
 }
