@@ -536,7 +536,7 @@ fn tier0_precompiled_module_deserializes_into_shared_engine_and_executes() {
 fn background_tier1_upgrade_swaps_slot_and_skips_freed_or_reused_slots() {
     let (engine, memory) = new_shared_test_jit_env();
     let budget = Arc::new(Mutex::new(JitBudget::default()));
-    let shared = SharedJitState::with_budget(true, Arc::clone(&budget));
+    let shared = SharedJitState::with_dual_speed_config(true, Arc::clone(&budget), true, 0);
     let (mut store, mut task_jit) = new_task_store_with_table(&engine, &budget);
 
     // Unique seed guarantees a cold miss in `global_jit_cache()`.
@@ -709,7 +709,7 @@ fn disk_jit_cache_roundtrip_corruption_recovery_and_compat_isolation() {
     let e2e_hash: [u8; 32] = Sha256::digest(&e2e_wasm).into();
 
     let budget1 = Arc::new(Mutex::new(JitBudget::default()));
-    let shared1 = SharedJitState::with_budget(true, Arc::clone(&budget1));
+    let shared1 = SharedJitState::with_dual_speed_config(true, Arc::clone(&budget1), true, 0);
     let (mut store1, mut task1) = new_task_store_with_table(&engine, &budget1);
     assert_eq!(
         shared1.compile(&mut store1, &engine, &memory, None, &mut task1, &e2e_wasm, 1, 0),
@@ -1067,7 +1067,7 @@ fn negative_cache_hits_increments_on_repeated_invalid_module_compiles() {
 fn tier1_dispatcher_counters_and_needs_sync_behave_accurately() {
     let (engine, memory) = new_shared_test_jit_env();
     let budget = Arc::new(Mutex::new(JitBudget::default()));
-    let shared = SharedJitState::with_budget(true, Arc::clone(&budget));
+    let shared = SharedJitState::with_dual_speed_config(true, Arc::clone(&budget), true, 0);
     let disabled = SharedJitState::with_budget(false, Arc::clone(&budget));
     let (mut store1, mut task1) = new_task_store_with_table(&engine, &budget);
     let (mut store2, mut task2) = new_task_store_with_table(&engine, &budget);
@@ -1078,17 +1078,7 @@ fn tier1_dispatcher_counters_and_needs_sync_behave_accurately() {
     assert!(!shared.needs_sync(&task2));
 
     // 1. Isolated Tier1Dispatcher test: deterministic queue_depth, deduped, and dropped checks.
-    let (tx, rx) = mpsc::sync_channel::<Tier1Job>(1);
-    let in_flight: Arc<Mutex<InFlightMap>> =
-        Arc::new(Mutex::new(rustc_hash::FxHashMap::default()));
-    let queue_depth = Arc::new(AtomicU64::new(0));
-    let dispatcher = Tier1Dispatcher {
-        tx,
-        in_flight: Arc::clone(&in_flight),
-        tier1_queue_depth: Arc::clone(&queue_depth),
-        tier1_dropped: AtomicU64::new(0),
-        tier1_deduped: AtomicU64::new(0),
-    };
+    let dispatcher = Tier1Dispatcher::new_with_capacities(1, 2);
 
     let wasm_a = build_const_jit_wasm(
         ((std::process::id() as i32).wrapping_mul(53)) ^ 0x4141_2222,
@@ -1101,37 +1091,69 @@ fn tier1_dispatcher_counters_and_needs_sync_behave_accurately() {
     let hash_a: [u8; 32] = Sha256::digest(&wasm_a).into();
     let hash_b: [u8; 32] = Sha256::digest(&wasm_b).into();
 
-    // First enqueue fills capacity-1 channel -> queue_depth == 1.
-    dispatcher.enqueue(hash_a, &wasm_a, &engine, false, 1, Arc::downgrade(&shared.core));
+    // First enqueue fills capacity-1 normal queue -> queue_depth == 1.
+    dispatcher.enqueue(
+        hash_a,
+        &wasm_a,
+        &engine,
+        false,
+        1,
+        Arc::downgrade(&shared.core),
+        false,
+    );
     assert_eq!(dispatcher.queue_depth(), 1);
     assert_eq!(dispatcher.deduped(), 0);
     assert_eq!(dispatcher.dropped(), 0);
 
     // Duplicate enqueue for the same in-flight hash merges waiters and increments deduped.
-    dispatcher.enqueue(hash_a, &wasm_a, &engine, false, 2, Arc::downgrade(&shared.core));
+    dispatcher.enqueue(
+        hash_a,
+        &wasm_a,
+        &engine,
+        false,
+        2,
+        Arc::downgrade(&shared.core),
+        false,
+    );
     assert_eq!(dispatcher.queue_depth(), 1);
     assert_eq!(dispatcher.deduped(), 1);
     assert_eq!(dispatcher.dropped(), 0);
-    assert_eq!(in_flight.lock().unwrap().get(&hash_a).unwrap().len(), 2);
+    assert_eq!(
+        lock_or_recover(&dispatcher.state.0)
+            .in_flight
+            .get(&hash_a)
+            .unwrap()
+            .len(),
+        2
+    );
 
-    // Enqueue of a distinct hash while channel is full increments dropped and rolls back depth.
-    dispatcher.enqueue(hash_b, &wasm_b, &engine, false, 3, Arc::downgrade(&shared.core));
+    // Normal-priority enqueue of a distinct hash while normal_cap is full increments dropped.
+    dispatcher.enqueue(
+        hash_b,
+        &wasm_b,
+        &engine,
+        false,
+        3,
+        Arc::downgrade(&shared.core),
+        false,
+    );
     assert_eq!(dispatcher.queue_depth(), 1);
     assert_eq!(dispatcher.deduped(), 1);
     assert_eq!(dispatcher.dropped(), 1);
-    assert!(!in_flight.lock().unwrap().contains_key(&hash_b));
+    assert!(!lock_or_recover(&dispatcher.state.0).in_flight.contains_key(&hash_b));
 
     // Drain the queued job on a worker thread and verify queue_depth returns to 0.
-    let worker_in_flight = Arc::clone(&in_flight);
-    let worker_depth = Arc::clone(&queue_depth);
-    let worker_rx = Arc::new(Mutex::new(rx));
+    let worker_state = Arc::clone(&dispatcher.state);
+    let worker_depth = Arc::clone(&dispatcher.tier1_queue_depth);
     let worker = std::thread::spawn(move || {
-        run_tier1_worker(worker_rx, worker_in_flight, worker_depth);
+        run_tier1_worker(worker_state, worker_depth);
     });
-    drop(dispatcher); // closes `tx` so worker exits right after draining `hash_a`
+    let state_check = Arc::clone(&dispatcher.state);
+    let depth_check = Arc::clone(&dispatcher.tier1_queue_depth);
+    drop(dispatcher); // marks queue closed so worker exits right after draining `hash_a`
     worker.join().unwrap();
-    assert_eq!(queue_depth.load(Ordering::Relaxed), 0);
-    assert!(in_flight.lock().unwrap().is_empty());
+    assert_eq!(depth_check.load(Ordering::Relaxed), 0);
+    assert!(lock_or_recover(&state_check.0).in_flight.is_empty());
 
     // 2. End-to-end compile on real Tier-1 worker + `needs_sync` + `merge_jit_snapshots`.
     let wasm_e2e = build_const_jit_wasm(
@@ -1591,7 +1613,7 @@ fn super_jit_builder_coalesces_warm_reloads_and_smc_invalidates_on_free_and_over
 
     // 1. Cold compile blocks A & B -> background Tier-1 upgrades record them in SuperJitBuilder.
     let budget1 = Arc::new(Mutex::new(JitBudget::default()));
-    let shared1 = SharedJitState::with_budget(true, Arc::clone(&budget1));
+    let shared1 = SharedJitState::with_dual_speed_config(true, Arc::clone(&budget1), true, 0);
     let (mut store1, mut task1) = new_task_store_with_table(&engine, &budget1);
     assert_eq!(
         shared1.compile(&mut store1, &engine, &memory, None, &mut task1, &wasm_a, 1, 0),
@@ -1870,7 +1892,7 @@ fn super_jit_supports_hw_mmu_guest_va_blocks_cleanly() {
     let hash_hw: [u8; 32] = Sha256::digest(&wasm_hw).into();
 
     let budget1 = Arc::new(Mutex::new(JitBudget::default()));
-    let shared1 = SharedJitState::with_budget(true, Arc::clone(&budget1));
+    let shared1 = SharedJitState::with_dual_speed_config(true, Arc::clone(&budget1), true, 0);
     let (mut store1, mut task1) = new_task_store_with_table(&engine, &budget1);
     assert_eq!(
         shared1.compile(
@@ -3361,7 +3383,7 @@ fn global_jit_cache_enforces_tiny256_tight512_lru_budget_and_file_backed_deseria
     let wasm_hash: [u8; 32] = Sha256::digest(&wasm).into();
 
     let budget1 = Arc::new(Mutex::new(JitBudget::default()));
-    let shared1 = SharedJitState::with_budget(true, Arc::clone(&budget1));
+    let shared1 = SharedJitState::with_dual_speed_config(true, Arc::clone(&budget1), true, 0);
     let (mut store1, mut task1) = new_task_store_with_table(&engine, &budget1);
     assert_eq!(
         shared1.compile(&mut store1, &engine, &memory, None, &mut task1, &wasm, 1, 0),
@@ -3660,4 +3682,504 @@ fn dump_hot_wasm_env_parsing_and_safe_dumping() {
     assert_eq!(lines[1]["is_region"], true);
     assert_eq!(lines[1]["is_ro_sealed"], true);
     assert_eq!(lines[1]["member_count"], 3);
+}
+
+#[test]
+fn dual_speed_jit_fast_tier0_vs_tier2_hot_engine_compat_and_telemetry() {
+    use wasm_encoder::{BranchHint as EncBranchHint, BranchHints, Section};
+
+    assert!(parse_dual_speed_jit_flag(None));
+    assert!(parse_dual_speed_jit_flag(Some("1")));
+    assert!(parse_dual_speed_jit_flag(Some("true")));
+    assert!(!parse_dual_speed_jit_flag(Some("0")));
+    assert!(!parse_dual_speed_jit_flag(Some("false")));
+    assert_eq!(parse_tier2_min_bytes(None), DEFAULT_TIER2_IMMEDIATE_MIN_BYTES);
+    assert_eq!(parse_tier2_min_bytes(Some("1024")), 1024);
+    assert_eq!(parse_tier2_min_bytes(Some("0")), 0);
+    assert_eq!(
+        parse_disk_cwasm_max_bytes(None),
+        DEFAULT_DISK_CWASM_MAX_BYTES
+    );
+    assert_eq!(parse_disk_cwasm_max_bytes(Some("16777216")), 16_777_216);
+
+    let (engine, memory) = new_shared_test_jit_env();
+    let tier0 = tier0_jit_engine().expect("tier0 engine");
+    let (tier2, _inlining_enabled) = tier2_hot_jit_engine_with_info().expect("tier2 engine");
+
+    // Tier-2 hot engine MUST share exact compat tag with `shared_engine()`.
+    assert_eq!(engine_compat_tag(&tier2), engine_compat_tag(&engine));
+
+    // Verify a nontrivial block WITH `metadata.code.branch_hint` compiles cleanly on BOTH
+    // Tier-0 (`branch_hinting(false)`) and Tier-2 (`OptLevel::Speed` + `Backtracking`) and
+    // deserializes cleanly into `shared_engine()` with identical runtime outputs.
+    let mut wasm = build_nontrivial_jit_wasm(
+        ((std::process::id() as i64).wrapping_mul(131)) ^ 0x2244_6688,
+        3,
+        64,
+    );
+    assert!(wasm.len() >= DEFAULT_TIER2_IMMEDIATE_MIN_BYTES);
+    let mut bh = BranchHints::new();
+    bh.function_hints(
+        0,
+        [EncBranchHint {
+            branch_func_offset: 0,
+            branch_hint_value: 1,
+        }],
+    );
+    bh.append_to(&mut wasm);
+
+    let t0_bytes = tier0.precompile_module(&wasm).expect("tier0 precompile");
+    // SAFETY: produced in-process by `tier0_jit_engine()`.
+    let t0_mod = unsafe { Module::deserialize(&engine, &t0_bytes).expect("tier0 deserialize") };
+    let t2_bytes = precompile_tier2_hot(&engine, &wasm).expect("tier2 precompile");
+    // SAFETY: produced in-process by `precompile_tier2_hot()`.
+    let t2_mod = unsafe { Module::deserialize(&engine, &t2_bytes).expect("tier2 deserialize") };
+
+    let mut store = new_store(&engine);
+    let out0 = Instance::new(&mut store, &t0_mod, &[Extern::SharedMemory(memory.clone())])
+        .unwrap()
+        .get_typed_func::<i64, i64>(&mut store, "f")
+        .unwrap()
+        .call(&mut store, 77)
+        .unwrap();
+    let out2 = Instance::new(&mut store, &t2_mod, &[Extern::SharedMemory(memory.clone())])
+        .unwrap()
+        .get_typed_func::<i64, i64>(&mut store, "f")
+        .unwrap()
+        .call(&mut store, 77)
+        .unwrap();
+    assert_eq!(out0, out2);
+
+    // Compare `dual_speed = false` (single-speed) vs `dual_speed = true` (fast Tier-0 + Tier-2)
+    // telemetry counters on two distinct nontrivial blocks.
+    let wasm_single = build_nontrivial_jit_wasm(
+        ((std::process::id() as i64).wrapping_mul(137)) ^ 0x1111_2222,
+        2,
+        64,
+    );
+    let budget_s = Arc::new(Mutex::new(JitBudget::default()));
+    let shared_s = SharedJitState::with_dual_speed_config(
+        true,
+        Arc::clone(&budget_s),
+        false,
+        DEFAULT_TIER2_IMMEDIATE_MIN_BYTES,
+    );
+    let (mut store_s, mut task_s) = new_task_store_with_table(&engine, &budget_s);
+    assert_eq!(
+        shared_s.compile(&mut store_s, &engine, &memory, None, &mut task_s, &wasm_single, 1, 0),
+        0
+    );
+    let tel_s = shared_s.dual_speed_telemetry();
+    assert!(!tel_s.dual_speed_enabled);
+    assert_eq!(tel_s.tier0_fast_compiles, 0);
+    assert_eq!(tel_s.single_speed_compiles, 1);
+
+    let wasm_dual = build_nontrivial_jit_wasm(
+        ((std::process::id() as i64).wrapping_mul(139)) ^ 0x3333_4444,
+        2,
+        64,
+    );
+    let budget_d = Arc::new(Mutex::new(JitBudget::default()));
+    let shared_d = SharedJitState::with_dual_speed_config(
+        true,
+        Arc::clone(&budget_d),
+        true,
+        DEFAULT_TIER2_IMMEDIATE_MIN_BYTES,
+    );
+    let (mut store_d, mut task_d) = new_task_store_with_table(&engine, &budget_d);
+    assert_eq!(
+        shared_d.compile(&mut store_d, &engine, &memory, None, &mut task_d, &wasm_dual, 1, 0),
+        0
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shared_d.dual_speed_telemetry().tier2_hot_upgrades == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let tel_d = shared_d.dual_speed_telemetry();
+    assert!(tel_d.dual_speed_enabled);
+    assert_eq!(tel_d.tier0_fast_compiles, 1);
+    assert_eq!(tel_d.tier2_hot_upgrades, 1);
+    assert!(dual_speed_jit_telemetry().tier0_fast_compiles >= 1);
+    assert!(dual_speed_jit_telemetry().tier2_hot_upgrades >= 1);
+}
+
+#[test]
+fn selective_hot_promotion_defers_tiny_oneshot_and_promotes_on_rehit_size_or_region() {
+    use crate::wasm_os::super_jit::{
+        FN_FLAG_FRAGMENT, FnFragmentMeta, KWEMU_FN_VERSION, append_fn_meta_section,
+    };
+
+    let (engine, memory) = new_shared_test_jit_env();
+    let budget = Arc::new(Mutex::new(JitBudget::default()));
+    let shared = SharedJitState::with_dual_speed_config(
+        true,
+        Arc::clone(&budget),
+        true,
+        DEFAULT_TIER2_IMMEDIATE_MIN_BYTES,
+    );
+    let (mut store, mut task) = new_task_store_with_table(&engine, &budget);
+
+    // 1. Tiny 1-shot cold block (< 512 B, no `kwemu.fn` metadata): stays at Tier-0 and does
+    //    NOT waste background Tier-2 CPU on first hit!
+    let tiny_ret = ((std::process::id() as i32).wrapping_mul(149)) ^ 0x55aa_0001;
+    let tiny_wasm = build_const_jit_wasm(tiny_ret, false);
+    assert!(tiny_wasm.len() < DEFAULT_TIER2_IMMEDIATE_MIN_BYTES);
+    assert_eq!(
+        classify_tier2_promotion(&tiny_wasm, 1, DEFAULT_TIER2_IMMEDIATE_MIN_BYTES),
+        Tier2PromotionDecision::DeferCold
+    );
+    assert_eq!(
+        shared.compile(&mut store, &engine, &memory, None, &mut task, &tiny_wasm, 1, 0),
+        0
+    );
+    let tel_after_cold = shared.dual_speed_telemetry();
+    assert_eq!(tel_after_cold.tier0_fast_compiles, 1);
+    assert_eq!(tel_after_cold.tier2_skipped_cold, 1);
+    assert_eq!(tel_after_cold.tier2_hot_upgrades, 0);
+
+    // 2. Re-hit (2nd install of the same tiny block) promotes immediately to Tier-2!
+    assert_eq!(
+        classify_tier2_promotion(&tiny_wasm, 2, DEFAULT_TIER2_IMMEDIATE_MIN_BYTES),
+        Tier2PromotionDecision::Promote {
+            high_priority: true
+        }
+    );
+    assert_eq!(
+        shared.compile(&mut store, &engine, &memory, None, &mut task, &tiny_wasm, 2, 0),
+        0
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shared.dual_speed_telemetry().tier2_hot_upgrades < 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(shared.dual_speed_telemetry().tier2_hot_upgrades, 1);
+
+    // 3. Small multi-member region carrying `kwemu.fn` metadata promotes immediately on 1st hit!
+    let reg_ret = ((std::process::id() as i32).wrapping_mul(151)) ^ 0x55aa_0002;
+    let reg_base = build_const_jit_wasm(reg_ret, false);
+    let meta = FnFragmentMeta {
+        version: KWEMU_FN_VERSION,
+        flags: FN_FLAG_FRAGMENT,
+        fn_entry_pc: 0x40_4000,
+        entry_pc: 0x40_4000,
+        insn_count: 24,
+        member_pcs: vec![0x40_4000, 0x40_4020],
+        internal_exit_pcs: vec![0x40_4040],
+        explicit_section: true,
+    };
+    let reg_wasm = append_fn_meta_section(&reg_base, &meta).unwrap();
+    assert!(reg_wasm.len() < DEFAULT_TIER2_IMMEDIATE_MIN_BYTES);
+    assert_eq!(
+        classify_tier2_promotion(&reg_wasm, 1, DEFAULT_TIER2_IMMEDIATE_MIN_BYTES),
+        Tier2PromotionDecision::Promote {
+            high_priority: true
+        }
+    );
+    assert_eq!(
+        shared.compile(&mut store, &engine, &memory, None, &mut task, &reg_wasm, 3, 0),
+        0
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shared.dual_speed_telemetry().tier2_hot_upgrades < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(shared.dual_speed_telemetry().tier2_hot_upgrades, 2);
+}
+
+#[test]
+fn tier1_queue_backpressure_never_drops_hot_tier3_promotions() {
+    let (engine, _memory) = new_shared_test_jit_env();
+    let budget = Arc::new(Mutex::new(JitBudget::default()));
+    let shared = SharedJitState::with_budget(true, Arc::clone(&budget));
+
+    // Capacity 1 normal queue + 2 reserved hot overflow slots.
+    let dispatcher = Tier1Dispatcher::new_with_capacities(1, 2);
+    let wasm_norm1 = build_const_jit_wasm(
+        ((std::process::id() as i32).wrapping_mul(157)) ^ 0x7000_0001,
+        false,
+    );
+    let wasm_norm2 = build_const_jit_wasm(
+        ((std::process::id() as i32).wrapping_mul(163)) ^ 0x7000_0002,
+        false,
+    );
+    let wasm_hot = build_const_jit_wasm(
+        ((std::process::id() as i32).wrapping_mul(167)) ^ 0x7000_0003,
+        false,
+    );
+    let h_n1: [u8; 32] = Sha256::digest(&wasm_norm1).into();
+    let h_n2: [u8; 32] = Sha256::digest(&wasm_norm2).into();
+    let h_hot: [u8; 32] = Sha256::digest(&wasm_hot).into();
+
+    // Fill normal queue to cap=1.
+    dispatcher.enqueue(
+        h_n1,
+        &wasm_norm1,
+        &engine,
+        false,
+        1,
+        Arc::downgrade(&shared.core),
+        false,
+    );
+    assert_eq!(dispatcher.queue_depth(), 1);
+    assert_eq!(dispatcher.dropped(), 0);
+
+    // Second normal job is dropped under backpressure.
+    dispatcher.enqueue(
+        h_n2,
+        &wasm_norm2,
+        &engine,
+        false,
+        2,
+        Arc::downgrade(&shared.core),
+        false,
+    );
+    assert_eq!(dispatcher.dropped(), 1);
+    assert_eq!(dispatcher.queue_depth(), 1);
+
+    // High-priority hot Tier-3 promotion MUST be accepted via reserved overflow headroom!
+    dispatcher.enqueue(
+        h_hot,
+        &wasm_hot,
+        &engine,
+        false,
+        3,
+        Arc::downgrade(&shared.core),
+        true,
+    );
+    assert_eq!(dispatcher.dropped(), 1);
+    assert_eq!(dispatcher.overflow_queued(), 1);
+    assert_eq!(dispatcher.queue_depth(), 2);
+
+    // Verify hot queue is dequeued BEFORE normal queue.
+    {
+        let st = lock_or_recover(&dispatcher.state.0);
+        assert_eq!(st.hot_queue.front().map(|j| j.wasm_hash), Some(h_hot));
+        assert_eq!(st.normal_queue.front().map(|j| j.wasm_hash), Some(h_n1));
+    }
+
+    let worker_state = Arc::clone(&dispatcher.state);
+    let worker_depth = Arc::clone(&dispatcher.tier1_queue_depth);
+    let worker = std::thread::spawn(move || {
+        run_tier1_worker(worker_state, worker_depth);
+    });
+    let depth_check = Arc::clone(&dispatcher.tier1_queue_depth);
+    drop(dispatcher);
+    worker.join().unwrap();
+    assert_eq!(depth_check.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn tier3_disk_cwasm_self_healing_bounded_lru_and_super_jit_caps_parity() {
+    let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
+    let _reset = ResetDiskCacheGuard;
+
+    // 1. Verify `super_jit_caps(has_hw_mmu)` parity with `compute_jit_caps(false, has_hw_mmu)`
+    //    including `CAP_RO_ZERO_SMC` (`1 << 18`) and `CAP_HW_MMU_EXACT` (`1 << 19`).
+    assert_eq!(super_jit_caps(true), compute_jit_caps(false, true) as u32);
+    assert_eq!(super_jit_caps(false), compute_jit_caps(false, false) as u32);
+    if ro_zero_smc_enabled() {
+        assert_ne!(
+            super_jit_caps(true) & (CAP_RO_ZERO_SMC as u32),
+            0,
+            "super_jit_caps(true) must include CAP_RO_ZERO_SMC (1 << 18)"
+        );
+    }
+    assert_eq!(super_jit_caps(false) & (CAP_RO_ZERO_SMC as u32), 0);
+
+    // 2. Self-healing corruption recovery on BOTH `try_load_file_backed_cwasm` AND
+    //    `persist_and_load_file_backed_cwasm`.
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _memory) = new_shared_test_jit_env();
+    let tag = engine_compat_tag(&engine);
+    configure_disk_jit_cache(dir.path(), &engine);
+
+    let wasm = build_nontrivial_jit_wasm(
+        ((std::process::id() as i64).wrapping_mul(173)) ^ 0x6162_6364,
+        2,
+        32,
+    );
+    let wasm_hash: [u8; 32] = Sha256::digest(&wasm).into();
+    let path = cwasm_file_path_for(dir.path(), &tag, &wasm_hash);
+
+    // Seed corrupt garbage at the target private `.cwasm` path.
+    write_private_cwasm_atomic(&path, b"not-a-valid-cwasm-header-garbage-bytes").unwrap();
+    assert!(path.is_file());
+
+    let healed_before = dual_speed_jit_telemetry().tier3_corrupt_healed;
+    assert!(
+        try_load_file_backed_cwasm(&engine, &wasm_hash, None).is_none(),
+        "corrupt .cwasm must fail deserialization cleanly"
+    );
+    assert!(
+        !path.exists(),
+        "try_load_file_backed_cwasm must self-heal by removing corrupt .cwasm"
+    );
+    assert!(dual_speed_jit_telemetry().tier3_corrupt_healed > healed_before);
+
+    // Also test self-healing inside `persist_and_load_file_backed_cwasm` when a pre-existing
+    // corrupt file sits at `path` (which `write_private_cwasm_atomic`'s fast-path would skip).
+    write_private_cwasm_atomic(&path, b"corrupt-preexisting-cwasm-payload").unwrap();
+    let valid_precompiled = precompile_tier2_hot(&engine, &wasm).unwrap();
+    let healed_before_persist = dual_speed_jit_telemetry().tier3_corrupt_healed;
+    let recovered = persist_and_load_file_backed_cwasm(&engine, &wasm_hash, &valid_precompiled)
+        .expect("persist_and_load_file_backed_cwasm must self-heal corrupt existing file");
+    assert!(recovered.image_range().end > recovered.image_range().start);
+    assert!(dual_speed_jit_telemetry().tier3_corrupt_healed > healed_before_persist);
+
+    // 3. Bounded LRU disk eviction (`prune_disk_cwasm_dir_lru`).
+    let lru_dir = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for i in 0..4u8 {
+        let p = lru_dir.path().join(format!("{i:064x}.cwasm"));
+        fs::write(&p, vec![i; 4096]).unwrap();
+        // Distinct sleep so mtime ordering is unambiguous across filesystems.
+        std::thread::sleep(Duration::from_millis(15));
+        paths.push(p);
+    }
+    let keep_other = lru_dir.path().join("README.txt");
+    fs::write(&keep_other, b"non-cwasm-must-not-be-deleted").unwrap();
+
+    let (evicted_files, evicted_bytes) = prune_disk_cwasm_dir_lru(lru_dir.path(), 8192, 10);
+    assert_eq!(evicted_files, 2, "must evict 2 oldest 4 KiB files to fit <= 8 KiB");
+    assert_eq!(evicted_bytes, 8192);
+    assert!(!paths[0].exists());
+    assert!(!paths[1].exists());
+    assert!(paths[2].exists());
+    assert!(paths[3].exists());
+    assert!(keep_other.exists(), "non-.cwasm files must never be evicted");
+}
+
+#[test]
+fn tier3_cold_restart_100pct_disk_hit_across_shifted_kwemu_fn_and_branch_hints() {
+    use crate::wasm_os::super_jit::{
+        FN_FLAG_COMPLETE, FnFragmentMeta, KWEMU_FN_VERSION, append_fn_meta_section,
+    };
+    use wasm_encoder::{BranchHint as EncBranchHint, BranchHints, Section};
+
+    let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
+    let _reset = ResetDiskCacheGuard;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, memory) = new_shared_test_jit_env();
+    configure_disk_jit_cache(dir.path(), &engine);
+
+    const BLOCKS: usize = 8;
+    let base_blocks: Vec<Vec<u8>> = (0..BLOCKS)
+        .map(|i| {
+            build_nontrivial_jit_wasm(
+                ((std::process::id() as i64).wrapping_mul(179)) ^ (0x8800_0000 + i as i64),
+                2,
+                32,
+            )
+        })
+        .collect();
+
+    let wrap_with_session_meta = |base: &[u8], session_salt: u64, hint_val: u32| -> Vec<u8> {
+        let mut with_hint = base.to_vec();
+        let mut bh = BranchHints::new();
+        bh.function_hints(
+            0,
+            [EncBranchHint {
+                branch_func_offset: 0,
+                branch_hint_value: hint_val,
+            }],
+        );
+        bh.append_to(&mut with_hint);
+        let meta = FnFragmentMeta {
+            version: KWEMU_FN_VERSION,
+            flags: FN_FLAG_COMPLETE,
+            fn_entry_pc: 0x50_0000 + session_salt,
+            entry_pc: 0x50_0000 + session_salt,
+            insn_count: 64,
+            member_pcs: vec![0x50_0000 + session_salt],
+            internal_exit_pcs: Vec::new(),
+            explicit_section: true,
+        };
+        append_fn_meta_section(&with_hint, &meta).unwrap()
+    };
+
+    // Session 1: cold compile all 8 nontrivial blocks with Session-1 metadata & branch hints.
+    let budget1 = Arc::new(Mutex::new(JitBudget::default()));
+    let shared1 = SharedJitState::with_budget(true, Arc::clone(&budget1));
+    let (mut store1, mut task1) =
+        new_task_store_with_sized_table(&engine, &budget1, (BLOCKS + 4) as u32);
+    let mut expected_outputs = Vec::with_capacity(BLOCKS);
+    for (i, base) in base_blocks.iter().enumerate() {
+        let s1_wasm = wrap_with_session_meta(base, 0x1000 + i as u64, 1);
+        let slot = (i + 1) as u32;
+        assert_eq!(
+            shared1.compile(&mut store1, &engine, &memory, None, &mut task1, &s1_wasm, slot, 0),
+            0
+        );
+        let f = task1
+            .table
+            .unwrap()
+            .get(&mut store1, u64::from(slot))
+            .and_then(|r| match r {
+                Ref::Func(f) => f,
+                _ => None,
+            })
+            .unwrap();
+        let out = f
+            .typed::<i64, i64>(&store1)
+            .unwrap()
+            .call(&mut store1, 123)
+            .unwrap();
+        expected_outputs.push(out);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while shared1.snapshot().tier1_upgraded < BLOCKS as u64 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(shared1.snapshot().tier1_upgraded, BLOCKS as u64);
+
+    // Drop Session 1 VM & wipe all in-memory caches to simulate a cold process restart!
+    drop(store1);
+    drop(shared1);
+    {
+        let mut gcache = lock_or_recover(global_jit_cache());
+        gcache.map.clear();
+        gcache.lru.clear();
+        gcache.total_native_bytes = 0;
+    }
+    {
+        let mut mgr = lock_or_recover(disk_jit_cache_manager());
+        mgr.super_builders.clear();
+    }
+    configure_disk_jit_cache(dir.path(), &engine);
+
+    // Session 2: shifted `kwemu.fn` PCs AND flipped `metadata.code.branch_hint` values must
+    // still hit 100% Tier-3 `.cwasm` deserialization with ZERO Tier-0 compiles!
+    let budget2 = Arc::new(Mutex::new(JitBudget::default()));
+    let shared2 = SharedJitState::with_budget(true, Arc::clone(&budget2));
+    let (mut store2, mut task2) =
+        new_task_store_with_sized_table(&engine, &budget2, (BLOCKS + 4) as u32);
+    for (i, base) in base_blocks.iter().enumerate() {
+        let s2_wasm = wrap_with_session_meta(base, 0x9000 + i as u64, 0);
+        let slot = (i + 1) as u32;
+        assert_eq!(
+            shared2.compile(&mut store2, &engine, &memory, None, &mut task2, &s2_wasm, slot, 0),
+            0
+        );
+        let f = task2
+            .table
+            .unwrap()
+            .get(&mut store2, u64::from(slot))
+            .and_then(|r| match r {
+                Ref::Func(f) => f,
+                _ => None,
+            })
+            .unwrap();
+        let out = f
+            .typed::<i64, i64>(&store2)
+            .unwrap()
+            .call(&mut store2, 123)
+            .unwrap();
+        assert_eq!(out, expected_outputs[i]);
+    }
+    let snap2 = shared2.snapshot();
+    assert_eq!(snap2.disk_cache_hits, BLOCKS as u64);
+    assert_eq!(snap2.tier0_compiled, 0);
+    assert_eq!(shared2.dual_speed_telemetry().tier3_cwasm_hits, BLOCKS as u64);
 }

@@ -650,104 +650,115 @@ pub(crate) fn aot_pack_stats() -> Option<RegistryStatsSnapshot> {
     aot_pack_registry().map(|reg| reg.stats())
 }
 
-/// Compute a canonical codegen-only SHA-256 hash when `wasm_bytes` carries non-codegen
-/// provenance/debug custom sections (`"kwemu.fn"`, `"kwemu.ro"`, `"name"`).
+/// Optional environment variable overriding the per-engine Tier-3 `.cwasm` disk cache byte
+/// budget (`NANOCELL_JIT_DISK_CACHE_MAX_BYTES`, default `128 MiB`).
+pub const ENV_JIT_DISK_CACHE_MAX_BYTES: &str = "NANOCELL_JIT_DISK_CACHE_MAX_BYTES";
+pub(super) const DEFAULT_DISK_CWASM_MAX_BYTES: usize = 128 * 1024 * 1024;
+pub(super) const DEFAULT_DISK_CWASM_MAX_FILES: usize = 4096;
+const DISK_CWASM_PRUNE_INTERVAL: u64 = 64;
+
+static DISK_CWASM_WRITES_SINCE_PRUNE: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn parse_disk_cwasm_max_bytes(raw: Option<&str>) -> usize {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_DISK_CWASM_MAX_BYTES;
+    };
+    val.parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_DISK_CWASM_MAX_BYTES)
+}
+
+fn disk_cwasm_max_bytes() -> usize {
+    static MAX_BYTES: OnceLock<usize> = OnceLock::new();
+    *MAX_BYTES.get_or_init(|| {
+        parse_disk_cwasm_max_bytes(std::env::var(ENV_JIT_DISK_CACHE_MAX_BYTES).ok().as_deref())
+    })
+}
+
+/// Compute a canonical codegen-only SHA-256 hash when `wasm_bytes` carries non-semantic
+/// provenance/hint custom sections (`"kwemu.fn"`, `"kwemu.ro"`, `"name"`,
+/// `"metadata.code.branch_hint"`).
 ///
-/// `kwemu` appends `"kwemu.fn"` metadata (containing runtime `fn_entry_pc`, PIE/ASLR addresses,
-/// and dynamic call-discovery edges) after the Wasm code section. Cranelift ignores these custom
-/// sections during native codegen, so stripping them from the persistent disk/memory cache key
-/// allows warm second sessions to hit `DiskJitCache` at ~100% even when provenance metadata
-/// shifts across runs. Preserves `"metadata.code.branch_hint"` (which DOES affect Cranelift
-/// codegen). Returns `None` in ~15 ns when no provenance custom sections are present.
+/// Delegates to [`crate::wasm_os::super_jit::canonical_codegen_hash_bytes`] so single-block
+/// `.cwasm` disk caching and merged `.super.cwasm` packs share identical canonical keys.
 pub(super) fn canonical_codegen_wasm_hash(wasm_bytes: &[u8]) -> Option<[u8; 32]> {
-    if wasm_bytes.len() < 8 || &wasm_bytes[..4] != b"\0asm" {
-        return None;
-    }
-    fn read_uleb(buf: &[u8], pos: &mut usize) -> Option<usize> {
-        let mut val = 0usize;
-        let mut shift = 0u32;
-        loop {
-            let b = *buf.get(*pos)?;
-            *pos += 1;
-            val |= usize::from(b & 0x7f).checked_shl(shift)?;
-            if (b & 0x80) == 0 {
-                return Some(val);
-            }
-            shift += 7;
-            if shift >= usize::BITS {
-                return None;
-            }
-        }
-    }
-
-    // Fast pass: scan top-level section headers to detect any provenance custom sections.
-    let mut pos = 8usize;
-    let mut has_skippable_custom = false;
-    while pos < wasm_bytes.len() {
-        let sec_id = *wasm_bytes.get(pos)?;
-        pos += 1;
-        let sec_len = read_uleb(wasm_bytes, &mut pos)?;
-        let sec_end = pos.checked_add(sec_len)?;
-        if sec_end > wasm_bytes.len() {
-            return None;
-        }
-        if sec_id == 0 {
-            let mut npos = pos;
-            if let Some(name_len) = read_uleb(wasm_bytes, &mut npos)
-                && let Some(name_end) = npos.checked_add(name_len)
-                && name_end <= sec_end
-            {
-                let name = &wasm_bytes[npos..name_end];
-                if name == b"kwemu.fn" || name == b"kwemu.ro" || name == b"name" {
-                    has_skippable_custom = true;
-                }
-            }
-        }
-        pos = sec_end;
-    }
-    if !has_skippable_custom {
-        return None;
-    }
-
-    // Hash the 8-byte Wasm header + every executable section + codegen-relevant custom sections.
-    let mut hasher = Sha256::new();
-    hasher.update(&wasm_bytes[..8]);
-    let mut pos = 8usize;
-    while pos < wasm_bytes.len() {
-        let sec_start = pos;
-        let sec_id = wasm_bytes[pos];
-        pos += 1;
-        let sec_len = read_uleb(wasm_bytes, &mut pos)?;
-        let sec_end = pos.checked_add(sec_len)?;
-        let mut skip = false;
-        if sec_id == 0 {
-            let mut npos = pos;
-            if let Some(name_len) = read_uleb(wasm_bytes, &mut npos)
-                && let Some(name_end) = npos.checked_add(name_len)
-                && name_end <= sec_end
-            {
-                let name = &wasm_bytes[npos..name_end];
-                if name == b"kwemu.fn" || name == b"kwemu.ro" || name == b"name" {
-                    skip = true;
-                }
-            }
-        }
-        if !skip {
-            hasher.update(&wasm_bytes[sec_start..sec_end]);
-        }
-        pos = sec_end;
-    }
-    Some(hasher.finalize().into())
+    crate::wasm_os::super_jit::canonical_codegen_hash_bytes(wasm_bytes)
 }
 
 pub(super) fn hash32_hex(hash: &[u8; 32]) -> String {
     bytes_to_hex(hash)
 }
 
+pub(super) fn cwasm_dir_for(cache_root: &Path, compat_tag: &str) -> PathBuf {
+    cache_root.join(format!("jit-cwasm-{compat_tag}"))
+}
+
 pub(super) fn cwasm_file_path_for(cache_root: &Path, compat_tag: &str, key: &[u8; 32]) -> PathBuf {
-    cache_root
-        .join(format!("jit-cwasm-{compat_tag}"))
-        .join(format!("{}.cwasm", hash32_hex(key)))
+    cwasm_dir_for(cache_root, compat_tag).join(format!("{}.cwasm", hash32_hex(key)))
+}
+
+/// Bounded LRU eviction over `<cache_root>/jit-cwasm-<tag>/*.cwasm` sorted oldest-mtime first,
+/// skipping symlinks and temporary staging files. Returns `(evicted_files, evicted_bytes)`.
+pub(super) fn prune_disk_cwasm_dir_lru(
+    dir: &Path,
+    max_bytes: usize,
+    max_files: usize,
+) -> (usize, u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for ent in entries.flatten() {
+        let path = ent.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.ends_with(".cwasm") || fname.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        files.push((mtime, len, path));
+    }
+
+    let max_bytes_u64 = max_bytes as u64;
+    if total_bytes <= max_bytes_u64 && files.len() <= max_files {
+        return (0, 0);
+    }
+
+    // Oldest mtime first (tie-broken by path for deterministic test behavior).
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+
+    let mut remaining_files = files.len();
+    let mut evicted_files = 0usize;
+    let mut evicted_bytes = 0u64;
+    for (_, len, path) in files {
+        if total_bytes <= max_bytes_u64 && remaining_files <= max_files {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            remaining_files = remaining_files.saturating_sub(1);
+            evicted_files += 1;
+            evicted_bytes = evicted_bytes.saturating_add(len);
+        }
+    }
+    if evicted_files > 0 {
+        GLOBAL_DUAL_SPEED_TELEMETRY
+            .tier3_cwasm_evictions
+            .fetch_add(evicted_files as u64, Ordering::Relaxed);
+    }
+    (evicted_files, evicted_bytes)
 }
 
 /// Atomically persist a precompiled `.cwasm` artifact to `<cache_root>/jit-cwasm-<tag>/<hash>.cwasm`
@@ -769,6 +780,10 @@ pub(super) fn write_private_cwasm_atomic(path: &Path, precompiled: &[u8]) -> std
 
 /// Prefer loading a precompiled JIT module from a file-backed `.cwasm` via
 /// [`Module::deserialize_file`] whenever a disk cache directory is configured.
+///
+/// Self-heals corrupted private `.cwasm` files by removing them immediately when
+/// deserialization or import-layout validation fails so subsequent Tier-2 compiles can
+/// cleanly persist a fresh replacement.
 pub(super) fn try_load_file_backed_cwasm(
     engine: &Engine,
     wasm_hash: &[u8; 32],
@@ -795,7 +810,17 @@ pub(super) fn try_load_file_backed_cwasm(
             let image = module.image_range();
             let native_bytes = (image.end as usize).saturating_sub(image.start as usize);
             FILE_BACKED_CWASM_HITS.fetch_add(1, Ordering::Relaxed);
+            GLOBAL_DUAL_SPEED_TELEMETRY
+                .tier3_cwasm_hits
+                .fetch_add(1, Ordering::Relaxed);
             return Some((module, import_layout, native_bytes));
+        }
+        // Self-healing corruption recovery: `path` passed our private ownership check but failed
+        // deserialization or layout validation, so remove the corrupt file cleanly.
+        if fs::remove_file(&path).is_ok() {
+            GLOBAL_DUAL_SPEED_TELEMETRY
+                .tier3_corrupt_healed
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
     None
@@ -804,6 +829,9 @@ pub(super) fn try_load_file_backed_cwasm(
 /// Persist `precompiled` atomically to a `.cwasm` file when a disk cache directory is configured
 /// and reload via [`Module::deserialize_file`] so executable pages stay OS-reclaimable file cache
 /// instead of pinned anonymous RAM.
+///
+/// Self-heals if an existing corrupt file was skipped by the fast-path existence check, and
+/// periodically enforces the bounded LRU disk budget on `<cache_root>/jit-cwasm-<tag>/`.
 pub(super) fn persist_and_load_file_backed_cwasm(
     engine: &Engine,
     cache_key: &[u8; 32],
@@ -815,10 +843,40 @@ pub(super) fn persist_and_load_file_backed_cwasm(
     };
     let tag = engine_compat_tag(engine);
     let path = cwasm_file_path_for(&root, &tag, cache_key);
+    let existed = open_private_read_file(&path).is_ok();
     write_private_cwasm_atomic(&path, precompiled).ok()?;
-    // SAFETY: `path` was just atomically created with `0600` permissions from `precompiled`
-    // produced in-process by `engine.precompile_module`.
-    unsafe { Module::deserialize_file(engine, &path) }.ok()
+
+    // SAFETY: `path` was verified or just atomically created with `0600` permissions from
+    // `precompiled` produced in-process by `engine.precompile_module`.
+    let module = match unsafe { Module::deserialize_file(engine, &path) } {
+        Ok(m) => m,
+        Err(_) => {
+            // Self-heal: remove corrupt pre-existing file and force atomic rewrite.
+            let _ = fs::remove_file(&path);
+            write_atomic_immutable_private(&path, precompiled, false).ok()?;
+            GLOBAL_DUAL_SPEED_TELEMETRY
+                .tier3_corrupt_healed
+                .fetch_add(1, Ordering::Relaxed);
+            // SAFETY: Just atomically rewritten with valid in-process `precompiled` bytes.
+            unsafe { Module::deserialize_file(engine, &path) }.ok()?
+        }
+    };
+
+    if !existed {
+        GLOBAL_DUAL_SPEED_TELEMETRY
+            .tier3_cwasm_persisted
+            .fetch_add(1, Ordering::Relaxed);
+        let writes = DISK_CWASM_WRITES_SINCE_PRUNE.fetch_add(1, Ordering::Relaxed) + 1;
+        if writes.is_multiple_of(DISK_CWASM_PRUNE_INTERVAL) {
+            let dir = cwasm_dir_for(&root, &tag);
+            let _ = prune_disk_cwasm_dir_lru(
+                &dir,
+                disk_cwasm_max_bytes(),
+                DEFAULT_DISK_CWASM_MAX_FILES,
+            );
+        }
+    }
+    Some(module)
 }
 
 pub(super) fn try_load_from_disk_cache(
