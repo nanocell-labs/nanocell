@@ -22,7 +22,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::thread::ThreadId;
 use std::time::Instant;
 
@@ -106,6 +106,154 @@ fn hw_mmu_exact_enabled() -> bool {
 
 fn no_budget_enabled() -> bool {
     parse_env_bool(std::env::var("NANOCELL_OS_NO_BUDGET").ok().as_deref(), false)
+}
+
+/// Opt-out / tuning env var for Dual-Speed Cranelift Dynamic JIT Compilation (`0|1`, default ON).
+///
+/// When enabled (`1`, default), cold first-compile uses fast Tier-0 baseline (`OptLevel::None` +
+/// `SinglePass` regalloc + `Inlining::No` + `branch_hinting(false)` + no alias analysis/LICM) for
+/// minimal cold compile stalls, while hot blocks/regions upgrade asynchronously on the background
+/// Tier-2 optimizing pool (`OptLevel::Speed` + `Backtracking` regalloc) and persist to Tier-3
+/// file-backed `.cwasm` / `.super.cwasm` disk caches. When disabled (`0`), compiles synchronously
+/// on first encounter using the optimizing Tier-2 engine (single-speed mode).
+pub const ENV_DUAL_SPEED_JIT: &str = "NANOCELL_OS_DUAL_SPEED_JIT";
+/// Optional minimum Wasm byte size for immediate Tier-2 hot promotion on first compile
+/// (`NANOCELL_OS_TIER2_MIN_BYTES`, default `512`). Smaller single-block modules stay at fast
+/// Tier-0 until re-hit (`>= 2` hits) unless they carry multi-member region / `kwemu.fn` metadata.
+pub const ENV_TIER2_MIN_BYTES: &str = "NANOCELL_OS_TIER2_MIN_BYTES";
+pub(crate) const DEFAULT_TIER2_IMMEDIATE_MIN_BYTES: usize = 512;
+
+fn parse_dual_speed_jit_flag(val: Option<&str>) -> bool {
+    parse_env_bool(val, true)
+}
+
+fn dual_speed_jit_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_dual_speed_jit_flag(std::env::var(ENV_DUAL_SPEED_JIT).ok().as_deref())
+    })
+}
+
+fn parse_tier2_min_bytes(val: Option<&str>) -> usize {
+    let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_TIER2_IMMEDIATE_MIN_BYTES;
+    };
+    raw.parse::<usize>()
+        .unwrap_or(DEFAULT_TIER2_IMMEDIATE_MIN_BYTES)
+}
+
+fn tier2_min_bytes_threshold() -> usize {
+    static MIN_BYTES: OnceLock<usize> = OnceLock::new();
+    *MIN_BYTES.get_or_init(|| {
+        parse_tier2_min_bytes(std::env::var(ENV_TIER2_MIN_BYTES).ok().as_deref())
+    })
+}
+
+thread_local! {
+    /// Scoped per-thread override allowing a `SharedJitState` instance (e.g. in isolated A/B
+    /// tests) to run `resolve_or_compile_jit_module` in dual-speed or single-speed mode without
+    /// mutating process-wide environment variables.
+    static SCOPED_DUAL_SPEED_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn current_dual_speed_mode() -> bool {
+    SCOPED_DUAL_SPEED_OVERRIDE.with(|c| c.get()).unwrap_or_else(dual_speed_jit_enabled)
+}
+
+fn with_scoped_dual_speed_mode<R>(mode: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SCOPED_DUAL_SPEED_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SCOPED_DUAL_SPEED_OVERRIDE.with(|c| c.replace(Some(mode)));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Lock-free telemetry counters for Dual-Speed Cranelift JIT compilation and Tier-3 `.cwasm`
+/// persistent disk promotion.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DualSpeedJitTelemetry {
+    pub dual_speed_enabled: bool,
+    pub tier2_inlining_enabled: bool,
+    pub tier2_min_bytes: usize,
+    pub tier0_fast_compiles: u64,
+    pub tier2_hot_upgrades: u64,
+    pub tier2_skipped_cold: u64,
+    pub tier0_total_compile_us: u64,
+    pub tier2_total_compile_us: u64,
+    pub single_speed_compiles: u64,
+    pub single_speed_total_compile_us: u64,
+    pub tier1_overflow_queued: u64,
+    pub tier3_cwasm_persisted: u64,
+    pub tier3_cwasm_hits: u64,
+    pub tier3_cwasm_evictions: u64,
+    pub tier3_corrupt_healed: u64,
+}
+
+#[derive(Default)]
+struct DualSpeedTelemetryCounters {
+    tier0_fast_compiles: AtomicU64,
+    tier2_hot_upgrades: AtomicU64,
+    tier2_skipped_cold: AtomicU64,
+    tier0_total_compile_us: AtomicU64,
+    tier2_total_compile_us: AtomicU64,
+    single_speed_compiles: AtomicU64,
+    single_speed_total_compile_us: AtomicU64,
+    tier1_overflow_queued: AtomicU64,
+    tier3_cwasm_persisted: AtomicU64,
+    tier3_cwasm_hits: AtomicU64,
+    tier3_cwasm_evictions: AtomicU64,
+    tier3_corrupt_healed: AtomicU64,
+}
+
+impl DualSpeedTelemetryCounters {
+    fn snapshot(&self, dual_speed_enabled: bool, tier2_min_bytes: usize) -> DualSpeedJitTelemetry {
+        DualSpeedJitTelemetry {
+            dual_speed_enabled,
+            tier2_inlining_enabled: tier2_hot_inlining_enabled(),
+            tier2_min_bytes,
+            tier0_fast_compiles: self.tier0_fast_compiles.load(Ordering::Relaxed),
+            tier2_hot_upgrades: self.tier2_hot_upgrades.load(Ordering::Relaxed),
+            tier2_skipped_cold: self.tier2_skipped_cold.load(Ordering::Relaxed),
+            tier0_total_compile_us: self.tier0_total_compile_us.load(Ordering::Relaxed),
+            tier2_total_compile_us: self.tier2_total_compile_us.load(Ordering::Relaxed),
+            single_speed_compiles: self.single_speed_compiles.load(Ordering::Relaxed),
+            single_speed_total_compile_us: self
+                .single_speed_total_compile_us
+                .load(Ordering::Relaxed),
+            tier1_overflow_queued: self.tier1_overflow_queued.load(Ordering::Relaxed),
+            tier3_cwasm_persisted: self.tier3_cwasm_persisted.load(Ordering::Relaxed),
+            tier3_cwasm_hits: self.tier3_cwasm_hits.load(Ordering::Relaxed),
+            tier3_cwasm_evictions: self.tier3_cwasm_evictions.load(Ordering::Relaxed),
+            tier3_corrupt_healed: self.tier3_corrupt_healed.load(Ordering::Relaxed),
+        }
+    }
+}
+
+static GLOBAL_DUAL_SPEED_TELEMETRY: DualSpeedTelemetryCounters =
+    DualSpeedTelemetryCounters {
+        tier0_fast_compiles: AtomicU64::new(0),
+        tier2_hot_upgrades: AtomicU64::new(0),
+        tier2_skipped_cold: AtomicU64::new(0),
+        tier0_total_compile_us: AtomicU64::new(0),
+        tier2_total_compile_us: AtomicU64::new(0),
+        single_speed_compiles: AtomicU64::new(0),
+        single_speed_total_compile_us: AtomicU64::new(0),
+        tier1_overflow_queued: AtomicU64::new(0),
+        tier3_cwasm_persisted: AtomicU64::new(0),
+        tier3_cwasm_hits: AtomicU64::new(0),
+        tier3_cwasm_evictions: AtomicU64::new(0),
+        tier3_corrupt_healed: AtomicU64::new(0),
+    };
+
+/// Return process-wide Dual-Speed JIT & Tier-3 `.cwasm` promotion telemetry.
+#[allow(dead_code)]
+pub(crate) fn dual_speed_jit_telemetry() -> DualSpeedJitTelemetry {
+    GLOBAL_DUAL_SPEED_TELEMETRY.snapshot(dual_speed_jit_enabled(), tier2_min_bytes_threshold())
 }
 
 /// Optional directory path for dumping guest-emitted `kwemu` JIT `.wasm` modules alongside
@@ -324,7 +472,11 @@ const MAX_GLOBAL_JIT_CACHE_BYTES: usize = 64 << 20;
 const MAX_NEGATIVE_JIT_CACHE_ENTRIES: usize = 256;
 
 const TIER1_QUEUE_CAP: usize = 2048;
+/// Reserved high-priority overflow headroom so hot Tier-2 / Tier-3 `.cwasm` promotions are
+/// never silently dropped even when `TIER1_QUEUE_CAP` is saturated during compilation bursts.
+const TIER1_HOT_OVERFLOW_CAP: usize = 512;
 const MAX_WAITERS_PER_HASH: usize = 64;
+const MAX_HOTNESS_TRACKER_ENTRIES: usize = 4096;
 
 const MAX_DISK_JIT_ENTRY_BYTES: usize = 4 << 20;
 
@@ -608,7 +760,8 @@ pub(crate) fn file_backed_cwasm_hits() -> u64 {
 
 /// Fast Tier-0 Cranelift baseline [`Engine`] configured to be binary ABI-compatible with
 /// `vm::shared_engine()` (`OptLevel::Speed`), using `OptLevel::None` + single-pass regalloc
-/// with inlining, alias analysis, and LICM disabled to minimize first-compile latency.
+/// with inlining, branch-hint layout, alias analysis, LICM, and CLIF verifier disabled to
+/// minimize first-compile stall latency.
 fn tier0_jit_engine() -> Result<Engine> {
     static ENGINE: OnceLock<std::result::Result<Engine, String>> = OnceLock::new();
     let cached = ENGINE.get_or_init(|| {
@@ -617,15 +770,135 @@ fn tier0_jit_engine() -> Result<Engine> {
         cfg.cranelift_opt_level(OptLevel::None);
         cfg.cranelift_regalloc_algorithm(RegallocAlgorithm::SinglePass);
         cfg.compiler_inlining(Inlining::No);
+        // Wasmtime's `serialization::check_compatible` explicitly ignores `branch_hinting` so
+        // cold Tier-0 can skip parsing/applying hundreds of branch hints per multi-member region
+        // while still deserializing zero-copy into `shared_engine()`.
+        cfg.wasm_branch_hinting(false);
         // SAFETY: Valid Cranelift backend settings that only trade codegen optimization effort
         // for compile speed while preserving full ABI compatibility with `shared_engine()`.
         unsafe {
             cfg.cranelift_flag_set("enable_alias_analysis", "false");
             cfg.cranelift_flag_set("enable_licm", "false");
+            cfg.cranelift_flag_set("enable_verifier", "false");
         }
         Engine::new(&cfg).map_err(|e| format!("failed to initialize Tier-0 JIT engine: {e}"))
     });
     cached.clone().map_err(|e| format_err!("{e}"))
+}
+
+/// Optimized Tier-2 background Cranelift [`Engine`] using `OptLevel::Speed` +
+/// `RegallocAlgorithm::Backtracking` + full alias analysis / LICM / branch hinting +
+/// spectre mitigations off, probing `Inlining::Yes` compatibility against `shared_engine()`
+/// and falling back cleanly to `Inlining::No` whenever the runtime engine mandates matching
+/// inlining mode.
+fn tier2_hot_jit_engine_with_info() -> Result<(Engine, bool)> {
+    static ENGINE: OnceLock<std::result::Result<(Engine, bool), String>> = OnceLock::new();
+    let cached = ENGINE.get_or_init(|| {
+        const PROBE_WASM: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+            0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00, 0x0a, 0x04, 0x01,
+            0x02, 0x00, 0x0b,
+        ];
+        let build_cfg = |inlining: Inlining| {
+            let mut cfg = crate::wasm_os::vm::base_vm_config();
+            cfg.parallel_compilation(false);
+            cfg.cranelift_opt_level(OptLevel::Speed);
+            cfg.cranelift_regalloc_algorithm(RegallocAlgorithm::Backtracking);
+            cfg.compiler_inlining(inlining);
+            cfg.wasm_branch_hinting(true);
+            // SAFETY: Valid Cranelift throughput flags compatible with `shared_engine()`.
+            unsafe {
+                cfg.cranelift_flag_set("enable_alias_analysis", "true");
+                cfg.cranelift_flag_set("enable_licm", "true");
+                cfg.cranelift_flag_set("enable_verifier", "false");
+                cfg.cranelift_flag_set("enable_heap_access_spectre_mitigation", "false");
+                cfg.cranelift_flag_set("enable_table_access_spectre_mitigation", "false");
+                #[cfg(target_arch = "aarch64")]
+                cfg.cranelift_flag_set("sign_return_address", "false");
+            }
+            cfg
+        };
+
+        // Prefer `Inlining::Yes` if `shared_engine()` accepts deserializing it; otherwise match
+        // `shared_engine()`'s `Inlining::No` so zero-copy `Module::deserialize_file` always works.
+        if let Ok(shared) = crate::wasm_os::vm::shared_engine()
+            && let Ok(cand) = Engine::new(&build_cfg(Inlining::Yes))
+            && let Ok(pre) = cand.precompile_module(PROBE_WASM)
+            // SAFETY: `pre` was just produced in-process by `cand.precompile_module`.
+            && unsafe { Module::deserialize(&shared, &pre) }.is_ok()
+        {
+            return Ok((cand, true));
+        }
+
+        let engine = Engine::new(&build_cfg(Inlining::No))
+            .map_err(|e| format!("failed to initialize Tier-2 hot JIT engine: {e}"))?;
+        Ok((engine, false))
+    });
+    cached.clone().map_err(|e| format_err!("{e}"))
+}
+
+fn tier2_hot_inlining_enabled() -> bool {
+    tier2_hot_jit_engine_with_info()
+        .map(|(_, inl)| inl)
+        .unwrap_or(false)
+}
+
+/// Precompile `wasm_bytes` using the optimized Tier-2 hot engine when compatible with `engine`,
+/// falling back to `engine.precompile_module` for custom test engines.
+fn precompile_tier2_hot(engine: &Engine, wasm_bytes: &[u8]) -> Result<Vec<u8>> {
+    if let Ok((tier2, _)) = tier2_hot_jit_engine_with_info()
+        && engine_compat_tag(&tier2) == engine_compat_tag(engine)
+        && let Ok(precompiled) = tier2.precompile_module(wasm_bytes)
+    {
+        return Ok(precompiled);
+    }
+    engine.precompile_module(wasm_bytes)
+}
+
+/// Fast-first vs single-speed compilation entrypoint respecting `NANOCELL_OS_DUAL_SPEED_JIT`.
+///
+/// For single-speed (`JitTier::Tier1`) compiles, returns the already-precompiled `.cwasm`
+/// payload alongside the [`Module`] so callers can persist it directly to disk without
+/// running Cranelift twice.
+fn compile_first_tier(
+    engine: &Engine,
+    wasm_bytes: &[u8],
+) -> Result<(Module, Option<Vec<u8>>, JitTier, u64)> {
+    let started = Instant::now();
+    if current_dual_speed_mode() {
+        let (module, tier) = compile_tier0(engine, wasm_bytes)?;
+        let us = started.elapsed().as_micros() as u64;
+        if tier == JitTier::Tier0 {
+            GLOBAL_DUAL_SPEED_TELEMETRY
+                .tier0_fast_compiles
+                .fetch_add(1, Ordering::Relaxed);
+            GLOBAL_DUAL_SPEED_TELEMETRY
+                .tier0_total_compile_us
+                .fetch_add(us, Ordering::Relaxed);
+        } else {
+            GLOBAL_DUAL_SPEED_TELEMETRY
+                .single_speed_compiles
+                .fetch_add(1, Ordering::Relaxed);
+            GLOBAL_DUAL_SPEED_TELEMETRY
+                .single_speed_total_compile_us
+                .fetch_add(us, Ordering::Relaxed);
+        }
+        return Ok((module, None, tier, us));
+    }
+
+    // Single-speed mode (`NANOCELL_OS_DUAL_SPEED_JIT=0`): compile directly with full Tier-2
+    // optimizations once and reuse the precompiled bytes for disk cache persistence.
+    let precompiled = precompile_tier2_hot(engine, wasm_bytes)?;
+    // SAFETY: `precompiled` was just produced in-process by `precompile_tier2_hot`.
+    let module = unsafe { Module::deserialize(engine, &precompiled)? };
+    let us = started.elapsed().as_micros() as u64;
+    GLOBAL_DUAL_SPEED_TELEMETRY
+        .single_speed_compiles
+        .fetch_add(1, Ordering::Relaxed);
+    GLOBAL_DUAL_SPEED_TELEMETRY
+        .single_speed_total_compile_us
+        .fetch_add(us, Ordering::Relaxed);
+    Ok((module, Some(precompiled), JitTier::Tier1, us))
 }
 
 
@@ -640,9 +913,9 @@ pub(crate) use cross_vcpu::{
 };
 #[allow(unused_imports)]
 pub(crate) use disk_cache::{
-    aot_pack_registry, aot_pack_stats, configure_aot_pack_registry, configure_disk_jit_cache,
-    lookup_aot_pack, register_aot_pack_shedder, register_current_aot_pack_shedder,
-    super_jit_stats, super_jit_stats_for,
+    ENV_JIT_DISK_CACHE_MAX_BYTES, aot_pack_registry, aot_pack_stats, configure_aot_pack_registry,
+    configure_disk_jit_cache, lookup_aot_pack, register_aot_pack_shedder,
+    register_current_aot_pack_shedder, super_jit_stats, super_jit_stats_for,
 };
 #[allow(unused_imports)]
 use cross_vcpu::*;
@@ -652,7 +925,109 @@ use disk_cache::*;
 use probes::*;
 
 // ---------------------------------------------------------------------------
-// Tier-1 Background Optimizing Recompiler
+// Selective Dynamic Tier-2 Promotion Policy & Bounded Hotness Tracker
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tier2PromotionDecision {
+    /// Defer background optimization for small 1-shot cold blocks to avoid wasting CPU / disk I/O.
+    DeferCold,
+    /// Promote asynchronously in the Tier-2 optimizing pool (`high_priority = true` reserves
+    /// overflow queue headroom so hot regions/re-hits are never dropped under backpressure).
+    Promote { high_priority: bool },
+}
+
+/// Fast structural probe identifying multi-member regions, `kwemu.fn` fragments, RO-sealed
+/// blocks, or multi-function guest Wasm modules that benefit immediately from Tier-2 + Tier-3
+/// `.cwasm` persistence.
+fn is_hot_region_wasm(wasm_bytes: &[u8]) -> bool {
+    use crate::wasm_os::super_jit::{FnFragmentMeta, KWEMU_FN_SECTION_NAME};
+    use wasmparser::{Parser, Payload};
+
+    let mut defined_funcs = 0usize;
+    for payload in Parser::new(0).parse_all(wasm_bytes) {
+        let Ok(payload) = payload else {
+            break;
+        };
+        match payload {
+            Payload::FunctionSection(reader) => {
+                defined_funcs = reader.count() as usize;
+                if defined_funcs > 1 {
+                    return true;
+                }
+            }
+            Payload::CustomSection(reader) => match reader.name() {
+                name if name == KWEMU_FN_SECTION_NAME => {
+                    if let Ok(meta) = FnFragmentMeta::parse_payload(reader.data()) {
+                        if meta.member_pcs.len() > 1 || meta.is_fragment() || meta.is_ro_sealed() {
+                            return true;
+                        }
+                    } else if !reader.data().is_empty() {
+                        // Legacy/compact `kwemu.fn` provenance marker attached by guest/test.
+                        return true;
+                    }
+                }
+                "kwemu.ro" if reader.data().first().copied().unwrap_or(0) != 0 => {
+                    return true;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    defined_funcs > 1
+}
+
+/// Decide whether a Tier-0 block should be promoted immediately to Tier-2 / Tier-3 `.cwasm`.
+fn classify_tier2_promotion(
+    wasm_bytes: &[u8],
+    hit_count: u32,
+    min_bytes: usize,
+) -> Tier2PromotionDecision {
+    if hit_count >= 2 {
+        return Tier2PromotionDecision::Promote {
+            high_priority: true,
+        };
+    }
+    if is_hot_region_wasm(wasm_bytes) {
+        return Tier2PromotionDecision::Promote {
+            high_priority: true,
+        };
+    }
+    if wasm_bytes.len() >= min_bytes {
+        return Tier2PromotionDecision::Promote {
+            high_priority: wasm_bytes.len() >= DEFAULT_TIER2_IMMEDIATE_MIN_BYTES,
+        };
+    }
+    Tier2PromotionDecision::DeferCold
+}
+
+#[derive(Default)]
+struct Tier0HotnessTracker {
+    hits: rustc_hash::FxHashMap<[u8; 32], u32>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl Tier0HotnessTracker {
+    fn record_hit(&mut self, key: [u8; 32]) -> u32 {
+        if let Some(count) = self.hits.get_mut(&key) {
+            *count = count.saturating_add(1);
+            return *count;
+        }
+        self.hits.insert(key, 1);
+        self.order.push_back(key);
+        while self.hits.len() > MAX_HOTNESS_TRACKER_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.hits.remove(&oldest);
+        }
+        1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier-1 / Tier-2 Background Optimizing Recompiler
 // ---------------------------------------------------------------------------
 
 struct Tier1Job {
@@ -665,15 +1040,49 @@ struct Tier1Job {
 type WaiterList = Vec<(Weak<SharedJitCore>, u32)>;
 type InFlightMap = rustc_hash::FxHashMap<[u8; 32], WaiterList>;
 
+struct Tier1QueueState {
+    /// High-priority hot regions / large blocks / re-hit Tier-3 promotions (dequeued first,
+    /// backed by reserved `hot_overflow_cap` headroom so they never drop silently).
+    hot_queue: VecDeque<Tier1Job>,
+    /// Normal-priority background upgrades bounded by `normal_cap` (`TIER1_QUEUE_CAP`).
+    normal_queue: VecDeque<Tier1Job>,
+    in_flight: InFlightMap,
+    closed: bool,
+}
+
 struct Tier1Dispatcher {
-    tx: mpsc::SyncSender<Tier1Job>,
-    in_flight: Arc<Mutex<InFlightMap>>,
+    state: Arc<(Mutex<Tier1QueueState>, Condvar)>,
+    normal_cap: usize,
+    hot_overflow_cap: usize,
     tier1_queue_depth: Arc<AtomicU64>,
     tier1_dropped: AtomicU64,
     tier1_deduped: AtomicU64,
+    tier1_overflow_queued: AtomicU64,
 }
 
 impl Tier1Dispatcher {
+    fn new_with_capacities(normal_cap: usize, hot_overflow_cap: usize) -> Self {
+        let state = Arc::new((
+            Mutex::new(Tier1QueueState {
+                hot_queue: VecDeque::new(),
+                normal_queue: VecDeque::new(),
+                in_flight: rustc_hash::FxHashMap::default(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        Self {
+            state,
+            normal_cap,
+            hot_overflow_cap,
+            tier1_queue_depth: Arc::new(AtomicU64::new(0)),
+            tier1_dropped: AtomicU64::new(0),
+            tier1_deduped: AtomicU64::new(0),
+            tier1_overflow_queued: AtomicU64::new(0),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn enqueue(
         &self,
         wasm_hash: [u8; 32],
@@ -682,9 +1091,13 @@ impl Tier1Dispatcher {
         has_hw_mmu: bool,
         slot: u32,
         core: Weak<SharedJitCore>,
+        high_priority: bool,
     ) {
-        let mut in_flight = lock_or_recover(&self.in_flight);
-        if let Some(waiters) = in_flight.get_mut(&wasm_hash) {
+        let mut st = lock_or_recover(&self.state.0);
+        if st.closed {
+            return;
+        }
+        if let Some(waiters) = st.in_flight.get_mut(&wasm_hash) {
             self.tier1_deduped.fetch_add(1, Ordering::Relaxed);
             if waiters.len() < MAX_WAITERS_PER_HASH
                 && !waiters
@@ -696,23 +1109,48 @@ impl Tier1Dispatcher {
             return;
         }
 
-        in_flight.insert(wasm_hash, vec![(core, slot)]);
+        let total_queued = st.hot_queue.len() + st.normal_queue.len();
         let job = Tier1Job {
             wasm_hash,
             wasm_bytes: wasm_bytes.to_vec(),
             engine: engine.clone(),
             has_hw_mmu,
         };
-        // Increment before `try_send` so the worker thread can never underflow on immediate dequeue.
-        self.tier1_queue_depth.fetch_add(1, Ordering::Relaxed);
-        if let Err(err) = self.tx.try_send(job) {
-            // Queue full or worker unavailable: never block guest execution.
-            self.tier1_queue_depth.fetch_sub(1, Ordering::Relaxed);
-            in_flight.remove(&wasm_hash);
-            if matches!(err, mpsc::TrySendError::Full(_)) {
-                self.tier1_dropped.fetch_add(1, Ordering::Relaxed);
+
+        if high_priority {
+            let max_hot_total = self.normal_cap.saturating_add(self.hot_overflow_cap);
+            if total_queued >= max_hot_total {
+                // Shed one oldest lower-priority normal item if present so hot Tier-3 promotion
+                // is never silently dropped under burst backpressure.
+                if let Some(evicted) = st.normal_queue.pop_front() {
+                    st.in_flight.remove(&evicted.wasm_hash);
+                    self.tier1_queue_depth.fetch_sub(1, Ordering::Relaxed);
+                    self.tier1_dropped.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.tier1_dropped.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
             }
+            if total_queued >= self.normal_cap {
+                self.tier1_overflow_queued.fetch_add(1, Ordering::Relaxed);
+                GLOBAL_DUAL_SPEED_TELEMETRY
+                    .tier1_overflow_queued
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            st.in_flight.insert(wasm_hash, vec![(core, slot)]);
+            st.hot_queue.push_back(job);
+        } else {
+            if total_queued >= self.normal_cap {
+                // Queue full: never block guest execution.
+                self.tier1_dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            st.in_flight.insert(wasm_hash, vec![(core, slot)]);
+            st.normal_queue.push_back(job);
         }
+
+        self.tier1_queue_depth.fetch_add(1, Ordering::Relaxed);
+        self.state.1.notify_one();
     }
 
     fn queue_depth(&self) -> u64 {
@@ -725,6 +1163,19 @@ impl Tier1Dispatcher {
 
     fn deduped(&self) -> u64 {
         self.tier1_deduped.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn overflow_queued(&self) -> u64 {
+        self.tier1_overflow_queued.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Tier1Dispatcher {
+    fn drop(&mut self) {
+        let mut st = lock_or_recover(&self.state.0);
+        st.closed = true;
+        self.state.1.notify_all();
     }
 }
 
@@ -742,56 +1193,54 @@ fn set_tier1_thread_background_qos() {
 fn tier1_worker_count(avail: usize) -> usize {
     (avail / 2).clamp(1, 4)
 }
+
 fn tier1_dispatcher() -> Option<&'static Tier1Dispatcher> {
     TIER1_DISPATCHER
         .get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<Tier1Job>(TIER1_QUEUE_CAP);
-            let shared_rx = Arc::new(Mutex::new(rx));
-            let in_flight: Arc<Mutex<InFlightMap>> =
-                Arc::new(Mutex::new(rustc_hash::FxHashMap::default()));
-            let tier1_queue_depth = Arc::new(AtomicU64::new(0));
+            let dispatcher =
+                Tier1Dispatcher::new_with_capacities(TIER1_QUEUE_CAP, TIER1_HOT_OVERFLOW_CAP);
             let avail = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(2);
             let worker_count = tier1_worker_count(avail);
             let mut spawned_any = false;
             for idx in 0..worker_count {
-                let worker_rx = Arc::clone(&shared_rx);
-                let worker_in_flight = Arc::clone(&in_flight);
-                let worker_queue_depth = Arc::clone(&tier1_queue_depth);
+                let worker_state = Arc::clone(&dispatcher.state);
+                let worker_queue_depth = Arc::clone(&dispatcher.tier1_queue_depth);
                 if std::thread::Builder::new()
                     .name(format!("nanocell-os-jit-tier1-{idx}"))
                     .spawn(move || {
                         set_tier1_thread_background_qos();
-                        run_tier1_worker(worker_rx, worker_in_flight, worker_queue_depth);
+                        run_tier1_worker(worker_state, worker_queue_depth);
                     })
                     .is_ok()
                 {
                     spawned_any = true;
                 }
             }
-            spawned_any.then_some(Tier1Dispatcher {
-                tx,
-                in_flight,
-                tier1_queue_depth,
-                tier1_dropped: AtomicU64::new(0),
-                tier1_deduped: AtomicU64::new(0),
-            })
+            spawned_any.then_some(dispatcher)
         })
         .as_ref()
 }
 
 fn run_tier1_worker(
-    rx: Arc<Mutex<mpsc::Receiver<Tier1Job>>>,
-    in_flight: Arc<Mutex<InFlightMap>>,
+    state: Arc<(Mutex<Tier1QueueState>, Condvar)>,
     tier1_queue_depth: Arc<AtomicU64>,
 ) {
     loop {
         let job = {
-            let guard = lock_or_recover(&rx);
-            match guard.recv() {
-                Ok(job) => job,
-                Err(_) => break,
+            let mut st = lock_or_recover(&state.0);
+            loop {
+                if let Some(job) = st.hot_queue.pop_front() {
+                    break job;
+                }
+                if let Some(job) = st.normal_queue.pop_front() {
+                    break job;
+                }
+                if st.closed {
+                    return;
+                }
+                st = condvar_wait(&state.1, st);
             }
         };
         tier1_queue_depth.fetch_sub(1, Ordering::Relaxed);
@@ -802,7 +1251,7 @@ fn run_tier1_worker(
             has_hw_mmu,
         } = job;
 
-        // Reuse existing Tier-1 module if already upgraded for this engine.
+        // Reuse existing Tier-1/2 module if already upgraded for this engine.
         let cached_t1 = lock_or_recover(global_jit_cache())
             .get(&wasm_hash, &engine)
             .filter(|entry| entry.tier == JitTier::Tier1);
@@ -811,21 +1260,28 @@ fn run_tier1_worker(
             if let Some(builder) = super_jit_builder_for(&engine, has_hw_mmu) {
                 builder.record_fragment_or_block(wasm_hash, &wasm_bytes);
             }
-            Ok((hit.module, hit.import_layout))
+            Ok((hit.module, hit.import_layout, 0u64))
         } else {
             compile_tier1_and_persist(wasm_hash, &wasm_bytes, &engine, has_hw_mmu)
         };
 
         // Remove from `in_flight` AFTER updating `global_jit_cache()` so any foreground thread
         // arriving later observes `Tier1` immediately without re-enqueueing.
-        let waiters = lock_or_recover(&in_flight)
+        let waiters = lock_or_recover(&state.0)
+            .in_flight
             .remove(&wasm_hash)
             .unwrap_or_default();
 
-        if let Ok((tier1_mod, import_layout)) = compiled {
+        if let Ok((tier1_mod, import_layout, compile_us)) = compiled {
             for (weak_core, slot) in waiters {
                 if let Some(core) = weak_core.upgrade() {
-                    core.apply_tier1_upgrade(slot, wasm_hash, &tier1_mod, import_layout);
+                    core.apply_tier1_upgrade_with_us(
+                        slot,
+                        wasm_hash,
+                        &tier1_mod,
+                        import_layout,
+                        compile_us,
+                    );
                 }
             }
         }
@@ -837,13 +1293,22 @@ fn compile_tier1_and_persist(
     wasm_bytes: &[u8],
     engine: &Engine,
     has_hw_mmu: bool,
-) -> Result<(Module, JitImportLayout)> {
+) -> Result<(Module, JitImportLayout, u64)> {
+    let started = Instant::now();
     let normalized = if has_hw_mmu {
         validate_and_normalize_jit_wasm(wasm_bytes)?
     } else {
         Cow::Borrowed(wasm_bytes)
     };
-    let precompiled = engine.precompile_module(&normalized)?;
+    let precompiled = precompile_tier2_hot(engine, &normalized)?;
+    let compile_us = started.elapsed().as_micros() as u64;
+    GLOBAL_DUAL_SPEED_TELEMETRY
+        .tier2_hot_upgrades
+        .fetch_add(1, Ordering::Relaxed);
+    GLOBAL_DUAL_SPEED_TELEMETRY
+        .tier2_total_compile_us
+        .fetch_add(compile_us, Ordering::Relaxed);
+
     let canonical_hash = canonical_codegen_wasm_hash(&normalized);
     let persist_key = canonical_hash.unwrap_or(wasm_hash);
 
@@ -855,7 +1320,7 @@ fn compile_tier1_and_persist(
     {
         file_backed
     } else {
-        // SAFETY: `precompiled` was just produced in-process by `engine.precompile_module`.
+        // SAFETY: `precompiled` was just produced in-process by `precompile_tier2_hot`.
         unsafe { Module::deserialize(engine, &precompiled)? }
     };
     let import_layout = inspect_jit_import_layout(&module)?;
@@ -879,12 +1344,13 @@ fn compile_tier1_and_persist(
     }
 
     if let Some(builder) = super_jit_builder_for(engine, has_hw_mmu) {
-        builder.record_fragment_or_block(wasm_hash, wasm_bytes);
+        builder.record_fragment_or_block(wasm_hash, &normalized);
     }
 
-    Ok((module, import_layout))
+    Ok((module, import_layout, compile_us))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enqueue_tier1_upgrade(
     wasm_hash: [u8; 32],
     wasm_bytes: &[u8],
@@ -892,14 +1358,21 @@ fn enqueue_tier1_upgrade(
     has_hw_mmu: bool,
     slot: u32,
     core: Weak<SharedJitCore>,
+    high_priority: bool,
 ) {
-    // Fast path: if Tier-1 already finished concurrently, apply it directly.
+    // Fast path: if Tier-1/2 already finished concurrently, apply it directly.
     if let Some(hit) = lock_or_recover(global_jit_cache())
         .get(&wasm_hash, engine)
         .filter(|entry| entry.tier == JitTier::Tier1)
     {
         if let Some(live_core) = core.upgrade() {
-            live_core.apply_tier1_upgrade(slot, wasm_hash, &hit.module, hit.import_layout);
+            live_core.apply_tier1_upgrade_with_us(
+                slot,
+                wasm_hash,
+                &hit.module,
+                hit.import_layout,
+                0,
+            );
         }
         return;
     }
@@ -908,7 +1381,15 @@ fn enqueue_tier1_upgrade(
         return;
     };
 
-    dispatcher.enqueue(wasm_hash, wasm_bytes, engine, has_hw_mmu, slot, core);
+    dispatcher.enqueue(
+        wasm_hash,
+        wasm_bytes,
+        engine,
+        has_hw_mmu,
+        slot,
+        core,
+        high_priority,
+    );
 }
 
 enum CompileSource {
@@ -1013,20 +1494,42 @@ fn resolve_or_compile_jit_module(
         }
     };
 
-    // 3. Fast Tier-0 baseline compile (OptLevel::None + single_pass regalloc).
-    let (module, tier) = match compile_tier0(engine, &normalized) {
-        Ok(res) => res,
-        Err(err) => {
-            lock_or_recover(global_jit_cache()).record_failure(wasm_hash);
-            return Err(err);
-        }
-    };
+    // 3. Fast Tier-0 baseline compile (`NANOCELL_OS_DUAL_SPEED_JIT=1`) or direct Tier-2
+    //    optimizing compile (`NANOCELL_OS_DUAL_SPEED_JIT=0` / custom engine fallback).
+    let (module, precompiled_tier2, tier, _compile_us) =
+        match compile_first_tier(engine, &normalized) {
+            Ok(res) => res,
+            Err(err) => {
+                lock_or_recover(global_jit_cache()).record_failure(wasm_hash);
+                return Err(err);
+            }
+        };
     let import_layout = match inspect_jit_import_layout(&module) {
         Ok(layout) => layout,
         Err(err) => {
             lock_or_recover(global_jit_cache()).record_failure(wasm_hash);
             return Err(err);
         }
+    };
+    let module = if tier == JitTier::Tier1 {
+        let precompiled_buf = match precompiled_tier2 {
+            Some(buf) => Some(buf),
+            None => precompile_tier2_hot(engine, &normalized).ok(),
+        };
+        if let Some(ref precompiled) = precompiled_buf {
+            // Persist single-speed / fallback Tier-1/2 compilations directly as file-backed `.cwasm`
+            // and prefer the zero-copy file-backed `Module::deserialize_file` mapping.
+            persist_and_load_file_backed_cwasm(
+                engine,
+                &canonical_hash.unwrap_or(wasm_hash),
+                precompiled,
+            )
+            .unwrap_or(module)
+        } else {
+            module
+        }
+    } else {
+        module
     };
     let image = module.image_range();
     let bytes = (image.end as usize).saturating_sub(image.start as usize);
@@ -1045,23 +1548,13 @@ fn resolve_or_compile_jit_module(
             gcache.insert(ch, entry);
         }
     }
-    if tier == JitTier::Tier1
-        && let Ok(precompiled) = engine.precompile_module(&normalized)
-    {
-        // Persist fallback Tier-1 compilations directly as file-backed `.cwasm`.
-        let _ = persist_and_load_file_backed_cwasm(
-            engine,
-            &canonical_hash.unwrap_or(wasm_hash),
-            &precompiled,
-        );
-    }
     let source = match tier {
         JitTier::Tier0 => CompileSource::Tier0Compiled,
         JitTier::Tier1 => CompileSource::Tier1Fallback,
     };
-    let tier1_wasm = match (tier, normalized) {
-        (JitTier::Tier0, Cow::Owned(v)) => Some(v),
-        _ => None,
+    let tier1_wasm = match normalized {
+        Cow::Owned(v) => Some(v),
+        Cow::Borrowed(_) => None,
     };
     Ok(ResolvedJitModule {
         wasm_hash,
@@ -1270,20 +1763,36 @@ impl JitBudget {
 struct SharedJitCore {
     vcpu_id: u32,
     enabled: bool,
+    dual_speed_enabled: bool,
+    tier2_min_bytes: usize,
     budget: Arc<Mutex<JitBudget>>,
     cross_vcpu_index: Arc<SharedCrossVcpuJitIndex>,
     tracker: TaskJitSyncTracker,
     sync_metrics: SyncMetrics,
+    dual_speed_metrics: DualSpeedTelemetryCounters,
+    hotness: Mutex<Tier0HotnessTracker>,
     inner: Mutex<JitInner>,
 }
 
 impl SharedJitCore {
+    #[cfg(test)]
     fn apply_tier1_upgrade(
         &self,
         slot: u32,
         wasm_hash: [u8; 32],
         tier1_module: &Module,
         import_layout: JitImportLayout,
+    ) -> bool {
+        self.apply_tier1_upgrade_with_us(slot, wasm_hash, tier1_module, import_layout, 0)
+    }
+
+    fn apply_tier1_upgrade_with_us(
+        &self,
+        slot: u32,
+        wasm_hash: [u8; 32],
+        tier1_module: &Module,
+        import_layout: JitImportLayout,
+        compile_us: u64,
     ) -> bool {
         if !self.enabled {
             return false;
@@ -1305,7 +1814,54 @@ impl SharedJitCore {
         entry.tier = JitTier::Tier1;
         entry.epoch = next_ep;
         inner.stats.tier1_upgraded += 1;
+        self.dual_speed_metrics
+            .tier2_hot_upgrades
+            .fetch_add(1, Ordering::Relaxed);
+        self.dual_speed_metrics
+            .tier2_total_compile_us
+            .fetch_add(compile_us, Ordering::Relaxed);
         true
+    }
+
+    /// Evaluate selective Tier-2 hot promotion for a Tier-0 block and enqueue if eligible.
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_promote_tier0_block(
+        self: &Arc<Self>,
+        wasm_hash: [u8; 32],
+        canonical_hash: Option<[u8; 32]>,
+        wasm_bytes: &[u8],
+        engine: &Engine,
+        has_hw_mmu: bool,
+        slot: u32,
+        force_rehit: bool,
+    ) {
+        let hot_key = canonical_hash.unwrap_or(wasm_hash);
+        let hits = {
+            let mut tracker = lock_or_recover(&self.hotness);
+            let h = tracker.record_hit(hot_key);
+            if force_rehit { h.max(2) } else { h }
+        };
+        match classify_tier2_promotion(wasm_bytes, hits, self.tier2_min_bytes) {
+            Tier2PromotionDecision::DeferCold => {
+                self.dual_speed_metrics
+                    .tier2_skipped_cold
+                    .fetch_add(1, Ordering::Relaxed);
+                GLOBAL_DUAL_SPEED_TELEMETRY
+                    .tier2_skipped_cold
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Tier2PromotionDecision::Promote { high_priority } => {
+                enqueue_tier1_upgrade(
+                    wasm_hash,
+                    wasm_bytes,
+                    engine,
+                    has_hw_mmu,
+                    slot,
+                    Arc::downgrade(self),
+                    high_priority,
+                );
+            }
+        }
     }
 }
 
@@ -1410,15 +1966,35 @@ impl SharedJitState {
         enabled: bool,
         budget: Arc<Mutex<JitBudget>>,
     ) -> Self {
+        Self::with_full_config(
+            vcpu_id,
+            enabled,
+            budget,
+            dual_speed_jit_enabled(),
+            tier2_min_bytes_threshold(),
+        )
+    }
+
+    fn with_full_config(
+        vcpu_id: u32,
+        enabled: bool,
+        budget: Arc<Mutex<JitBudget>>,
+        dual_speed_enabled: bool,
+        tier2_min_bytes: usize,
+    ) -> Self {
         let cross_vcpu_index = Arc::clone(&lock_or_recover(&budget).cross_vcpu_index);
         Self {
             core: Arc::new(SharedJitCore {
                 vcpu_id,
                 enabled,
+                dual_speed_enabled,
+                tier2_min_bytes,
                 budget,
                 cross_vcpu_index,
                 tracker: TaskJitSyncTracker::default(),
                 sync_metrics: SyncMetrics::default(),
+                dual_speed_metrics: DualSpeedTelemetryCounters::default(),
+                hotness: Mutex::new(Tier0HotnessTracker::default()),
                 inner: Mutex::new(JitInner {
                     slots: rustc_hash::FxHashMap::default(),
                     live_slots: 0,
@@ -1429,6 +2005,25 @@ impl SharedJitState {
                 }),
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dual_speed_config(
+        enabled: bool,
+        budget: Arc<Mutex<JitBudget>>,
+        dual_speed_enabled: bool,
+        tier2_min_bytes: usize,
+    ) -> Self {
+        Self::with_full_config(0, enabled, budget, dual_speed_enabled, tier2_min_bytes)
+    }
+
+    /// Snapshot per-vCPU Dual-Speed JIT telemetry counters.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn dual_speed_telemetry(&self) -> DualSpeedJitTelemetry {
+        self.core
+            .dual_speed_metrics
+            .snapshot(self.core.dual_speed_enabled, self.core.tier2_min_bytes)
     }
 
     /// Access the VM-wide sharded [`SharedCrossVcpuJitIndex`] shared across all vCPUs.
@@ -1849,7 +2444,8 @@ impl SharedJitState {
         task_jit: &mut TaskJitState,
         slot: u32,
         wasm_hash: &[u8; 32],
-    ) -> Option<Arc<SuperJitPack>> {
+        canonical_hash: Option<&[u8; 32]>,
+    ) -> Option<(Arc<SuperJitPack>, [u8; 32])> {
         let builder = super_jit_builder_for(engine, guest_va.is_some())?;
         let builder_gen = builder.generation();
         if builder_gen == 0 {
@@ -1858,7 +2454,7 @@ impl SharedJitState {
         if task_jit.super_gen != builder_gen
             && let Some(pack) = builder.latest_pack()
             && super_pack_compatible(&pack, engine, guest_va)
-            && pack.contains_hash(wasm_hash)
+            && pack.contains_any_hash(wasm_hash, canonical_hash)
         {
             if let Some(mut old_rt) = task_jit.super_rt.take() {
                 old_rt.clear_all_slots(&mut store);
@@ -1888,6 +2484,8 @@ impl SharedJitState {
             }
         }
 
+        let pack = task_jit.super_pack.as_ref()?.clone();
+        let member_key = pack.matching_member_key(wasm_hash, canonical_hash)?;
         let rt = task_jit.super_rt.as_mut()?;
         let had_orig = task_jit.saved_originals.contains_key(&slot);
         let prev_orig = if !had_orig {
@@ -1895,14 +2493,14 @@ impl SharedJitState {
         } else {
             None
         };
-        match rt.install_member_in_slot(&mut store, &table, slot, wasm_hash) {
+        match rt.install_member_in_slot(&mut store, &table, slot, &member_key) {
             Ok(Some(_)) => {
                 if !had_orig
                     && let Some(orig) = prev_orig
                 {
                     task_jit.saved_originals.insert(slot, orig);
                 }
-                task_jit.super_pack.clone()
+                Some((pack, member_key))
             }
             Ok(None) | Err(_) => {
                 rt.clear_slot(&mut store, slot);
@@ -2518,13 +3116,15 @@ impl SharedJitState {
                             CompileSource::MemoryHit(hit.tier),
                         );
                         if hit.tier == JitTier::Tier0 {
-                            enqueue_tier1_upgrade(
+                            let ch = canonical_codegen_wasm_hash(wasm_bytes);
+                            self.core.maybe_promote_tier0_block(
                                 hit.wasm_hash,
+                                ch,
                                 wasm_bytes,
                                 engine,
                                 guest_va.is_some(),
                                 slot,
-                                Arc::downgrade(&self.core),
+                                true,
                             );
                         }
                         return Ok(());
@@ -2533,18 +3133,27 @@ impl SharedJitState {
             }
 
             let wasm_hash: [u8; 32] = Sha256::digest(wasm_bytes).into();
+            let canonical_hash = canonical_codegen_wasm_hash(wasm_bytes);
 
             // Fast path: O(1) Super-Module lookup/install (zero single-block compile or
             // per-block instantiation; hot internal edges run via direct Wasm `return_call`).
-            if let Some(pack) = self
+            if let Some((pack, member_key)) = self
                 .try_install_from_super_builder_async(
-                    &mut store, engine, memory, guest_va, table, task_jit, slot, &wasm_hash,
+                    &mut store,
+                    engine,
+                    memory,
+                    guest_va,
+                    table,
+                    task_jit,
+                    slot,
+                    &wasm_hash,
+                    canonical_hash.as_ref(),
                 )
                 .await
             {
                 let shared_entry = CrossVcpuCompiledSlot {
-                    wasm_hash,
-                    target: CrossVcpuTarget::Super(Arc::clone(&pack), wasm_hash),
+                    wasm_hash: member_key,
+                    target: CrossVcpuTarget::Super(Arc::clone(&pack), member_key),
                     tier: JitTier::Tier1,
                     native_bytes: 0,
                     compiled_by_vcpu: self.core.vcpu_id,
@@ -2555,17 +3164,24 @@ impl SharedJitState {
                 } else {
                     self.core
                         .cross_vcpu_index
-                        .insert_hash(wasm_hash, shared_entry);
+                        .insert_hash(member_key, shared_entry);
                 }
                 reserved_input_bytes = 0;
                 reserved_slot = false;
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.core
+                    .dual_speed_metrics
+                    .tier3_cwasm_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                GLOBAL_DUAL_SPEED_TELEMETRY
+                    .tier3_cwasm_hits
+                    .fetch_add(1, Ordering::Relaxed);
                 self.record_installed_slot(
                     task_jit,
                     slot,
-                    wasm_hash,
+                    member_key,
                     JitTier::Tier1,
-                    JitSlotTarget::Super(pack, wasm_hash),
+                    JitSlotTarget::Super(pack, member_key),
                     wasm_bytes.len(),
                     0,
                     ms,
@@ -2574,6 +3190,7 @@ impl SharedJitState {
                 return Ok(());
             }
 
+            let compile_t0 = Instant::now();
             let ResolvedJitModule {
                 wasm_hash,
                 module,
@@ -2581,19 +3198,58 @@ impl SharedJitState {
                 charge_native_bytes,
                 source,
                 tier1_wasm,
-            } = resolve_or_compile_jit_module_shared(
-                &self.core.cross_vcpu_index,
-                self.core.vcpu_id,
-                engine,
-                wasm_hash,
-                wasm_bytes,
-            )?;
+            } = with_scoped_dual_speed_mode(self.core.dual_speed_enabled, || {
+                resolve_or_compile_jit_module_shared(
+                    &self.core.cross_vcpu_index,
+                    self.core.vcpu_id,
+                    engine,
+                    wasm_hash,
+                    wasm_bytes,
+                )
+            })?;
+            let compile_us = compile_t0.elapsed().as_micros() as u64;
 
             let tier = match source {
                 CompileSource::MemoryHit(t) => t,
                 CompileSource::DiskHit | CompileSource::Tier1Fallback => JitTier::Tier1,
                 CompileSource::Tier0Compiled => JitTier::Tier0,
             };
+            let is_rehit_tier0 = matches!(source, CompileSource::MemoryHit(JitTier::Tier0));
+            match source {
+                CompileSource::Tier0Compiled => {
+                    self.core
+                        .dual_speed_metrics
+                        .tier0_fast_compiles
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.core
+                        .dual_speed_metrics
+                        .tier0_total_compile_us
+                        .fetch_add(compile_us, Ordering::Relaxed);
+                }
+                CompileSource::Tier1Fallback => {
+                    self.core
+                        .dual_speed_metrics
+                        .single_speed_compiles
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.core
+                        .dual_speed_metrics
+                        .single_speed_total_compile_us
+                        .fetch_add(compile_us, Ordering::Relaxed);
+                    // Feed single-speed optimized blocks into SuperJitBuilder so persistent
+                    // `.super.cwasm` packs still coalesce even when `DUAL_SPEED_JIT=0`.
+                    if let Some(builder) = super_jit_builder_for(engine, guest_va.is_some()) {
+                        let norm_bytes = tier1_wasm.as_deref().unwrap_or(wasm_bytes);
+                        builder.record_fragment_or_block(wasm_hash, norm_bytes);
+                    }
+                }
+                CompileSource::DiskHit => {
+                    self.core
+                        .dual_speed_metrics
+                        .tier3_cwasm_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                CompileSource::MemoryHit(_) => {}
+            }
 
             if let Some(key) = pc_key {
                 self.core.cross_vcpu_index.insert_pc(
@@ -2664,13 +3320,14 @@ impl SharedJitState {
 
             if tier == JitTier::Tier0 {
                 let t1_bytes = tier1_wasm.as_deref().unwrap_or(wasm_bytes);
-                enqueue_tier1_upgrade(
+                self.core.maybe_promote_tier0_block(
                     wasm_hash,
+                    canonical_hash,
                     t1_bytes,
                     engine,
                     guest_va.is_some(),
                     slot,
-                    Arc::downgrade(&self.core),
+                    is_rehit_tier0,
                 );
             }
             Ok(())
