@@ -20,7 +20,9 @@ use wasmtime_wasi::p3::bindings::CommandPre;
 use crate::aot::{AotCache, AotLoadStats};
 use crate::fs_p3::{DEFAULT_MAX_OPEN_HANDLES, DevicePolicyChecker, ProcessDevIo, SharedVfs};
 use crate::net::{NetworkBlockTracker, NetworkPolicy};
-use crate::pipes::{BoundedCapture, BytePipe, DEFAULT_MAX_OUTPUT_BYTES, OutputChunkCallback};
+use crate::pipes::{
+    BoundedCapture, BytePipe, DEFAULT_MAX_OUTPUT_BYTES, OutputChunkCallback, WasiCaptureStream,
+};
 use crate::process::{
     BrushState, BrushStoreParams, add_to_linker as add_process_to_linker, build_brush_store,
     build_effective_bash_script,
@@ -586,8 +588,8 @@ impl NanocellEngine {
             .envs(&env_pairs)
             .initial_cwd("/")
             .stdin(stdin_pipe.clone())
-            .stdout(stdout_cap.clone())
-            .stderr(stderr_cap.clone());
+            .stdout(WasiCaptureStream(stdout_cap.clone()))
+            .stderr(WasiCaptureStream(stderr_cap.clone()));
 
         let devices = opts
             .devices

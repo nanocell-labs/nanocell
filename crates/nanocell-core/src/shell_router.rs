@@ -1,8 +1,9 @@
-//! Shell routing, directive classification, and non-shell inline shebang wrapping shared
-//! by pure-Rust `NanocellSession` and `nanocell-os` backends when coordinating **Core Sandbox**
-//! (`bash`) and **OS Sandbox** (`os`).
+//! L1 (`bash` / Core Sandbox) ↔ L2 (`os` / OS Sandbox) shell routing and directive
+//! classification owned by `nanocell-core`.
 
 use std::borrow::Cow;
+
+pub use nanocell_common::wrap_non_shell_shebang_script;
 
 /// Target shell layer selected by [`select_shell_route`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,14 +197,6 @@ fn is_core_devfs_name(name: &str) -> bool {
 }
 
 /// Standard shell interpreters executed directly without inline shebang wrapping.
-#[inline]
-fn is_shell_interpreter(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh" | "brush" | "nanocell"
-    )
-}
-
 /// Guard nested command substitutions against pathological recursion depth.
 const MAX_SUBST_DEPTH: usize = 16;
 
@@ -1241,87 +1234,6 @@ pub fn select_shell_route_with_devices(
 ///   (i.e. an OS Sandbox backend is enabled and available).
 pub fn select_shell_route(script: &str, posix_os_available: bool) -> ShellRoute {
     select_shell_route_with_devices(script, posix_os_available, &[])
-}
-
-/// Wrap a non-shell inline shebang script (such as `#!/usr/bin/env python3` or
-/// `#!/usr/bin/node`) into a temporary executable POSIX wrapper script so POSIX OS Sandbox
-/// shells (`bash`/`sh`) execute it identically to Core Sandbox.
-///
-/// Returns `None` when `script` has no shebang, uses a Nanocell routing directive (`#!os` /
-/// `#!core`), or already targets a standard shell interpreter.
-pub fn wrap_non_shell_shebang_script(script: &str) -> Option<String> {
-    let rest = script.strip_prefix("#!")?;
-    let first_line = rest
-        .split('\n')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('\r')
-        .trim();
-    if first_line.is_empty() || first_line == "core" || first_line == "os" {
-        return None;
-    }
-    let mut iter = first_line.split_ascii_whitespace();
-    let mut cmd = command_basename(iter.next()?);
-    if cmd == "env" {
-        let mut end_of_opts = false;
-        let mut resolved = None;
-        while let Some(tok) = iter.next() {
-            if !end_of_opts {
-                if tok == "--" {
-                    end_of_opts = true;
-                    continue;
-                }
-                if matches!(tok, "-u" | "-C" | "--unset" | "--chdir") {
-                    let _ = iter.next();
-                    continue;
-                }
-                if tok.starts_with('-') {
-                    continue;
-                }
-            }
-            if is_env_assignment(tok) {
-                continue;
-            }
-            resolved = Some(command_basename(tok));
-            break;
-        }
-        cmd = resolved?;
-    }
-    if cmd.is_empty() || is_shell_interpreter(cmd) {
-        return None;
-    }
-
-    // Strip trailing `\r` from the shebang line so Linux `execve` never sees `python3\r` (`ENOENT`).
-    let normalized_script: Cow<'_, str> = match script.find('\n') {
-        Some(nl_idx) => {
-            if let Some(stripped) = script[..nl_idx].strip_suffix('\r') {
-                Cow::Owned(format!("{stripped}{}", &script[nl_idx..]))
-            } else {
-                Cow::Borrowed(script)
-            }
-        }
-        None => Cow::Borrowed(script.strip_suffix('\r').unwrap_or(script)),
-    };
-
-    let mut delim = "NANOCELL_SHEBANG_EOF".to_string();
-    while normalized_script.contains(&delim) {
-        delim.push_str("_X");
-    }
-    let trailing_nl = if normalized_script.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    Some(format!(
-        "__nc_sb=$(mktemp \"${{TMPDIR:-/tmp}}/nanocell-sb-XXXXXX\" </dev/null 2>/dev/null || mktemp \"$PWD/.nanocell-sb-XXXXXX\" </dev/null) || exit 1\n\
-cat > \"$__nc_sb\" <<'{delim}'\n\
-{normalized_script}{trailing_nl}{delim}\n\
-chmod +x \"$__nc_sb\" </dev/null\n\
-\"$__nc_sb\" \"$@\"\n\
-__nc_rc=$?\n\
-rm -f \"$__nc_sb\" </dev/null\n\
-exit $__nc_rc\n"
-    ))
 }
 
 #[cfg(test)]

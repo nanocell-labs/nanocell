@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use nanocell_engine::SharedVfs;
+use nanocell_common::SharedVfs;
 use nanocell_vfs::{
     FileType, MkdirOptions, VfsDirent, VfsError, VfsErrorCode, VfsResult, VfsStat,
     WriteFileOptions, normalize_path,

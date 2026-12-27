@@ -1,5 +1,5 @@
 use super::*;
-use nanocell_engine::new_shared_vfs;
+use nanocell_common::new_shared_vfs;
 use nanocell_vfs::{FsAccessLevel, FsPolicyRule, MemoryVfs, PolicyVfs, PolicyVfsOptions, Vfs};
 
 #[test]

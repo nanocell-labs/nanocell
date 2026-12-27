@@ -30,7 +30,6 @@ use nanocell_engine::{
 };
 use nanocell_os::{
     OsCommand, OsControlAction, OsControlRequest, OsExecRequest, OsFsPolicy, OsSandboxStatus,
-    ShellRoute, has_explicit_core_directive, select_shell_route,
 };
 use nanocell_vfs::{
     CommitResult, CompiledFsPolicy, DefaultDevicesOptions, DiffEntry, FsAccessLevel, FsPolicyRule,
@@ -48,6 +47,7 @@ use self::os_bridge::{
 
 use crate::audit::{SessionAuditEvent, SessionAuditSink, SharedAuditSink};
 use crate::error::{CoreError, CoreResult};
+use crate::shell_router::{ShellRoute, has_explicit_core_directive, select_shell_route};
 use crate::executor::CoreExecutor;
 use crate::in_process::{
     CancelToken, InProcessVfsOps, ScriptAbortHandle, SharedVfsInProcessAdapter, resolve_vfs_path,

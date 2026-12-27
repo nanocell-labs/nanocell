@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use nanocell_engine::{BoundedCapture, OutputChunkCallback};
+use nanocell_common::{BoundedCapture, OutputChunkCallback};
 use wasmtime::{Result, bail, format_err};
 
 use crate::wasm_os::vsock::{VsockHost, VsockStream, WriteInterruptibleOutcome};

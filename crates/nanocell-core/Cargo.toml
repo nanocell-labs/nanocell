@@ -7,6 +7,7 @@ description = "Pure-Rust Nanocell Core Sandbox orchestrator (QuickJS/Monty in-pr
 
 [dependencies]
 nanocell-vfs.workspace = true
+nanocell-common.workspace = true
 nanocell-engine.workspace = true
 nanocell-os.workspace = true
 rquickjs = { version = "0.15", features = ["array-buffer", "loader"] }

@@ -1,17 +1,16 @@
-//! Pure-Rust **OS Sandbox** backends for Nanocell.
+//! Pure-Rust **L2 OS Sandbox** backends for Nanocell.
 //!
-//! Provides:
+//! Independent of `nanocell-engine` (L1), depending only on `nanocell-vfs` and `nanocell-common`:
 //! - **Native OS Backend** (`native` feature): Linux `bwrap` and macOS `seatbelt`.
 //! - **Wasm-Linux Backend** (`wasm-os` feature): Portable Linux 7.x micro-VM (`unkernel`) running
-//!   directly on Wasmtime 51 with Cranelift guest JIT enabled by default.
-//! - Shared shell routing (`router`), unified cross-platform storage resolution (`paths`), and
-//!   incremental VFS staging (`vfs_sync`).
+//!   directly on Wasmtime 52 with Cranelift guest JIT enabled by default.
+//! - Incremental VFS staging (`vfs_sync`) and backwards-compatible re-exports of shared OS DTOs
+//!   (`config`) and host storage paths (`paths`).
 
 pub mod config;
 #[cfg(feature = "native")]
 pub mod native;
 pub mod paths;
-pub mod router;
 pub mod vfs_sync;
 #[cfg(feature = "wasm-os")]
 pub mod wasm_os;
@@ -29,10 +28,7 @@ pub use paths::{
     expand_tilde, resolve_cache_dir, resolve_data_dir, resolve_os_data_disk_path,
     resolve_os_image_cache_dir,
 };
-pub use router::{
-    ShellRoute, has_explicit_core_directive, has_explicit_os_directive, select_shell_route,
-    select_shell_route_with_devices, wrap_non_shell_shebang_script,
-};
+pub use nanocell_common::wrap_non_shell_shebang_script;
 pub use vfs_sync::{DerivedHostPolicyPaths, VfsStageMirror, derive_host_policy_paths};
 #[cfg(feature = "wasm-os")]
 pub use wasm_os::{

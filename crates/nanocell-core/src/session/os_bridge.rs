@@ -12,8 +12,7 @@ use nanocell_engine::{NetworkPolicy, SharedVfs};
 use nanocell_os::{
     JitStatsSnapshot, NativeOsDriver, NativeOsSandbox, OsCommand, OsControlAction, OsExecOutput,
     OsExecRequest, OsSandboxConfig, OsSandboxStatus, ResolvedOsBackend, WasmOsSandbox,
-    WasmOsSandboxParams, detect_configured_native_driver, has_explicit_os_directive,
-    resolve_os_backend,
+    WasmOsSandboxParams, detect_configured_native_driver, resolve_os_backend,
 };
 use nanocell_vfs::{
     FileType, MountVfs, Vfs, VfsRwLock, is_normalized_subpath_or_equal, normalize_path,
@@ -22,6 +21,7 @@ use nanocell_vfs::{
 use crate::error::{CoreError, CoreResult};
 use crate::mount::MountInfo;
 use crate::quickjs::module::{source_uses_esm_syntax, strip_typescript_oxc};
+use crate::shell_router::has_explicit_os_directive;
 
 /// Standard POSIX `PATH` injected when escalating JS/TS/Python or Core shell commands into
 /// a POSIX OS Sandbox so guest `node` / `python3` / system tools are discoverable.

@@ -5,7 +5,7 @@ pub mod unix;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use nanocell_engine::SharedVfs;
+use nanocell_common::SharedVfs;
 use nanocell_vfs::{FsAccessLevel, normalize_path};
 
 #[cfg(unix)]
@@ -15,7 +15,7 @@ use crate::config::{
     OsResult,
 };
 #[cfg(unix)]
-use crate::router::wrap_non_shell_shebang_script;
+use nanocell_common::wrap_non_shell_shebang_script;
 #[cfg(any(unix, test))]
 use crate::vfs_sync::{join_host_rel, rel_from_prefix};
 use crate::vfs_sync::{

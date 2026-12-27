@@ -43,7 +43,7 @@ wasm-mpk = ["wasm-os", "wasmtime/memory-protection-keys"]
 
 [dependencies]
 nanocell-vfs.workspace = true
-nanocell-engine.workspace = true
+nanocell-common.workspace = true
 serde.workspace = true
 sha2.workspace = true
 tempfile = "3"

@@ -17,7 +17,7 @@ use bytes::Bytes;
 use flate2::read::GzDecoder;
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Empty};
-use nanocell_engine::{
+use nanocell_common::{
     ParsedHttpProxy, build_tls_connector, establish_http_connect_tunnel, parse_http_proxy,
     tls_server_name_from_host,
 };

@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use nanocell_engine::{NetworkPolicy, SharedVfs, new_shared_vfs};
+use nanocell_common::{NetworkPolicy, SharedVfs, new_shared_vfs};
 use nanocell_os::{
     OsCommand, OsExecRequest, OsFsPolicy, OsPersistSetting, P9ProfileSnapshot, WasmOsConfig,
     WasmOsSandbox, WasmOsSandboxParams,

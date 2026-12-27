@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/nanocell-vfs",
+    "crates/nanocell-common",
     "crates/nanocell-engine",
     "crates/nanocell-os",
     "crates/nanocell-core",
@@ -19,6 +20,7 @@ license = "MIT"
 
 [workspace.dependencies]
 nanocell-vfs = { path = "crates/nanocell-vfs" }
+nanocell-common = { path = "crates/nanocell-common" }
 nanocell-engine = { path = "crates/nanocell-engine" }
 nanocell-os = { path = "crates/nanocell-os" }
 nanocell-core = { path = "crates/nanocell-core" }

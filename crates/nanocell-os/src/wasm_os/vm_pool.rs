@@ -40,7 +40,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use nanocell_engine::{NetworkPolicy, new_shared_vfs};
+use nanocell_common::{NetworkPolicy, new_shared_vfs};
 use nanocell_vfs::MemoryVfs;
 use wasmtime::{Engine, Module, Result, SharedMemory, bail, format_err};
 

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use nanocell_engine::{HostCommandHandler, HostCommandRequest};
+use nanocell_common::{HostCommandHandler, HostCommandRequest};
 use wasmtime::{Result, bail};
 
 use crate::wasm_os::kwtty::{KwttyExecOptions, encode_frame, exec_subprocess};

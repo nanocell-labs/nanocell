@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nanocell_engine::SharedVfs;
+use nanocell_common::SharedVfs;
 use nanocell_vfs::{
     FileType, FsAccessLevel, MkdirOptions, RmOptions, VfsChangeOp, VfsRwLock, VfsStat,
     WriteFileOptions, is_normalized_subpath_or_equal, normalize_path, run_transaction,
@@ -2125,7 +2125,7 @@ pub(crate) fn canonicalize_clean(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use nanocell_vfs::{MemoryVfs, Vfs};
-    use nanocell_engine::new_shared_vfs;
+    use nanocell_common::new_shared_vfs;
 
     #[test]
     fn derives_host_policy_paths_correctly() {

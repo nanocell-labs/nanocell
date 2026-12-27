@@ -70,7 +70,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use nanocell_engine::{NetworkBlockTracker, NetworkPolicy, SharedVfs};
+use nanocell_common::{NetworkBlockTracker, NetworkPolicy, SharedVfs};
 use nanocell_vfs::{is_normalized_subpath_or_equal, normalize_path};
 
 use crate::config::{
@@ -78,7 +78,7 @@ use crate::config::{
     WasmOsConfig,
 };
 use crate::paths::{expand_tilde, resolve_os_data_disk_path, resolve_os_image_cache_dir};
-use crate::router::wrap_non_shell_shebang_script;
+use nanocell_common::wrap_non_shell_shebang_script;
 use crate::wasm_os::artifacts::{
     ArtifactRequest, download_lazy_distro_full_fallback, prepare_artifacts,
 };
@@ -515,7 +515,7 @@ impl WasmOsSandbox {
                 disks.push(ro);
             }
             let placeholder_vfs =
-                nanocell_engine::new_shared_vfs(Box::new(nanocell_vfs::MemoryVfs::new()));
+                nanocell_common::new_shared_vfs(Box::new(nanocell_vfs::MemoryVfs::new()));
             let seed_vm = VmInstance::boot(VmBootParams {
                 artifacts: artifacts.clone(),
                 disks,

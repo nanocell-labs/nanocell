@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use nanocell_engine::{NetworkPolicy, SharedVfs, new_shared_vfs};
+use nanocell_common::{NetworkPolicy, SharedVfs, new_shared_vfs};
 use nanocell_os::{
     JitStatsSnapshot, OsCommand, OsExecRequest, OsFsPolicy, OsPersistSetting, P9ProfileSnapshot,
     VfsStageMirror, WasmOsConfig, WasmOsSandbox, WasmOsSandboxParams,

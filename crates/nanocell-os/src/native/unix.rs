@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use nanocell_engine::OutputChunkCallback;
+use nanocell_common::OutputChunkCallback;
 use nanocell_vfs::FsAccessLevel;
 
 #[cfg(unix)]
