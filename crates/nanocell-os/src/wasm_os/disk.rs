@@ -19,7 +19,7 @@ use wasmtime::{Result, bail, format_err};
 use crate::wasm_os::dax_ro;
 use crate::wasm_os::io_ring;
 use crate::wasm_os::sync_util::{
-    fill_random_best_effort, lock_or_recover, read_or_recover, write_or_recover,
+    bytes_to_hex, fill_random_best_effort, lock_or_recover, read_or_recover, write_or_recover,
 };
 
 pub(crate) const F_RO: u32 = 1;
@@ -126,7 +126,7 @@ pub(crate) fn file_read_exact_at(file: &File, dst: &mut [u8], off: u64) -> io::R
     }
 }
 
-fn file_write_all_at(file: &File, src: &[u8], off: u64) -> io::Result<()> {
+pub(crate) fn file_write_all_at(file: &File, src: &[u8], off: u64) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -150,7 +150,7 @@ fn file_write_all_at(file: &File, src: &[u8], off: u64) -> io::Result<()> {
     }
 }
 
-fn erofs_error() -> io::Error {
+pub(crate) fn erofs_error() -> io::Error {
     #[cfg(unix)]
     {
         io::Error::from_raw_os_error(libc::EROFS)
@@ -229,7 +229,7 @@ fn acquire_os_lock_file(
 ) -> std::result::Result<File, LockAcquireError> {
     let mut token_bytes = [0u8; 12];
     fill_random_best_effort(&mut token_bytes);
-    let token: String = token_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let token = bytes_to_hex(&token_bytes);
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1287,7 +1287,7 @@ fn seed_sqlite_connection(conn: &mut Connection, img: &KwsparseImage) -> Result<
     let identity = make_identity(img.size);
     let mut uid_bytes = [0u8; 16];
     fill_random_best_effort(&mut uid_bytes);
-    let uid: String = uid_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let uid = bytes_to_hex(&uid_bytes);
 
     let tx = conn.transaction()?;
     tx.execute_batch("DELETE FROM blocks; DELETE FROM meta;")?;
@@ -1340,7 +1340,7 @@ fn seed_compact_file(disk_path: &Path, template: &[u8]) -> Result<()> {
     }
     let mut suffix = [0u8; 6];
     fill_random_best_effort(&mut suffix);
-    let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = bytes_to_hex(&suffix);
     let mut tmp_os = disk_path.as_os_str().to_os_string();
     tmp_os.push(format!(".tmp-{}-{hex}", std::process::id()));
     let tmp_path = PathBuf::from(tmp_os);

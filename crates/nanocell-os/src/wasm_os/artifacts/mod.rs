@@ -665,11 +665,7 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(bytes_to_hex(&hasher.finalize()))
 }
 
 fn is_loopback_url(url: &url::Url) -> bool {
@@ -1286,11 +1282,7 @@ fn stream_copy_verified_erofs(
         hasher.update(chunk);
         written = next_written;
     }
-    let sha = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let sha = bytes_to_hex(&hasher.finalize());
     let valid_erofs = sb_filled == 4 && sb_magic == EROFS_SUPER_MAGIC_V1;
     Ok((written, sha, valid_erofs))
 }
@@ -1363,74 +1355,48 @@ fn unpack_compressed_erofs_to_cache(
         }
     }
 
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let mut rand = [0u8; 6];
-    fill_random_best_effort(&mut rand);
-    let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
-    let mut tmp_os = dest.as_os_str().to_os_string();
-    tmp_os.push(format!(".unpack-{}-{hex}", std::process::id()));
-    let tmp_path = PathBuf::from(tmp_os);
-
+    let mut tmp = crate::wasm_os::sync_util::create_private_tempfile_for(dest)?;
     let limit = expected_raw_size.unwrap_or(MAX_DISTRO_BYTES).min(MAX_DISTRO_BYTES);
-    let res = (|| -> Result<String> {
-        let mut out = File::create(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = out.set_permissions(fs::Permissions::from_mode(0o600));
+    let (written, got_sha, valid_erofs) = match fmt {
+        CompressedErofsFormat::Gzip => {
+            let mut dec = GzDecoder::new(File::open(src)?);
+            stream_copy_verified_erofs(&mut dec, tmp.as_file_mut(), limit, src)?
         }
-
-        let (written, got_sha, valid_erofs) = match fmt {
-            CompressedErofsFormat::Gzip => {
-                let mut dec = GzDecoder::new(File::open(src)?);
-                stream_copy_verified_erofs(&mut dec, &mut out, limit, src)?
-            }
-            CompressedErofsFormat::Zstd => {
-                let mut dec = zstd::stream::read::Decoder::new(File::open(src)?)
-                    .map_err(|e| format_err!("failed to open zstd stream {}: {e}", src.display()))?;
-                stream_copy_verified_erofs(&mut dec, &mut out, limit, src)?
-            }
-        };
-
-        out.sync_all()?;
-        drop(out);
-
-        if let Some(exp_size) = expected_raw_size
-            && written != exp_size
-        {
-            bail!(
-                "unpacked {} has {written} bytes, expected {exp_size}",
-                src.display()
-            );
+        CompressedErofsFormat::Zstd => {
+            let mut dec = zstd::stream::read::Decoder::new(File::open(src)?)
+                .map_err(|e| format_err!("failed to open zstd stream {}: {e}", src.display()))?;
+            stream_copy_verified_erofs(&mut dec, tmp.as_file_mut(), limit, src)?
         }
-        if !valid_erofs {
-            bail!(
-                "unpacked {} is not a valid EROFS image (missing superblock magic at offset {EROFS_SUPER_OFFSET})",
-                src.display()
-            );
-        }
-        if let Some(exp_sha) = expected_raw_sha256
-            && !got_sha.eq_ignore_ascii_case(exp_sha)
-        {
-            bail!(
-                "unpacked {} SHA-256 mismatch (got {got_sha}, expected {exp_sha})",
-                src.display()
-            );
-        }
+    };
+    tmp.as_file_mut().sync_all()?;
 
-        fs::rename(&tmp_path, dest)?;
-        write_verified_sha256(ver_dir, dest, &got_sha);
-        Ok(got_sha)
-    })();
-
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+    if let Some(exp_size) = expected_raw_size
+        && written != exp_size
+    {
+        bail!(
+            "unpacked {} has {written} bytes, expected {exp_size}",
+            src.display()
+        );
     }
-    res
+    if !valid_erofs {
+        bail!(
+            "unpacked {} is not a valid EROFS image (missing superblock magic at offset {EROFS_SUPER_OFFSET})",
+            src.display()
+        );
+    }
+    if let Some(exp_sha) = expected_raw_sha256
+        && !got_sha.eq_ignore_ascii_case(exp_sha)
+    {
+        bail!(
+            "unpacked {} SHA-256 mismatch (got {got_sha}, expected {exp_sha})",
+            src.display()
+        );
+    }
+
+    tmp.persist(dest)
+        .map_err(|e| format_err!("persist {}: {}", dest.display(), e.error))?;
+    write_verified_sha256(ver_dir, dest, &got_sha);
+    Ok(got_sha)
 }
 
 fn materialize_direct_distro_path(ver_dir: &Path, path: &Path) -> Result<(PathBuf, Option<String>)> {
@@ -1570,13 +1536,7 @@ fn try_download_raw_named_distro(
             CompressedErofsFormat::Zstd
         };
         if can_decompress_format(fmt) {
-            let mut rand = [0u8; 6];
-            fill_random_best_effort(&mut rand);
-            let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
-            let wire_tmp = ver_dir.join(format!(
-                ".{zst_file}.wire-{}-{hex}",
-                std::process::id()
-            ));
+            let wire_tmp = make_private_temp_path(&ver_dir.join(zst_file), "wire");
             let url = format!("{base}{zst_file}");
             let dl_ok = rt
                 .block_on(download_file_verified(

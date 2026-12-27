@@ -408,16 +408,15 @@ pub(crate) fn open_private_read_file(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
-/// Atomically persist `bytes` to `path` via a `0o600` sibling `tempfile::NamedTempFile` + rename.
-/// Set `sync_data = true` when durability across crashes is required.
-pub(crate) fn write_atomic_private(
-    path: &Path,
-    bytes: &[u8],
-    sync_data: bool,
-) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+/// Create a `0o600` (on Unix) sibling temporary file in `dest`'s parent directory,
+/// ensuring parent directories exist.
+pub(crate) fn create_private_tempfile_for(dest: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::Builder::new()
+    let tmp = tempfile::Builder::new()
         .prefix(".nc-tmp-")
         .tempfile_in(parent)?;
     #[cfg(unix)]
@@ -427,12 +426,84 @@ pub(crate) fn write_atomic_private(
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o600));
     }
+    Ok(tmp)
+}
+
+/// Atomically publish an immutable content-addressed temp file to `dest`.
+///
+/// On Windows, renaming over an existing mapped/open read-only file returns `PermissionDenied`
+/// or `AlreadyExists`; when `existing_ok(dest)` returns `true`, the temp file is cleaned up
+/// and publication succeeds. On Unix, also best-effort `sync_all()`s the parent directory when
+/// `sync_parent_dir` is true.
+pub(crate) fn persist_immutable_if(
+    tmp: tempfile::NamedTempFile,
+    dest: &Path,
+    sync_parent_dir: bool,
+    existing_ok: impl FnOnce(&Path) -> bool,
+) -> std::io::Result<()> {
+    match tmp.persist(dest) {
+        Ok(_) => {
+            #[cfg(unix)]
+            if sync_parent_dir {
+                let parent = dest
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                if let Ok(dir) = File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = sync_parent_dir;
+            Ok(())
+        }
+        Err(e) => {
+            if matches!(
+                e.error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && existing_ok(dest)
+            {
+                Ok(())
+            } else {
+                Err(e.error)
+            }
+        }
+    }
+}
+
+/// Atomically persist `bytes` to `path` via a `0o600` sibling `tempfile::NamedTempFile` + rename.
+/// Set `sync_data = true` when durability across crashes is required.
+pub(crate) fn write_atomic_private(
+    path: &Path,
+    bytes: &[u8],
+    sync_data: bool,
+) -> std::io::Result<()> {
+    let mut tmp = create_private_tempfile_for(path)?;
     tmp.write_all(bytes)?;
     tmp.flush()?;
     if sync_data {
         let _ = tmp.as_file().sync_data();
     }
     tmp.persist(path).map(|_| ()).map_err(|e| e.error)
+}
+
+/// Like [`write_atomic_private`], but safe for concurrent publication of immutable
+/// content-addressed artifacts (e.g. `.cwasm`) on Windows where replacing an already-mapped
+/// file returns `PermissionDenied`/`AlreadyExists`.
+pub(crate) fn write_atomic_immutable_private(
+    path: &Path,
+    bytes: &[u8],
+    sync_data: bool,
+) -> std::io::Result<()> {
+    let mut tmp = create_private_tempfile_for(path)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    if sync_data {
+        let _ = tmp.as_file().sync_data();
+    }
+    persist_immutable_if(tmp, path, false, |p| {
+        verify_private_regular_file(p).unwrap_or(false)
+    })
 }
 
 /// Encode `bytes` as lowercase hex.

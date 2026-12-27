@@ -1,7 +1,9 @@
 use super::*;
 use std::io::Read;
 
-use crate::wasm_os::sync_util::{bytes_to_hex, open_private_read_file, write_atomic_private};
+use crate::wasm_os::sync_util::{
+    bytes_to_hex, open_private_read_file, write_atomic_immutable_private,
+};
 
 // ---------------------------------------------------------------------------
 // Persistent File-Backed `.cwasm` Disk JIT Cache
@@ -762,11 +764,7 @@ pub(super) fn write_private_cwasm_atomic(path: &Path, precompiled: &[u8]) -> std
     if open_private_read_file(path).is_ok() {
         return Ok(());
     }
-    match write_atomic_private(path, precompiled, false) {
-        Ok(()) => Ok(()),
-        Err(_) if open_private_read_file(path).is_ok() => Ok(()),
-        Err(e) => Err(e),
-    }
+    write_atomic_immutable_private(path, precompiled, false)
 }
 
 /// Prefer loading a precompiled JIT module from a file-backed `.cwasm` via
