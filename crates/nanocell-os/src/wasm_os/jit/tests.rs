@@ -1426,7 +1426,7 @@ fn jit_compiles_and_syncs_guest_va_mem1_modules_across_multiple_task_stores() {
     let mem0_bytes = 256 * 1024usize;
     let memory =
         SharedMemory::new(&engine, wasmtime::MemoryType::shared(4, 4).unwrap()).unwrap();
-    let backing = Mem0Backing::attach(&memory, mem0_bytes).unwrap();
+    let backing = Mem0Backing::attach_for_test(&memory, mem0_bytes).unwrap();
     let aperture = HwMmuAperture::new(&engine, backing).unwrap();
     let gran = u64::from(aperture.granularity());
 
@@ -1849,7 +1849,7 @@ fn super_jit_supports_hw_mmu_guest_va_blocks_cleanly() {
     let mem0_bytes = 256 * 1024usize;
     let memory =
         SharedMemory::new(&engine, wasmtime::MemoryType::shared(4, 4).unwrap()).unwrap();
-    let backing = Mem0Backing::attach(&memory, mem0_bytes).unwrap();
+    let backing = Mem0Backing::attach_for_test(&memory, mem0_bytes).unwrap();
     let aperture = HwMmuAperture::new(&engine, backing).unwrap();
     let gran = u64::from(aperture.granularity());
     let va: u64 = 0x0040_0000;
@@ -3508,4 +3508,152 @@ fn global_jit_cache_enforces_tiny256_tight512_lru_budget_and_file_backed_deseria
             .unwrap(),
         salt
     );
+}
+
+#[test]
+fn tier1_queue_cap_worker_scaling_and_lookup_pc_tier0_retry() {
+    assert_eq!(TIER1_QUEUE_CAP, 2048);
+    assert_eq!(TIER1_QUEUE_CAP, MAX_GLOBAL_JIT_CACHE_ENTRIES);
+    assert_eq!(TIER1_QUEUE_CAP, MAX_DISK_JIT_CACHE_ENTRIES);
+
+    assert_eq!(tier1_worker_count(1), 1);
+    assert_eq!(tier1_worker_count(2), 1);
+    assert_eq!(tier1_worker_count(3), 1);
+    assert_eq!(tier1_worker_count(4), 2);
+    assert_eq!(tier1_worker_count(6), 3);
+    assert_eq!(tier1_worker_count(8), 4);
+    assert_eq!(tier1_worker_count(16), 4);
+
+    let (engine, memory) = new_shared_test_jit_env();
+
+    // 1. Sync `compile_for_pc`: seed a Tier-0 `CrossVcpuTarget::Single` entry into `by_pc`
+    //    without enqueueing Tier-1 (simulating an earlier dropped Tier-1 queue job), then verify
+    //    `lookup_pc` hit retries `enqueue_tier1_upgrade` and promotes both slot & index to Tier-1.
+    let budget_sync = Arc::new(Mutex::new(JitBudget::default()));
+    let shared_sync = SharedJitState::with_budget(true, Arc::clone(&budget_sync));
+    let (mut store_sync, mut task_sync) = new_task_store_with_table(&engine, &budget_sync);
+
+    let ret_sync = ((std::process::id() as i32).wrapping_mul(97)) ^ 0x5151_2424;
+    let wasm_sync = build_const_jit_wasm(ret_sync, false);
+    let hash_sync: [u8; 32] = Sha256::digest(&wasm_sync).into();
+    let (t0_mod_sync, t0_tier_sync) = compile_tier0(&engine, &wasm_sync).unwrap();
+    assert_eq!(t0_tier_sync, JitTier::Tier0);
+    let layout_sync = inspect_jit_import_layout(&t0_mod_sync).unwrap();
+    let pc_sync = 0x0040_1000u64;
+    let epoch_sync = 7u64;
+    shared_sync.cross_vcpu_index().insert_pc(
+        GuestCodeKey {
+            guest_pc: pc_sync,
+            code_epoch: epoch_sync,
+        },
+        CrossVcpuCompiledSlot {
+            wasm_hash: hash_sync,
+            target: CrossVcpuTarget::Single(t0_mod_sync, layout_sync),
+            tier: JitTier::Tier0,
+            native_bytes: 0,
+            compiled_by_vcpu: 0,
+            code_epoch: epoch_sync,
+        },
+    );
+
+    assert_eq!(
+        shared_sync.compile_for_pc(
+            &mut store_sync,
+            &engine,
+            &memory,
+            None,
+            &mut task_sync,
+            pc_sync,
+            epoch_sync,
+            &wasm_sync,
+            1,
+            0,
+        ),
+        0
+    );
+    assert_eq!(
+        shared_sync.cross_vcpu_stats().duplicate_compiles_avoided,
+        1,
+        "compile_for_pc must hit the cross-vCPU lookup_pc fast path"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shared_sync.snapshot().tier1_upgraded == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        shared_sync.snapshot().tier1_upgraded,
+        1,
+        "lookup_pc Tier-0 hit in compile_inner_sync must re-enqueue Tier-1 upgrade"
+    );
+    let promoted_sync = shared_sync
+        .cross_vcpu_index()
+        .lookup_pc(pc_sync, epoch_sync, &engine)
+        .expect("by_pc entry must remain present");
+    assert_eq!(promoted_sync.tier, JitTier::Tier1);
+
+    // 2. Async `compile_for_pc_async`: identical Tier-0 retry guarantee inside async fibers.
+    let budget_async = Arc::new(Mutex::new(JitBudget::default()));
+    let shared_async = SharedJitState::with_budget(true, Arc::clone(&budget_async));
+    let (mut store_async, mut task_async) = new_task_store_with_table(&engine, &budget_async);
+
+    let ret_async = ((std::process::id() as i32).wrapping_mul(101)) ^ 0x6262_3535;
+    let wasm_async = build_const_jit_wasm(ret_async, false);
+    let hash_async: [u8; 32] = Sha256::digest(&wasm_async).into();
+    let (t0_mod_async, t0_tier_async) = compile_tier0(&engine, &wasm_async).unwrap();
+    assert_eq!(t0_tier_async, JitTier::Tier0);
+    let layout_async = inspect_jit_import_layout(&t0_mod_async).unwrap();
+    let pc_async = 0x0040_2000u64;
+    let epoch_async = 9u64;
+    shared_async.cross_vcpu_index().insert_pc(
+        GuestCodeKey {
+            guest_pc: pc_async,
+            code_epoch: epoch_async,
+        },
+        CrossVcpuCompiledSlot {
+            wasm_hash: hash_async,
+            target: CrossVcpuTarget::Single(t0_mod_async, layout_async),
+            tier: JitTier::Tier0,
+            native_bytes: 0,
+            compiled_by_vcpu: 0,
+            code_epoch: epoch_async,
+        },
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let rc_async = rt.block_on(shared_async.compile_for_pc_async(
+        &mut store_async,
+        &engine,
+        &memory,
+        None,
+        &mut task_async,
+        pc_async,
+        epoch_async,
+        &wasm_async,
+        2,
+        0,
+    ));
+    assert_eq!(rc_async, 0);
+    assert_eq!(
+        shared_async.cross_vcpu_stats().duplicate_compiles_avoided,
+        1,
+        "compile_for_pc_async must hit the cross-vCPU lookup_pc fast path"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shared_async.snapshot().tier1_upgraded == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        shared_async.snapshot().tier1_upgraded,
+        1,
+        "lookup_pc Tier-0 hit in compile_inner_async must re-enqueue Tier-1 upgrade"
+    );
+    let promoted_async = shared_async
+        .cross_vcpu_index()
+        .lookup_pc(pc_async, epoch_async, &engine)
+        .expect("by_pc entry must remain present");
+    assert_eq!(promoted_async.tier, JitTier::Tier1);
 }
