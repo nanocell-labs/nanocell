@@ -21,6 +21,7 @@ wasm-os = [
     "dep:rayon",
     "dep:ring",
     "dep:rusqlite",
+    "dep:rustc-hash",
     "dep:serde_json",
     "dep:smallvec",
     "dep:tokio",
@@ -63,6 +64,7 @@ lz4_flex = { version = "0.11", default-features = false, features = ["std", "fra
 rayon = { version = "1", optional = true }
 ring = { version = "0.17", optional = true }
 rusqlite = { workspace = true, optional = true }
+rustc-hash = { version = "2", optional = true }
 serde_json = { workspace = true, optional = true }
 smallvec = { version = "1", optional = true }
 tokio = { workspace = true, optional = true }

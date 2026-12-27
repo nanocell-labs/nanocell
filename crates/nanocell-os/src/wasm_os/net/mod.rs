@@ -6,7 +6,7 @@
 //! blocking, optional HTTP `CONNECT` proxy tunneling, and per-exec [`NetworkBlockTracker`]
 //! telemetry).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -323,8 +323,8 @@ struct NetInner {
     rx_queue: FrameQueue,
     rx_irq_in_flight: bool,
     frame_pool: Vec<Vec<u8>>,
-    tcp: HashMap<TcpKey, Arc<Mutex<TcpConn>>>,
-    dns_tasks: HashMap<u64, AbortHandle>,
+    tcp: rustc_hash::FxHashMap<TcpKey, Arc<Mutex<TcpConn>>>,
+    dns_tasks: rustc_hash::FxHashMap<u64, AbortHandle>,
     next_dns_task_id: u64,
     dns_cache: VecDeque<DnsCacheEntry>,
     closed: bool,
@@ -503,8 +503,8 @@ impl SlirpNetStack {
                     rx_queue: FrameQueue::default(),
                     rx_irq_in_flight: false,
                     frame_pool: Vec::with_capacity(FRAME_POOL_MAX),
-                    tcp: HashMap::new(),
-                    dns_tasks: HashMap::new(),
+                    tcp: rustc_hash::FxHashMap::default(),
+                    dns_tasks: rustc_hash::FxHashMap::default(),
                     next_dns_task_id: 1,
                     dns_cache: VecDeque::new(),
                     closed: false,

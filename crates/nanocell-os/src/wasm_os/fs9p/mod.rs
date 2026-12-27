@@ -399,7 +399,7 @@ pub(crate) struct VfsP9Server {
     guest_mounts: Mutex<HashMap<String, String>>,
     next_id: Mutex<u64>,
     next_conn_id: AtomicU64,
-    locks: Arc<Mutex<HashMap<u64, Vec<ByteRangeLock>>>>,
+    locks: Arc<Mutex<rustc_hash::FxHashMap<u64, Vec<ByteRangeLock>>>>,
     unattached_conns: Arc<Workers>,
     profile: P9ProfileCounters,
 }
@@ -413,7 +413,7 @@ impl VfsP9Server {
             guest_mounts: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
             next_conn_id: AtomicU64::new(1),
-            locks: Arc::new(Mutex::new(HashMap::new())),
+            locks: Arc::new(Mutex::new(rustc_hash::FxHashMap::default())),
             unattached_conns: Arc::default(),
             profile: P9ProfileCounters::default(),
         });
@@ -467,7 +467,7 @@ impl VfsP9Server {
         let mut token = [0u8; 16];
         fill_random_strict(&mut token)
             .map_err(|e| wasmtime::format_err!("9P export token CSPRNG failed: {e}"))?;
-        let hex: String = token.iter().map(|b| format!("{b:02x}")).collect();
+        let hex = crate::wasm_os::sync_util::bytes_to_hex(&token);
         let id = {
             let mut next = lock_or_recover(&self.next_id);
             let cur = *next;
@@ -586,7 +586,6 @@ impl VfsP9Server {
             session,
             rx_buf: Vec::new(),
             rx_consumed: 0,
-            writer: Writer::new(4096),
         }))
     }
 }
@@ -599,10 +598,17 @@ struct P9InlineHandler {
     session: P9ConnSession,
     rx_buf: Vec<u8>,
     rx_consumed: usize,
-    writer: Writer,
 }
 
 impl P9InlineHandler {
+    #[inline]
+    fn append_rlerror(out_reply: &mut Vec<u8>, tag: u16, errno: u32) {
+        let mut w = Writer::append_to(std::mem::take(out_reply));
+        w.u32(errno);
+        w.finish_in_place(RLERROR, tag);
+        *out_reply = w.into_inner();
+    }
+
     fn dispatch_frame(&mut self, frame: &[u8], out_reply: &mut Vec<u8>) -> InlineAction {
         let attached = self.session.export.is_some();
         if !attached {
@@ -619,55 +625,35 @@ impl P9InlineHandler {
         let prof = self.server.profile.enabled.load(Ordering::Relaxed);
         let t_handle = prof.then(Instant::now);
 
-        if mtype == TREAD {
-            // Zero-copy TREAD fast path: read VFS payload directly into `out_reply`
-            // (eliminating the `self.read_buf -> out_reply` 512 KiB memcpy).
-            let read_res = self
-                .session
-                .handle_read_into(&frame[HDR_LEN..], tag, out_reply);
+        if mtype == TREAD || mtype == TREAD_SMALL {
+            // Zero-copy TREAD / TREAD_SMALL fast path: read VFS payload directly into `out_reply`.
+            let read_res = if mtype == TREAD {
+                self.session
+                    .handle_read_into(&frame[HDR_LEN..], tag, out_reply)
+            } else {
+                self.session
+                    .handle_read_small_into(&frame[HDR_LEN..], tag, out_reply)
+            };
             let handle_ns = t_handle.map_or(0, |t| t.elapsed().as_nanos() as u64);
             let io_bytes = read_res.as_ref().copied().unwrap_or(0) as u64;
             let t_write = prof.then(Instant::now);
             if let Err(errno) = read_res {
-                self.writer.reset();
-                self.writer.u32(errno);
-                let reply = self.writer.finish_in_place(RLERROR, tag);
-                out_reply.extend_from_slice(reply);
+                Self::append_rlerror(out_reply, tag, errno);
             }
             if prof {
                 let write_ns = t_write.map_or(0, |t| t.elapsed().as_nanos() as u64);
                 self.server
                     .profile
-                    .record(TREAD, handle_ns, write_ns, io_bytes);
-            }
-        } else if mtype == TREAD_SMALL {
-            // Zero-copy TREAD_SMALL fast path: single shared VFS read guard across path
-            // validation + lstat + read directly into `out_reply` (0 fid mutations, 0 extra copy).
-            let read_res = self
-                .session
-                .handle_read_small_into(&frame[HDR_LEN..], tag, out_reply);
-            let handle_ns = t_handle.map_or(0, |t| t.elapsed().as_nanos() as u64);
-            let io_bytes = read_res.as_ref().copied().unwrap_or(0) as u64;
-            let t_write = prof.then(Instant::now);
-            if let Err(errno) = read_res {
-                self.writer.reset();
-                self.writer.u32(errno);
-                let reply = self.writer.finish_in_place(RLERROR, tag);
-                out_reply.extend_from_slice(reply);
-            }
-            if prof {
-                let write_ns = t_write.map_or(0, |t| t.elapsed().as_nanos() as u64);
-                self.server
-                    .profile
-                    .record(TREAD_SMALL, handle_ns, write_ns, io_bytes);
+                    .record(mtype, handle_ns, write_ns, io_bytes);
             }
         } else {
-            let res = self.session.handle(
-                &self.server.exports,
-                mtype,
-                &frame[HDR_LEN..],
-                &mut self.writer,
-            );
+            // Zero-copy reply path for all remaining 9P RPCs (TWALK, TGETATTR, TREADDIR,
+            // TREADDIRPLUS, TWRITE, TWRITE_SMALL, TCLUNK_BATCH, etc.): serialize directly into
+            // `out_reply` (`vsock`'s `reply_scratch`) with zero intermediate memcpy.
+            let mut w = Writer::append_to(std::mem::take(out_reply));
+            let res = self
+                .session
+                .handle(&self.server.exports, mtype, &frame[HDR_LEN..], &mut w);
             if mtype == TVERSION && res.is_ok() {
                 self.server
                     .profile
@@ -675,51 +661,35 @@ impl P9InlineHandler {
                     .store(self.session.msize, Ordering::Relaxed);
             }
             let handle_ns = t_handle.map_or(0, |t| t.elapsed().as_nanos() as u64);
-            let io_bytes = if matches!(mtype, TWRITE | TWRITE_SMALL)
-                && res.is_ok()
-                && self.writer.buf.len() >= HDR_LEN + 4
-            {
-                u32::from_le_bytes([
-                    self.writer.buf[HDR_LEN],
-                    self.writer.buf[HDR_LEN + 1],
-                    self.writer.buf[HDR_LEN + 2],
-                    self.writer.buf[HDR_LEN + 3],
-                ]) as u64
-            } else if mtype == TCLUNK_BATCH
-                && res.is_ok()
-                && self.writer.buf.len() >= HDR_LEN + 2
-            {
-                u16::from_le_bytes([self.writer.buf[HDR_LEN], self.writer.buf[HDR_LEN + 1]]) as u64
-            } else if mtype == TCOPY_FILE_RANGE
-                && res.is_ok()
-                && self.writer.buf.len() >= HDR_LEN + 8
-            {
-                u64::from_le_bytes([
-                    self.writer.buf[HDR_LEN],
-                    self.writer.buf[HDR_LEN + 1],
-                    self.writer.buf[HDR_LEN + 2],
-                    self.writer.buf[HDR_LEN + 3],
-                    self.writer.buf[HDR_LEN + 4],
-                    self.writer.buf[HDR_LEN + 5],
-                    self.writer.buf[HDR_LEN + 6],
-                    self.writer.buf[HDR_LEN + 7],
-                ])
+            let io_bytes = if res.is_ok() {
+                let p = w.payload();
+                if matches!(mtype, TWRITE | TWRITE_SMALL) && p.len() >= 4 {
+                    u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as u64
+                } else if mtype == TCLUNK_BATCH && p.len() >= 2 {
+                    u16::from_le_bytes([p[0], p[1]]) as u64
+                } else if mtype == TCOPY_FILE_RANGE && p.len() >= 8 {
+                    u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]])
+                } else {
+                    0
+                }
             } else {
                 0
             };
-            let reply = match res {
-                Ok(()) => self.writer.finish_in_place(mtype + 1, tag),
-                Err(errno) => {
-                    self.writer.reset();
-                    self.writer.u32(errno);
-                    self.writer.finish_in_place(RLERROR, tag)
+            let t_write = prof.then(Instant::now);
+            match res {
+                Ok(()) => {
+                    w.finish_in_place(mtype + 1, tag);
                 }
-            };
+                Err(errno) => {
+                    w.reset();
+                    w.u32(errno);
+                    w.finish_in_place(RLERROR, tag);
+                }
+            }
+            *out_reply = w.into_inner();
             if self.session.export.is_some() {
                 drop(self.unattached_permit.take());
             }
-            let t_write = prof.then(Instant::now);
-            out_reply.extend_from_slice(reply);
             if prof {
                 let write_ns = t_write.map_or(0, |t| t.elapsed().as_nanos() as u64);
                 self.server
@@ -881,7 +851,7 @@ const FLAT_FID_SLOTS: usize = 4096;
 /// v9fs fids `0..4096` (zero SipHash on every 9P RPC) with `HashMap` fallback for larger fids.
 struct FidTable {
     flat: Vec<Option<FidState>>,
-    overflow: HashMap<u32, FidState>,
+    overflow: rustc_hash::FxHashMap<u32, FidState>,
     count: usize,
 }
 
@@ -889,7 +859,7 @@ impl FidTable {
     fn new() -> Self {
         Self {
             flat: Vec::with_capacity(64),
-            overflow: HashMap::new(),
+            overflow: rustc_hash::FxHashMap::default(),
             count: 0,
         }
     }
@@ -1001,7 +971,7 @@ struct P9ConnSession {
     cached_vfs: SharedVfs,
     vfs_epoch: Arc<AtomicU64>,
     seen_vfs_epoch: u64,
-    locks: Arc<Mutex<HashMap<u64, Vec<ByteRangeLock>>>>,
+    locks: Arc<Mutex<rustc_hash::FxHashMap<u64, Vec<ByteRangeLock>>>>,
     locked_fids: HashSet<u32>,
     msize: u32,
     export: Option<Arc<VfsExportSpec>>,
@@ -1218,7 +1188,7 @@ impl P9ConnSession {
         conn_id: u64,
         active_vfs: Arc<RwLock<SharedVfs>>,
         vfs_epoch: Arc<AtomicU64>,
-        locks: Arc<Mutex<HashMap<u64, Vec<ByteRangeLock>>>>,
+        locks: Arc<Mutex<rustc_hash::FxHashMap<u64, Vec<ByteRangeLock>>>>,
     ) -> Self {
         // Load `vfs_epoch` before cloning `active_vfs` so any concurrent `set_active_vfs`
         // causes the next `sync_vfs_epoch()` to refresh rather than observe a stale view.
@@ -1705,14 +1675,6 @@ impl P9ConnSession {
         Ok(n)
     }
 
-    /// 1-RTT stateless compound small-file write (`P9_TWRITE_SMALL = 84` -> `P9_RWRITE_SMALL = 85`).
-    ///
-    /// Request:  `dfid[4] nwname[2] nwname*(wname[s]) flags[4] mode[4] count[4] data[count]`
-    /// Response: `written[4] total_size[8] mode[4] mtime_sec[8] mtime_nsec[8] qid[13]`
-    ///
-    /// Resolves `nwname` components relative to `dfid`, validates intermediates with `lstat`
-    /// (never following symlinks -> `ELOOP`), enforces `PolicyVfs` write permission strictly
-    /// (even for 0-byte writes), creates/truncates/writes/appends + stats under a single VFS
     fn write_existing_vfs_file(
         g: &mut dyn nanocell_vfs::Vfs,
         path: &str,
@@ -1746,6 +1708,14 @@ impl P9ConnSession {
         }
     }
 
+    /// 1-RTT stateless compound small-file write (`P9_TWRITE_SMALL = 84` -> `P9_RWRITE_SMALL = 85`).
+    ///
+    /// Request:  `dfid[4] nwname[2] nwname*(wname[s]) flags[4] mode[4] count[4] data[count]`
+    /// Response: `written[4] total_size[8] mode[4] mtime_sec[8] mtime_nsec[8] qid[13]`
+    ///
+    /// Resolves `nwname` components relative to `dfid`, validates intermediates with `lstat`
+    /// (never following symlinks -> `ELOOP`), enforces `PolicyVfs` write permission strictly
+    /// (even for 0-byte writes), creates/truncates/writes/appends + stats under a single VFS
     /// lock with **0 fid table mutations** and **0 clunks**, and atomically invalidates parent
     /// directory and attribute caches.
     fn handle_write_small(

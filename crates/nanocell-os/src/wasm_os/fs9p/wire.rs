@@ -339,22 +339,37 @@ impl<'a> Reader<'a> {
 
 pub(super) struct Writer {
     pub(super) buf: Vec<u8>,
+    pub(super) base: usize,
 }
 
 impl Writer {
+    #[cfg(test)]
     pub(super) fn new(cap: usize) -> Self {
         let mut buf = Vec::with_capacity(cap.max(HDR_LEN));
         buf.resize(HDR_LEN, 0);
-        Self { buf }
+        Self { buf, base: 0 }
+    }
+
+    /// Borrow an existing output buffer (e.g. `vsock`'s `reply_scratch` with its 44-byte
+    /// header prefix already reserved) so 9P replies serialize directly in-place with zero
+    /// intermediate copies.
+    pub(super) fn append_to(mut buf: Vec<u8>) -> Self {
+        let base = buf.len();
+        buf.resize(base + HDR_LEN, 0);
+        Self { buf, base }
+    }
+
+    pub(super) fn into_inner(self) -> Vec<u8> {
+        self.buf
     }
 
     pub(super) fn reset(&mut self) {
         const MAX_RETAINED_CAP: usize = DEFAULT_MSIZE as usize + 64;
-        self.buf.clear();
-        if self.buf.capacity() > MAX_RETAINED_CAP {
+        self.buf.truncate(self.base);
+        if self.base == 0 && self.buf.capacity() > MAX_RETAINED_CAP {
             self.buf.shrink_to(MAX_RETAINED_CAP);
         }
-        self.buf.resize(HDR_LEN, 0);
+        self.buf.resize(self.base + HDR_LEN, 0);
     }
 
     pub(super) fn u8(&mut self, v: u8) {
@@ -406,11 +421,17 @@ impl Writer {
     }
 
     pub(super) fn finish_in_place(&mut self, mtype: u8, tag: u16) -> &[u8] {
-        let len = self.buf.len() as u32;
-        self.buf[0..4].copy_from_slice(&len.to_le_bytes());
-        self.buf[4] = mtype;
-        self.buf[5..7].copy_from_slice(&tag.to_le_bytes());
-        &self.buf
+        let b = self.base;
+        let len = (self.buf.len() - b) as u32;
+        self.buf[b..b + 4].copy_from_slice(&len.to_le_bytes());
+        self.buf[b + 4] = mtype;
+        self.buf[b + 5..b + 7].copy_from_slice(&tag.to_le_bytes());
+        &self.buf[b..]
+    }
+
+    #[inline]
+    pub(super) fn payload(&self) -> &[u8] {
+        &self.buf[self.base + HDR_LEN..]
     }
 }
 

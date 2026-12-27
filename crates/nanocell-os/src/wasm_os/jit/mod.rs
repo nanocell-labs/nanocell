@@ -384,7 +384,7 @@ enum GlobalJitLookup {
 
 #[derive(Default)]
 struct GlobalJitModuleCache {
-    map: HashMap<[u8; 32], GlobalJitEntry>,
+    map: rustc_hash::FxHashMap<[u8; 32], GlobalJitEntry>,
     /// O(log N) LRU index `(last_used_tick, key)` replacing O(N) `min_by_key` scans.
     lru: BTreeSet<(u64, [u8; 32])>,
     total_native_bytes: usize,
@@ -662,7 +662,7 @@ struct Tier1Job {
 }
 
 type WaiterList = Vec<(Weak<SharedJitCore>, u32)>;
-type InFlightMap = HashMap<[u8; 32], WaiterList>;
+type InFlightMap = rustc_hash::FxHashMap<[u8; 32], WaiterList>;
 
 struct Tier1Dispatcher {
     tx: mpsc::SyncSender<Tier1Job>,
@@ -746,7 +746,8 @@ fn tier1_dispatcher() -> Option<&'static Tier1Dispatcher> {
         .get_or_init(|| {
             let (tx, rx) = mpsc::sync_channel::<Tier1Job>(TIER1_QUEUE_CAP);
             let shared_rx = Arc::new(Mutex::new(rx));
-            let in_flight: Arc<Mutex<InFlightMap>> = Arc::new(Mutex::new(HashMap::new()));
+            let in_flight: Arc<Mutex<InFlightMap>> =
+                Arc::new(Mutex::new(rustc_hash::FxHashMap::default()));
             let tier1_queue_depth = Arc::new(AtomicU64::new(0));
             let avail = std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -1130,7 +1131,7 @@ struct JitSlotEntry {
 }
 
 struct JitInner {
-    slots: HashMap<u32, JitSlotEntry>,
+    slots: rustc_hash::FxHashMap<u32, JitSlotEntry>,
     live_slots: usize,
     stats: JitStatsSnapshot,
 }
@@ -1316,7 +1317,7 @@ pub(crate) struct SharedJitState {
 /// runtime state, carrying reusable sync scratch buffers to avoid per-switch heap allocations.
 pub(crate) struct TaskJitState {
     pub table: Option<Table>,
-    saved_originals: HashMap<u32, Ref>,
+    saved_originals: rustc_hash::FxHashMap<u32, Ref>,
     cursor: TaskJitCursor,
     budget: Option<Arc<Mutex<JitBudget>>>,
     live_instances: usize,
@@ -1331,7 +1332,7 @@ impl Default for TaskJitState {
     fn default() -> Self {
         Self {
             table: None,
-            saved_originals: HashMap::new(),
+            saved_originals: rustc_hash::FxHashMap::default(),
             cursor: TaskJitCursor::new_user_active(),
             budget: None,
             live_instances: 0,
@@ -1348,7 +1349,7 @@ impl TaskJitState {
     pub(crate) fn with_budget(budget: Arc<Mutex<JitBudget>>) -> Self {
         Self {
             table: None,
-            saved_originals: HashMap::new(),
+            saved_originals: rustc_hash::FxHashMap::default(),
             cursor: TaskJitCursor::new_user_active(),
             budget: Some(budget),
             live_instances: 0,
@@ -1418,7 +1419,7 @@ impl SharedJitState {
                 tracker: TaskJitSyncTracker::default(),
                 sync_metrics: SyncMetrics::default(),
                 inner: Mutex::new(JitInner {
-                    slots: HashMap::new(),
+                    slots: rustc_hash::FxHashMap::default(),
                     live_slots: 0,
                     stats: JitStatsSnapshot {
                         enabled,

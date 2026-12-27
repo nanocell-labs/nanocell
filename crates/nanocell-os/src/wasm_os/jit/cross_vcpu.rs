@@ -87,17 +87,19 @@ impl CrossVcpuJitStats {
     }
 }
 
+use rustc_hash::FxHashMap;
+
 #[derive(Default)]
 pub(super) struct CrossVcpuPcIndex {
-    pub(super) by_pc: HashMap<GuestCodeKey, CrossVcpuCompiledSlot>,
+    pub(super) by_pc: FxHashMap<GuestCodeKey, CrossVcpuCompiledSlot>,
     pub(super) pc_order: VecDeque<GuestCodeKey>,
-    pub(super) pc_keys_by_hash: HashMap<[u8; 32], Vec<GuestCodeKey>>,
+    pub(super) pc_keys_by_hash: FxHashMap<[u8; 32], Vec<GuestCodeKey>>,
 }
 
 #[repr(align(128))]
 #[derive(Default)]
 pub(super) struct CrossVcpuShard {
-    pub(super) by_hash: HashMap<[u8; 32], CrossVcpuCompiledSlot>,
+    pub(super) by_hash: FxHashMap<[u8; 32], CrossVcpuCompiledSlot>,
     pub(super) hash_order: VecDeque<[u8; 32]>,
     /// Lazily allocated only if `insert_pc` is ever used (0 heap allocations in production!).
     pub(super) pc: Option<Box<CrossVcpuPcIndex>>,
@@ -223,7 +225,7 @@ impl Drop for SingleFlightLeaderGuard<'_> {
 /// (or `Arc<SuperJitPack>`) in O(1) via sharded `RwLock::read` + `Module::clone()` (~20 ns) with
 /// zero duplicate compilation, zero global mutex contention, and zero cold interpreter ramp-up.
 /// Concurrent cold misses on identical blocks across vCPUs coalesce via single-flight deduplication.
-pub(super) type SingleFlightMap = HashMap<[u8; 32], (ThreadId, Arc<SingleFlightSlot>)>;
+pub(super) type SingleFlightMap = FxHashMap<[u8; 32], (ThreadId, Arc<SingleFlightSlot>)>;
 
 pub(crate) struct SharedCrossVcpuJitIndex {
     pub(super) shards: Box<[RwLock<CrossVcpuShard>]>,
@@ -253,7 +255,7 @@ impl SharedCrossVcpuJitIndex {
             .into_boxed_slice();
         Self {
             shards,
-            single_flight: Mutex::new(HashMap::new()),
+            single_flight: Mutex::new(FxHashMap::default()),
             pc_hits: AtomicU64::new(0),
             pc_misses: AtomicU64::new(0),
             hash_hits: AtomicU64::new(0),

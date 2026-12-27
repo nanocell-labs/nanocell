@@ -1078,7 +1078,8 @@ fn tier1_dispatcher_counters_and_needs_sync_behave_accurately() {
 
     // 1. Isolated Tier1Dispatcher test: deterministic queue_depth, deduped, and dropped checks.
     let (tx, rx) = mpsc::sync_channel::<Tier1Job>(1);
-    let in_flight: Arc<Mutex<InFlightMap>> = Arc::new(Mutex::new(HashMap::new()));
+    let in_flight: Arc<Mutex<InFlightMap>> =
+        Arc::new(Mutex::new(rustc_hash::FxHashMap::default()));
     let queue_depth = Arc::new(AtomicU64::new(0));
     let dispatcher = Tier1Dispatcher {
         tx,

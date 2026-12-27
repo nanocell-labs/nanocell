@@ -62,7 +62,7 @@ fn p9_session_reads_writes_and_enforces_policy_vfs() {
         1,
         active,
         Arc::new(AtomicU64::new(0)),
-        Arc::new(Mutex::new(HashMap::new())),
+        Arc::new(Mutex::new(rustc_hash::FxHashMap::default())),
     );
 
     let mut reply = Writer::new(4096);
@@ -200,7 +200,7 @@ fn p9_enforces_symlink_eloop_qid_uniqueness_and_overflow_guards() {
         1,
         active,
         epoch,
-        Arc::new(Mutex::new(HashMap::new())),
+        Arc::new(Mutex::new(rustc_hash::FxHashMap::default())),
     );
     let mut reply = Writer::new(4096);
 
@@ -263,7 +263,7 @@ fn make_test_session(
         1,
         active,
         Arc::new(AtomicU64::new(0)),
-        Arc::new(Mutex::new(HashMap::new())),
+        Arc::new(Mutex::new(rustc_hash::FxHashMap::default())),
     );
     let mut reply = Writer::new(256);
     let mut attach = Writer::new(32);
@@ -815,7 +815,7 @@ fn p9_tattach_retry_ebusy_enoent_revocation_and_eilseq() {
     let vfs: SharedVfs = new_shared_vfs(Box::new(mem));
     let active = Arc::new(RwLock::new(vfs));
     let epoch = Arc::new(AtomicU64::new(0));
-    let locks = Arc::new(Mutex::new(HashMap::new()));
+    let locks = Arc::new(Mutex::new(rustc_hash::FxHashMap::default()));
     let exports = Mutex::new(HashMap::new());
     let exp_work = Arc::new(VfsExportSpec {
         name: "work".to_string(),
@@ -1734,7 +1734,7 @@ fn p9_tread_and_tgetattr_use_shared_read_lock_concurrently_with_host_reader() {
         2,
         active2,
         Arc::new(AtomicU64::new(0)),
-        Arc::new(Mutex::new(HashMap::new())),
+        Arc::new(Mutex::new(rustc_hash::FxHashMap::default())),
     );
     let mut tattach = Writer::new(32);
     tattach.u32(1);
@@ -1901,7 +1901,7 @@ fn p9_copy_file_range_zero_copy_cas_16mib_updates_epoch_qid_and_enforces_policy(
     let shared_vfs = new_shared_vfs(Box::new(sqlite));
     let active_vfs = Arc::new(RwLock::new(Arc::clone(&shared_vfs)));
     let vfs_epoch = Arc::new(AtomicU64::new(0));
-    let locks = Arc::new(Mutex::new(HashMap::new()));
+    let locks = Arc::new(Mutex::new(rustc_hash::FxHashMap::default()));
     let exports = Mutex::new(HashMap::new());
     let exp = Arc::new(VfsExportSpec {
         name: "copy-exp".to_string(),

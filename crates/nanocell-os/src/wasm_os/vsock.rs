@@ -3,7 +3,7 @@
 //! commands (port 1020).
 
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -336,9 +336,9 @@ struct HostState {
     ctrl_to_guest: VecDeque<Vec<u8>>,
     to_guest: FrameQueue,
     tx_waiters: u32,
-    conns: HashMap<(u32, u32), Arc<ConnHandle>>,
-    listeners: HashMap<u32, ListenerEntry>,
-    inline_listeners: HashMap<u32, InlineListenerEntry>,
+    conns: rustc_hash::FxHashMap<(u32, u32), Arc<ConnHandle>>,
+    listeners: rustc_hash::FxHashMap<u32, ListenerEntry>,
+    inline_listeners: rustc_hash::FxHashMap<u32, InlineListenerEntry>,
     inline_tx_backlog: Vec<Arc<ConnHandle>>,
     /// Recycled packet buffers (avoiding per-RPC `malloc`/`free` on hot inline 9P replies).
     pkt_pool: Vec<Vec<u8>>,
@@ -373,9 +373,9 @@ impl VsockHost {
                 ctrl_to_guest: VecDeque::new(),
                 to_guest: FrameQueue::default(),
                 tx_waiters: 0,
-                conns: HashMap::new(),
-                listeners: HashMap::new(),
-                inline_listeners: HashMap::new(),
+                conns: rustc_hash::FxHashMap::default(),
+                listeners: rustc_hash::FxHashMap::default(),
+                inline_listeners: rustc_hash::FxHashMap::default(),
                 inline_tx_backlog: Vec::new(),
                 pkt_pool: Vec::with_capacity(8),
             }),
