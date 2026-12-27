@@ -15,6 +15,7 @@ pub mod py_zoneinfo;
 pub mod quickjs;
 pub mod session;
 pub mod shell_bridge;
+pub mod shell_router;
 pub mod staging;
 pub mod stdlib;
 pub mod virtual_bin;
@@ -76,6 +77,10 @@ pub use ptc::{
     parse_ptc_tools_value, ptc_call_expr, render_ptc_search_results, resolve_ptc_spec,
     sanitize_identifier_alias, search_ptc_tools, search_ptc_tools_with_total,
     select_tools_for_all, tokenize_for_bm25, wit_func_spec_to_ptc_spec,
+};
+pub use shell_router::{
+    ShellRoute, has_explicit_core_directive, has_explicit_os_directive, select_shell_route,
+    select_shell_route_with_devices, wrap_non_shell_shebang_script,
 };
 pub use quickjs::{
     DEFAULT_QUICKJS_MAX_OUTPUT_BYTES, DEFAULT_QUICKJS_MAX_STACK_BYTES,

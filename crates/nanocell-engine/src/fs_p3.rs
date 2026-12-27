@@ -52,14 +52,7 @@ use bindings::wasi::filesystem::types::{
     Filesize, MetadataHashValue, NewTimestamp, OpenFlags, PathFlags,
 };
 
-/// Shared synchronous VFS handle backed by [`nanocell_vfs::VfsRwLock`], supporting both
-/// backwards-compatible exclusive `.lock()` (write lock) and concurrent `.read()` (shared read lock).
-pub type SharedVfs = Arc<nanocell_vfs::VfsRwLock<Box<dyn Vfs>>>;
-
-/// Wrap a boxed [`Vfs`] in a [`SharedVfs`] (`Arc<VfsRwLock<Box<dyn Vfs>>>`).
-pub fn new_shared_vfs(vfs: Box<dyn Vfs>) -> SharedVfs {
-    Arc::new(nanocell_vfs::VfsRwLock::new(vfs))
-}
+pub use nanocell_common::{SharedVfs, new_shared_vfs};
 
 /// Explicit policy checker for `/dev/*` virtual devices (ignoring `defaultAccess`),
 /// returning `Err(VfsErrorCode::Eacces | VfsErrorCode::Erofs)` when explicitly blocked.

@@ -2840,7 +2840,7 @@ fn kernel_variant_selection_urls_digests_and_cache_isolation() {
             distro_sha256: Some(expected_sha.clone()),
         };
 
-        let vfs = nanocell_engine::new_shared_vfs(Box::new(nanocell_vfs::MemoryVfs::new()));
+        let vfs = nanocell_common::new_shared_vfs(Box::new(nanocell_vfs::MemoryVfs::new()));
         let sandbox = crate::wasm_os::WasmOsSandbox::new(crate::wasm_os::WasmOsSandboxParams {
             config: crate::config::WasmOsConfig {
                 distro: Some("alpine".to_string()),
@@ -2851,7 +2851,7 @@ fn kernel_variant_selection_urls_digests_and_cache_isolation() {
             home_dir: None,
             extra_mounts: Vec::new(),
             default_vfs: vfs,
-            default_network_policy: Arc::new(nanocell_engine::NetworkPolicy::default()),
+            default_network_policy: Arc::new(nanocell_common::NetworkPolicy::default()),
             cache_dir: Some(dir3.path().to_path_buf()),
             data_dir: None,
             runtime_handle: rt.handle().clone(),

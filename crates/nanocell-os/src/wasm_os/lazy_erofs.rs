@@ -9,7 +9,7 @@
 //! - A checksummed, atomically-persisted presence bitmap (`<base>.erofs.bitmap`) surviving
 //!   process restarts with zero redundant fetches.
 //! - Aligned `128 KiB` on-demand chunk fetching via a pluggable [`ChunkFetcher`] trait
-//!   (including [`HttpRangeFetcher`] built on `hyper` + `tokio-rustls` + `nanocell-engine`).
+//!   (including [`HttpRangeFetcher`] built on `hyper` + `tokio-rustls` + `nanocell-common`).
 //! - Contiguous miss coalescing, optional 1-chunk inline read-ahead, optional per-chunk SHA-256
 //!   verification against a [`ChunkManifest`], bounded LRU disk-cache eviction with OS hole
 //!   punching (`FALLOC_FL_PUNCH_HOLE` / `F_PUNCHHOLE`), and lock-free single-flight
@@ -28,7 +28,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Empty};
-use nanocell_engine::{
+use nanocell_common::{
     ParsedHttpProxy, build_tls_connector, establish_http_connect_tunnel, parse_http_proxy,
     tls_server_name_from_host,
 };
@@ -1160,7 +1160,7 @@ impl HttpRangeFetcherConfig {
 }
 
 /// Real HTTP/HTTPS `Range: bytes=start-end` [`ChunkFetcher`] built on `hyper`, `tokio`, and
-/// `nanocell-engine`'s TLS + proxy helpers (zero extra crate dependencies).
+/// `nanocell-common`'s TLS + proxy helpers (zero extra crate dependencies).
 pub struct HttpRangeFetcher {
     config: HttpRangeFetcherConfig,
     runtime: tokio::runtime::Handle,

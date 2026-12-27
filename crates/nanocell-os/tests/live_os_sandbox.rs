@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nanocell_engine::{
+use nanocell_common::{
     HostCommandFuture, HostCommandRequest, HostCommandResponse, NetworkPolicy, OutputChunkCallback,
     SharedVfs, new_shared_vfs,
 };

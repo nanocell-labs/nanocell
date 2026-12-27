@@ -1689,6 +1689,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "nanocell-common"
+version = "0.3.1"
+dependencies = [
+ "base64 0.22.1",
+ "http",
+ "libc",
+ "nanocell-vfs",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+]
+
+[[package]]
 name = "nanocell-core"
 version = "0.3.1"
 dependencies = [
@@ -1698,6 +1715,7 @@ dependencies = [
  "libc",
  "monty",
  "monty-types",
+ "nanocell-common",
  "nanocell-engine",
  "nanocell-os",
  "nanocell-vfs",
@@ -1737,6 +1755,7 @@ dependencies = [
  "lexopt",
  "libc",
  "memchr",
+ "nanocell-common",
  "nanocell-vfs",
  "regex",
  "rusqlite",
@@ -1794,7 +1813,7 @@ dependencies = [
  "hyper",
  "libc",
  "lz4_flex",
- "nanocell-engine",
+ "nanocell-common",
  "nanocell-vfs",
  "rayon",
  "ring",

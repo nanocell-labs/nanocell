@@ -2,7 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 
-use nanocell_engine::{HostCommandResponse, OutputChunkCallback};
+use nanocell_common::{HostCommandResponse, OutputChunkCallback};
 use nanocell_vfs::{
     FsAccessLevel, FsPolicyRule, MemoryVfs, MkdirOptions, PolicyVfs, PolicyVfsOptions, Vfs,
     WriteFileOptions,
@@ -84,7 +84,7 @@ fn live_wasm_linux_boots_with_jit_9p_policy_streaming_cmd_bridge_and_atomic_roll
         },
     )
     .unwrap();
-    let vfs: SharedVfs = nanocell_engine::new_shared_vfs(Box::new(policy_vfs));
+    let vfs: SharedVfs = nanocell_common::new_shared_vfs(Box::new(policy_vfs));
     let cache_dir = tempfile::tempdir().unwrap();
 
     let sandbox = WasmOsSandbox::new(WasmOsSandboxParams {
@@ -178,7 +178,7 @@ fn live_wasm_linux_boots_with_jit_9p_policy_streaming_cmd_bridge_and_atomic_roll
 
     // 2. Verify host command bridge (`kwbox cmd` over vsock port 1020), including PATH override
     //    preserving `/run/kw/bin` and positional `$1`/`$2` forwarding via `ShellWithArgs`.
-    let cli_handler = Arc::new(|req: nanocell_engine::HostCommandRequest| {
+    let cli_handler = Arc::new(|req: nanocell_common::HostCommandRequest| {
         Box::pin(async move {
             Some(HostCommandResponse {
                 exit_code: 0,
@@ -186,7 +186,7 @@ fn live_wasm_linux_boots_with_jit_9p_policy_streaming_cmd_bridge_and_atomic_roll
                     .into_bytes(),
                 stderr: Vec::new(),
             })
-        }) as nanocell_engine::HostCommandFuture
+        }) as nanocell_common::HostCommandFuture
     });
     let mut custom_path_env = BTreeMap::new();
     custom_path_env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
@@ -609,7 +609,7 @@ fn wasm_os_sandbox_discovers_optional_aot_packs_subdir_lazily() {
         .unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
     let mem = MemoryVfs::new();
-    let vfs: SharedVfs = nanocell_engine::new_shared_vfs(Box::new(mem));
+    let vfs: SharedVfs = nanocell_common::new_shared_vfs(Box::new(mem));
 
     let sandbox = WasmOsSandbox::new(WasmOsSandboxParams {
         config: WasmOsConfig {
@@ -669,7 +669,7 @@ fn live_vcpu_pool_reuses_pooled_threads_across_vm_boots_with_zero_leaks() {
         let mut mem = MemoryVfs::new();
         mem.mkdir("/work", MkdirOptions { recursive: true, mode: None })
             .unwrap();
-        let vfs: SharedVfs = nanocell_engine::new_shared_vfs(Box::new(mem));
+        let vfs: SharedVfs = nanocell_common::new_shared_vfs(Box::new(mem));
         WasmOsSandbox::new(WasmOsSandboxParams {
             config: WasmOsConfig {
                 distro: Some("busybox".to_string()),
@@ -823,7 +823,7 @@ fn live_vm_pool_sub_ms_standby_checkout_exec_and_tenant_isolation() {
             WriteFileOptions::default(),
         )
         .unwrap();
-        nanocell_engine::new_shared_vfs(Box::new(mem))
+        nanocell_common::new_shared_vfs(Box::new(mem))
     };
 
     let base_cfg = WasmOsConfig {
@@ -1053,7 +1053,7 @@ fn live_linux74_host_ext_elf_buildid_io_ring_and_dax_ro_end_to_end() {
     let mut mem = MemoryVfs::new();
     mem.mkdir("/work", MkdirOptions { recursive: true, mode: None })
         .unwrap();
-    let vfs: SharedVfs = nanocell_engine::new_shared_vfs(Box::new(mem));
+    let vfs: SharedVfs = nanocell_common::new_shared_vfs(Box::new(mem));
     let cache_dir = tempfile::tempdir().unwrap();
 
     // Create a deterministic 256 KiB read-only raw block image attached as /dev/wda
@@ -1228,7 +1228,7 @@ fn layered_distro_snapshot_enforces_mutable_disk_exclusion_and_roundtrips_live()
     let mut mem = MemoryVfs::new();
     mem.mkdir("/work", MkdirOptions { recursive: true, mode: None })
         .unwrap();
-    let vfs: SharedVfs = nanocell_engine::new_shared_vfs(Box::new(mem));
+    let vfs: SharedVfs = nanocell_common::new_shared_vfs(Box::new(mem));
 
     struct DummyRwDisk;
     impl BlockDevice for DummyRwDisk {
@@ -1403,7 +1403,7 @@ fn live_argv_true_50x_p50_p95_tail_jitter_bench() {
     let mut mem = MemoryVfs::new();
     mem.mkdir("/work", MkdirOptions { recursive: true, mode: None })
         .unwrap();
-    let vfs: SharedVfs = nanocell_engine::new_shared_vfs(Box::new(mem));
+    let vfs: SharedVfs = nanocell_common::new_shared_vfs(Box::new(mem));
 
     let sandbox = WasmOsSandbox::new(WasmOsSandboxParams {
         config: WasmOsConfig {
@@ -1677,7 +1677,7 @@ fn live_build_id_aot_registry_matches_execve_end_to_end() {
         },
     )
     .unwrap();
-    let vfs: SharedVfs = nanocell_engine::new_shared_vfs(Box::new(mem));
+    let vfs: SharedVfs = nanocell_common::new_shared_vfs(Box::new(mem));
 
     let sandbox = WasmOsSandbox::new(WasmOsSandboxParams {
         config: WasmOsConfig {
@@ -1782,7 +1782,7 @@ fn live_guest_rss_reclamation_after_32mib_burst() {
     let mut mem = MemoryVfs::new();
     mem.mkdir("/work", MkdirOptions { recursive: true, mode: None })
         .unwrap();
-    let vfs: SharedVfs = nanocell_engine::new_shared_vfs(Box::new(mem));
+    let vfs: SharedVfs = nanocell_common::new_shared_vfs(Box::new(mem));
 
     let sandbox = WasmOsSandbox::new(WasmOsSandboxParams {
         config: WasmOsConfig {
@@ -1949,7 +1949,7 @@ fn sibling_sandboxes_share_dax_ro_and_build_id_aot_registry_with_zero_duplicate_
 
     let shared_dax_map = Arc::new(dax_ro::DaxRoSharedMap::new());
     let mk_sibling = || {
-        let vfs = nanocell_engine::new_shared_vfs(Box::new(MemoryVfs::new()));
+        let vfs = nanocell_common::new_shared_vfs(Box::new(MemoryVfs::new()));
         WasmOsSandbox::new(WasmOsSandboxParams {
             config: WasmOsConfig {
                 distro: Some("busybox".to_string()),

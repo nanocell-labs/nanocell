@@ -550,24 +550,9 @@ pub type NativeCommandFuture = Pin<Box<dyn Future<Output = i32> + Send>>;
 pub type NativeCommandHandler =
     Arc<dyn Fn(NativeCommandInvocation) -> NativeCommandFuture + Send + Sync>;
 
-#[derive(Debug, Clone)]
-pub struct HostCommandRequest {
-    pub command: String,
-    pub args: Vec<String>,
-    pub env: Vec<(String, String)>,
-    pub cwd: String,
-    pub stdin: Vec<u8>,
-}
-
-#[derive(Debug, Clone)]
-pub struct HostCommandResponse {
-    pub exit_code: i32,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
-
-pub type HostCommandFuture = Pin<Box<dyn Future<Output = Option<HostCommandResponse>> + Send>>;
-pub type HostCommandHandler = Arc<dyn Fn(HostCommandRequest) -> HostCommandFuture + Send + Sync>;
+pub use nanocell_common::{
+    HostCommandFuture, HostCommandHandler, HostCommandRequest, HostCommandResponse,
+};
 
 #[derive(Clone)]
 pub struct ChildRunContext {

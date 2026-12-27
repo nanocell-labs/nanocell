@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nanocell_engine::{NetworkPolicy, SharedVfs};
+use nanocell_common::{NetworkPolicy, SharedVfs};
 use wasmtime::{
     Caller, Config, Engine, Global, Inlining, Instance, InstancePre, Linker, MemoryType, Module,
     OptLevel, Result, SharedMemory, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline, Val,

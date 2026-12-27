@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
-use nanocell_engine::{DomainPattern, NetworkPolicy, SharedVfs, new_shared_vfs};
+use nanocell_common::{DomainPattern, NetworkPolicy, SharedVfs, new_shared_vfs};
 use nanocell_os::{
     OsCommand, OsExecRequest, OsFsPolicy, OsPersistSetting, VfsStageMirror, WasmOsConfig,
     WasmOsSandbox, WasmOsSandboxParams,

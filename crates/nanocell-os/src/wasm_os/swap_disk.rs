@@ -1297,7 +1297,7 @@ mod tests {
             OsCommand, OsErrorKind, OsExecRequest, OsFsPolicy, OsPersistSetting, WasmOsConfig,
         };
         use crate::wasm_os::{WasmOsSandbox, WasmOsSandboxParams};
-        use nanocell_engine::{NetworkPolicy, new_shared_vfs};
+        use nanocell_common::{NetworkPolicy, new_shared_vfs};
         use nanocell_vfs::MemoryVfs;
         use std::collections::BTreeMap;
 

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use nanocell_engine::{
+use nanocell_common::{
     NetworkBlockTracker, NetworkDeniedReason, NetworkPolicy, establish_http_connect_tunnel,
     parse_http_proxy,
 };

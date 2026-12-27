@@ -2780,6 +2780,11 @@ mod tests {
                 let mut cx = Context::from_waker(waker);
                 let mut cursor = (cpu_id + 1) % NUM_VCPUS;
                 start_barrier.wait();
+                if cpu_id == 0 {
+                    // Yield CPU briefly so peer vCPUs actually enter the steal loop before
+                    // vCPU 0 can drain all 2,000 trivial fibers on contended CI runners.
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
 
                 while completed.load(Ordering::Acquire) < TOTAL_FIBERS {
                     // Prefer local LIFO pop; on local miss, steal a batch or single fiber FIFO.

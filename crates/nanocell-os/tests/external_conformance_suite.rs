@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nanocell_engine::{NetworkPolicy, SharedVfs, new_shared_vfs};
+use nanocell_common::{NetworkPolicy, SharedVfs, new_shared_vfs};
 use nanocell_os::{
     OsCommand, OsExecRequest, OsFsPolicy, OsPersistSetting, WasmOsConfig, WasmOsSandbox,
     WasmOsSandboxParams,

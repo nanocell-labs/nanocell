@@ -1,5 +1,5 @@
 use super::*;
-use nanocell_engine::{DomainPattern, IpCidr};
+use nanocell_common::{DomainPattern, IpCidr};
 
 #[test]
 fn network_policy_blocks_ssrf_and_enforces_allow_deny() {
