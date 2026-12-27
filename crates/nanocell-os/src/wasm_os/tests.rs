@@ -1259,8 +1259,7 @@ fn layered_distro_snapshot_enforces_mutable_disk_exclusion_and_roundtrips_live()
 
     let ro_path = cache_dir.path().join("fake-alpine.erofs");
     std::fs::write(&ro_path, vec![0x5Au8; 64 * 1024]).unwrap();
-    let ro_disk: Arc<dyn BlockDevice> =
-        open_dax_readonly_disk(&ro_path, None).unwrap();
+    let ro_disk: Arc<dyn BlockDevice> = ReadOnlyFileDisk::open_shared(&ro_path).unwrap();
     let rw_disk: Arc<dyn BlockDevice> = Arc::new(DummyRwDisk);
 
     let sandbox = WasmOsSandbox::new(WasmOsSandboxParams {
@@ -1947,7 +1946,6 @@ fn sibling_sandboxes_share_dax_ro_and_build_id_aot_registry_with_zero_duplicate_
         .precompile_and_register_zero_epoch(&manifest, tiny_wasm)
         .expect("precompile_and_register_zero_epoch");
 
-    let shared_dax_map = Arc::new(dax_ro::DaxRoSharedMap::new());
     let mk_sibling = || {
         let vfs = nanocell_common::new_shared_vfs(Box::new(MemoryVfs::new()));
         WasmOsSandbox::new(WasmOsSandboxParams {
@@ -1973,26 +1971,21 @@ fn sibling_sandboxes_share_dax_ro_and_build_id_aot_registry_with_zero_duplicate_
             runtime_handle: rt.handle().clone(),
         })
         .unwrap()
-        .with_dax_ro_shared_map(Arc::clone(&shared_dax_map))
     };
 
     // Two concurrent sibling sandboxes constructed independently on the same cache_dir.
     let sb_a = mk_sibling();
     let sb_b = mk_sibling();
 
-    // 1. Default global DaxRoSharedMap sharing when not overridden, plus explicit sharing here.
-    assert!(Arc::ptr_eq(&sb_a.dax_ro_shared_map(), &sb_b.dax_ro_shared_map()));
-    let reg_a = sb_a.dax_ro_shared_map().get_or_map_path(&ro_img_path).unwrap();
-    let reg_b = sb_b.dax_ro_shared_map().get_or_map_path(&ro_img_path).unwrap();
-    assert!(Arc::ptr_eq(&reg_a, &reg_b));
-    assert_eq!(reg_a.as_ptr(), reg_b.as_ptr());
-    assert_eq!(reg_a.as_slice(), ro_bytes.as_slice());
-    let dax_stats = shared_dax_map.stats();
-    assert_eq!(
-        dax_stats.host_mmaps_created, 1,
-        "2 concurrent sibling VMs must share ONE host DAX RO mmap (zero duplicates)"
-    );
-    assert_eq!(dax_stats.cache_hits, 1);
+    // 1. Sibling VMs opening the same read-only image share ONE host `File` + ONE `MAP_SHARED` mmap.
+    let ro_a = ReadOnlyFileDisk::open_shared(&ro_img_path).unwrap();
+    let ro_b = ReadOnlyFileDisk::open_shared(&ro_img_path).unwrap();
+    assert!(Arc::ptr_eq(ro_a.file_arc(), ro_b.file_arc()));
+    #[cfg(unix)]
+    assert_eq!(ro_a.mmap_ptr(), ro_b.mmap_ptr());
+    let mut read_back = vec![0u8; ro_bytes.len()];
+    ro_a.read_at(0, &mut read_back).unwrap();
+    assert_eq!(read_back, ro_bytes);
 
     // 2. Both sibling sandboxes discover & share the exact same `Arc<BuildIdAotRegistry>`
     //    and the exact same zero-epoch `Arc<LoadedAotPack>` (`Arc::ptr_eq`)!

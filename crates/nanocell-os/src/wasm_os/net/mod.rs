@@ -160,6 +160,24 @@ const SNIFF_HTTP_MAX_BYTES: usize = 8 * 1024;
 type RaiseIrqFn = Arc<dyn Fn() + Send + Sync>;
 type FlowIrqFn = Arc<dyn Fn(u32) + Send + Sync>;
 
+#[inline]
+fn inspect_eth_tcp_urgency(frame: &[u8]) -> (bool, bool) {
+    if frame.len() < ETH_HDR_LEN + IPV4_MIN_HDR_LEN + TCP_MIN_HDR_LEN
+        || u16::from_be_bytes([frame[12], frame[13]]) != ETH_IP
+        || (frame[14] >> 4) != 4
+        || frame[23] != PROTO_TCP
+    {
+        return (false, false);
+    }
+    let ihl = ((frame[14] & 0x0f) as usize) * 4;
+    let l4 = ETH_HDR_LEN + ihl;
+    if ihl < IPV4_MIN_HDR_LEN || l4 + TCP_MIN_HDR_LEN > frame.len() {
+        return (false, false);
+    }
+    let flags = frame[l4 + 13];
+    ((flags & TCP_PSH) != 0, (flags & (TCP_FIN | TCP_SYN | TCP_RST)) != 0)
+}
+
 /// Extract optional symmetric TCP/UDP 4-tuple RSS flow hash and TCP `PSH`/`FIN` urgency flags
 /// directly from an outgoing host->guest Ethernet frame.
 #[inline]
@@ -518,16 +536,27 @@ impl SlirpNetStack {
     }
 
     /// Hot-swap the active [`NetworkPolicy`] and optional per-exec [`NetworkBlockTracker`].
-    /// Clears cached DNS entries and immediately resets any open TCP connections that violate
-    /// the new policy.
+    /// Only clears cached DNS entries and re-authorizes open TCP connections when the effective
+    /// policy actually changed (avoiding 2x DNS cache flushes & conn scans on every `exec()`).
     pub(crate) fn set_policy(
         &self,
         policy: Arc<NetworkPolicy>,
         tracker: Option<Arc<NetworkBlockTracker>>,
     ) {
-        let allow = policy.allow_network;
-        *write_or_recover(&self.policy) = Arc::clone(&policy);
         *write_or_recover(&self.tracker) = tracker;
+        let unchanged = {
+            let mut cur = write_or_recover(&self.policy);
+            if Arc::ptr_eq(&cur, &policy) || **cur == *policy {
+                true
+            } else {
+                *cur = Arc::clone(&policy);
+                false
+            }
+        };
+        if unchanged {
+            return;
+        }
+        let allow = policy.allow_network;
         lock_or_recover(&self.inner).dns_cache.clear();
         if !allow {
             self.close_all_tcp();
@@ -918,7 +947,13 @@ impl SlirpNetStack {
     }
 
     fn emit(&self, frame: Vec<u8>) -> bool {
-        let (flow_hash, is_psh, is_fin) = inspect_eth_frame_irq_hints(&frame);
+        let want_flow = self.has_flow_irq_callback.load(Ordering::Relaxed);
+        let (flow_hash, is_psh, is_fin) = if want_flow {
+            inspect_eth_frame_irq_hints(&frame)
+        } else {
+            let (is_psh, is_fin) = inspect_eth_tcp_urgency(&frame);
+            (None, is_psh, is_fin)
+        };
         let should_raise = {
             let mut inner = lock_or_recover(&self.inner);
             if inner.closed || !inner.rx_queue.push(frame) {
@@ -949,7 +984,11 @@ impl SlirpNetStack {
     }
 
     fn emit_ctrl(&self, frame: Vec<u8>) -> bool {
-        let (flow_hash, _, _) = inspect_eth_frame_irq_hints(&frame);
+        let flow_hash = self
+            .has_flow_irq_callback
+            .load(Ordering::Relaxed)
+            .then(|| inspect_eth_frame_irq_hints(&frame).0)
+            .flatten();
         {
             let mut inner = lock_or_recover(&self.inner);
             if inner.closed || inner.ctrl_rx_queue.len() >= MAX_CTRL_RX_FRAMES {
@@ -965,7 +1004,12 @@ impl SlirpNetStack {
     }
 
     fn emit_ordered_ctrl(&self, frame: Vec<u8>) -> bool {
-        let (flow_hash, _, is_fin) = inspect_eth_frame_irq_hints(&frame);
+        let (flow_hash, _, is_fin) = if self.has_flow_irq_callback.load(Ordering::Relaxed) {
+            inspect_eth_frame_irq_hints(&frame)
+        } else {
+            let (_, is_fin) = inspect_eth_tcp_urgency(&frame);
+            (None, false, is_fin)
+        };
         {
             let mut inner = lock_or_recover(&self.inner);
             if inner.closed || !inner.rx_queue.push_ordered_ctrl(frame) {
@@ -1239,8 +1283,9 @@ impl SlirpNetStack {
     ///
     /// Caller raises the guest net IRQ once after flushing a batch.
     #[allow(clippy::too_many_arguments)]
-    fn send_tcp_from_deque(
+    fn build_tcp_segment_from_deque(
         &self,
+        mut f: Vec<u8>,
         src_ip: u32,
         sport: u16,
         dport: u16,
@@ -1251,23 +1296,12 @@ impl SlirpNetStack {
         sendq: &VecDeque<u8>,
         off: usize,
         len: usize,
-        seg_mss: usize,
         skip_tcp_csum: bool,
-    ) -> bool {
+    ) -> Vec<u8> {
         let frame_len = 54 + len;
-        let mut f = {
-            let mut inner = lock_or_recover(&self.inner);
-            if inner.closed || !inner.rx_queue.can_push(frame_len) {
-                return false;
-            }
-            inner
-                .frame_pool
-                .pop()
-                .unwrap_or_else(|| Vec::with_capacity(frame_len))
-        };
         f.clear();
         if f.capacity() < frame_len {
-            f.reserve(frame_len);
+            f.reserve(frame_len - f.capacity());
         }
 
         let gmac = self.mac();
@@ -1302,22 +1336,7 @@ impl SlirpNetStack {
             let tcp_csum = l4_checksum(&f[34..], src_ip, GUEST_IP, PROTO_TCP);
             f[50..52].copy_from_slice(&tcp_csum.to_be_bytes());
         }
-
-        {
-            let mut inner = lock_or_recover(&self.inner);
-            if inner.closed || !inner.rx_queue.push(f) {
-                return false;
-            }
-            self.sync_rx_len(&mut inner);
-        }
-
-        if len > seg_mss {
-            self.rx_gro_superframes.fetch_add(1, Ordering::Relaxed);
-            self.rx_gro_bytes.fetch_add(len as u64, Ordering::Relaxed);
-        } else {
-            self.rx_mtu_frames.fetch_add(1, Ordering::Relaxed);
-        }
-        true
+        f
     }
 
     fn handle_icmp(&self, f: &[u8], src: u32, dst: u32, l4: usize, end: usize) {
@@ -1853,14 +1872,26 @@ impl SlirpNetStack {
         let mut queue_full = false;
         let (_gro_enabled, max_seg, skip_tcp_csum) = self.effective_rx_gro(c);
         let seg_mss = c.mss.clamp(536, TCP_STANDARD_MSS);
-        loop {
-            let off = seq_diff(c.snd_nxt, c.snd_una);
+        let mut batch: smallvec::SmallVec<[(Vec<u8>, usize, bool); 8]> = smallvec::SmallVec::new();
+        let mut cur_seq = c.snd_nxt;
+        let wnd = c.rcv_wnd();
+        struct PlannedSeg {
+            off: usize,
+            len: usize,
+            flags: u8,
+            seq: u32,
+            is_last: bool,
+        }
+        // Plan segments and build frames lock-free; pop recycled buffers in at most one lock.
+        let mut planned: smallvec::SmallVec<[PlannedSeg; 8]> = smallvec::SmallVec::new();
+        while planned.len() < 32 {
+            let off = seq_diff(cur_seq, c.snd_una);
             if off < 0 {
                 break;
             }
             let off_u = off as usize;
             let unsent = c.sendq.len().saturating_sub(off_u);
-            let room = seq_diff(c.snd_wl, c.snd_nxt);
+            let room = seq_diff(c.snd_wl, cur_seq);
             if unsent == 0 || room <= 0 {
                 break;
             }
@@ -1871,31 +1902,110 @@ impl SlirpNetStack {
             } else {
                 TCP_ACK
             };
-            let wnd = c.rcv_wnd();
-            if !self.send_tcp_from_deque(
-                c.key.dst_ip,
-                c.key.dst_port,
-                c.key.gport,
-                c.snd_nxt,
-                c.rcv_nxt,
+            planned.push(PlannedSeg {
+                off: off_u,
+                len: n,
                 flags,
-                wnd,
-                &c.sendq,
-                off_u,
-                n,
-                seg_mss,
-                skip_tcp_csum,
-            ) {
-                queue_full = true;
-                break;
+                seq: cur_seq,
+                is_last: is_last_in_flush,
+            });
+            cur_seq = cur_seq.wrapping_add(n as u32);
+        }
+        if !planned.is_empty() {
+            let mut recycled: smallvec::SmallVec<[Vec<u8>; 8]> = smallvec::SmallVec::new();
+            {
+                let mut inner = lock_or_recover(&self.inner);
+                if inner.closed {
+                    return;
+                }
+                for _ in 0..planned.len() {
+                    if let Some(buf) = inner.frame_pool.pop() {
+                        recycled.push(buf);
+                    } else {
+                        break;
+                    }
+                }
             }
-            c.snd_nxt = c.snd_nxt.wrapping_add(n as u32);
-            sent = true;
-            sent_data = true;
-            frames_sent = frames_sent.saturating_add(1);
-            if is_last_in_flush {
-                sent_psh = true;
+            for seg in planned {
+                let buf = recycled
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(54 + seg.len));
+                let frame = self.build_tcp_segment_from_deque(
+                    buf,
+                    c.key.dst_ip,
+                    c.key.dst_port,
+                    c.key.gport,
+                    seg.seq,
+                    c.rcv_nxt,
+                    seg.flags,
+                    wnd,
+                    &c.sendq,
+                    seg.off,
+                    seg.len,
+                    skip_tcp_csum,
+                );
+                batch.push((frame, seg.len, seg.is_last));
             }
+        }
+        let mut gro_super = 0u64;
+        let mut gro_bytes = 0u64;
+        let mut mtu_frames = 0u64;
+        let mut deferred_raise = false;
+        if !batch.is_empty() {
+            let mut inner = lock_or_recover(&self.inner);
+            if !inner.closed {
+                for (frame, n, is_last_in_flush) in batch {
+                    if !inner.rx_queue.push(frame) {
+                        queue_full = true;
+                        break;
+                    }
+                    c.snd_nxt = c.snd_nxt.wrapping_add(n as u32);
+                    sent = true;
+                    sent_data = true;
+                    frames_sent = frames_sent.saturating_add(1);
+                    if is_last_in_flush {
+                        sent_psh = true;
+                    }
+                    if n > seg_mss {
+                        gro_super += 1;
+                        gro_bytes += n as u64;
+                    } else {
+                        mtu_frames += 1;
+                    }
+                }
+                if sent_data {
+                    self.sync_rx_len(&mut inner);
+                    // Defer coalescer raise decision until we know if FIN will be emitted right after.
+                    let will_emit_fin = c.remote_eof
+                        && !c.fin_sent
+                        && seq_diff(c.snd_nxt, c.snd_una) as usize == c.sendq.len();
+                    if !will_emit_fin {
+                        let mut coalesce_flags = if inner.rx_irq_in_flight {
+                            IrqCoalesceFlags::NAPI_IN_FLIGHT
+                        } else {
+                            IrqCoalesceFlags::NONE
+                        };
+                        if sent_psh {
+                            coalesce_flags = coalesce_flags | IrqCoalesceFlags::PSH;
+                        }
+                        if self
+                            .rx_irq_coalescer
+                            .on_event(frames_sent, coalesce_flags)
+                            .should_raise()
+                        {
+                            inner.rx_irq_in_flight = true;
+                            deferred_raise = true;
+                        }
+                    }
+                }
+            }
+        }
+        if gro_super > 0 {
+            self.rx_gro_superframes.fetch_add(gro_super, Ordering::Relaxed);
+            self.rx_gro_bytes.fetch_add(gro_bytes, Ordering::Relaxed);
+        }
+        if mtu_frames > 0 {
+            self.rx_mtu_frames.fetch_add(mtu_frames, Ordering::Relaxed);
         }
         if c.remote_eof && !c.fin_sent && seq_diff(c.snd_nxt, c.snd_una) as usize == c.sendq.len() {
             let wnd = c.rcv_wnd();
@@ -1915,30 +2025,12 @@ impl SlirpNetStack {
             sent = true;
             fin_emitted = true;
         }
-        if sent_data && !fin_emitted {
-            let flow_hash = rss_flow_hash(c.key.dst_ip, c.key.dst_port, GUEST_IP, c.key.gport);
-            let should_raise = {
-                let mut inner = lock_or_recover(&self.inner);
-                let mut coalesce_flags = if inner.rx_irq_in_flight {
-                    IrqCoalesceFlags::NAPI_IN_FLIGHT
-                } else {
-                    IrqCoalesceFlags::NONE
-                };
-                if sent_psh {
-                    coalesce_flags = coalesce_flags | IrqCoalesceFlags::PSH;
-                }
-                let raise = self
-                    .rx_irq_coalescer
-                    .on_event(frames_sent, coalesce_flags)
-                    .should_raise();
-                if raise {
-                    inner.rx_irq_in_flight = true;
-                }
-                raise
-            };
-            if should_raise {
-                self.dispatch_irq(Some(flow_hash));
-            }
+        if deferred_raise && !fin_emitted {
+            let flow_hash = self
+                .has_flow_irq_callback
+                .load(Ordering::Relaxed)
+                .then(|| rss_flow_hash(c.key.dst_ip, c.key.dst_port, GUEST_IP, c.key.gport));
+            self.dispatch_irq(flow_hash);
         }
         if sent {
             c.last_activity = Instant::now();

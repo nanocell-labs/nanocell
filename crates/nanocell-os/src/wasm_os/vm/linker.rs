@@ -1230,23 +1230,26 @@ pub(super) fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
                 return Ok(EFAULT);
             }
 
-            #[derive(Clone, Copy, Default)]
+            #[derive(Clone, Copy)]
             struct Sub {
                 userdata: u64,
                 tag: u8,
                 clock_or_fd: u32,
                 deadline: u64,
             }
-            const INLINE_SUBS: usize = 8;
             let cpu_id = caller.data().cpu_id;
             let n = nsubs as usize;
-            let mut inline_subs = [Sub::default(); INLINE_SUBS];
-            let mut heap_subs = if n > INLINE_SUBS {
-                Vec::with_capacity(n)
-            } else {
-                Vec::new()
+            let mut now_mono: Option<u64> = None;
+            let mut now_real: Option<u64> = None;
+            let mut clock_now = |clock_id: u32| -> u64 {
+                if clock_id == 0 {
+                    *now_real.get_or_insert_with(|| vm.realtime_ns())
+                } else {
+                    *now_mono.get_or_insert_with(|| vm.monotonic_ns_for_cpu(cpu_id))
+                }
             };
-            let read_sub = |i: usize| -> Sub {
+            let mut subs: smallvec::SmallVec<[Sub; 8]> = smallvec::SmallVec::with_capacity(n);
+            for i in 0..n {
                 let b = inp as usize + 48 * i;
                 let userdata = vm.mem_read_u64(b);
                 let mut t = [0u8; 1];
@@ -1256,87 +1259,60 @@ pub(super) fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
                 let deadline = if tag == EVENTTYPE_CLOCK {
                     let timeout = vm.mem_read_u64(b + 24);
                     let flags = vm.mem_read_u16(b + 40);
-                    let now = if clock_or_fd == 0 {
-                        vm.realtime_ns()
-                    } else {
-                        vm.monotonic_ns_for_cpu(cpu_id)
-                    };
                     if (flags & SUBCLOCK_ABSTIME) != 0 {
                         timeout
                     } else {
-                        now.saturating_add(timeout)
+                        clock_now(clock_or_fd).saturating_add(timeout)
                     }
                 } else {
                     0
                 };
-                Sub {
+                subs.push(Sub {
                     userdata,
                     tag,
                     clock_or_fd,
                     deadline,
-                }
-            };
-            if n <= INLINE_SUBS {
-                for (i, slot) in inline_subs.iter_mut().take(n).enumerate() {
-                    *slot = read_sub(i);
-                }
-            } else {
-                for i in 0..n {
-                    heap_subs.push(read_sub(i));
-                }
+                });
             }
-            let subs: &[Sub] = if n <= INLINE_SUBS {
-                &inline_subs[..n]
-            } else {
-                &heap_subs
+
+            let mut ready: smallvec::SmallVec<[(u64, u16, u8, u64); 8]> =
+                smallvec::SmallVec::with_capacity(n);
+            let collect_ready = |ready: &mut smallvec::SmallVec<[(u64, u16, u8, u64); 8]>,
+                                 mono: &mut Option<u64>,
+                                 real: &mut Option<u64>| {
+                ready.clear();
+                for s in &subs {
+                    let ev = if s.tag == EVENTTYPE_CLOCK {
+                        let now = if s.clock_or_fd == 0 {
+                            *real.get_or_insert_with(|| vm.realtime_ns())
+                        } else {
+                            *mono.get_or_insert_with(|| vm.monotonic_ns_for_cpu(cpu_id))
+                        };
+                        (now >= s.deadline).then_some((s.userdata, 0u16, s.tag, 0u64))
+                    } else if s.tag == EVENTTYPE_FD_READ && s.clock_or_fd == 0 {
+                        None
+                    } else if s.tag == EVENTTYPE_FD_WRITE
+                        && (s.clock_or_fd == 1 || s.clock_or_fd == 2)
+                    {
+                        Some((s.userdata, 0u16, s.tag, 0u64))
+                    } else {
+                        Some((s.userdata, EBADF as u16, s.tag, 0u64))
+                    };
+                    if let Some(ev) = ev {
+                        ready.push(ev);
+                    }
+                }
             };
 
-            let mut inline_evs = [(0u64, 0u16, 0u8, 0u64); INLINE_SUBS];
-            let mut heap_evs: Vec<(u64, u16, u8, u64)> = Vec::new();
-            let collect_ready =
-                |inline_evs: &mut [(u64, u16, u8, u64); INLINE_SUBS],
-                 heap_evs: &mut Vec<(u64, u16, u8, u64)>|
-                 -> usize {
-                    heap_evs.clear();
-                    let mut count = 0usize;
-                    for s in subs {
-                        let ev = if s.tag == EVENTTYPE_CLOCK {
-                            let now = if s.clock_or_fd == 0 {
-                                vm.realtime_ns()
-                            } else {
-                                vm.monotonic_ns_for_cpu(cpu_id)
-                            };
-                            (now >= s.deadline).then_some((s.userdata, 0u16, s.tag, 0u64))
-                        } else if s.tag == EVENTTYPE_FD_READ && s.clock_or_fd == 0 {
-                            None
-                        } else if s.tag == EVENTTYPE_FD_WRITE
-                            && (s.clock_or_fd == 1 || s.clock_or_fd == 2)
-                        {
-                            Some((s.userdata, 0u16, s.tag, 0u64))
-                        } else {
-                            Some((s.userdata, EBADF as u16, s.tag, 0u64))
-                        };
-                        if let Some(ev) = ev {
-                            if n <= INLINE_SUBS {
-                                inline_evs[count] = ev;
-                            } else {
-                                heap_evs.push(ev);
-                            }
-                            count += 1;
-                        }
-                    }
-                    count
-                };
-
-            let mut ev_count = collect_ready(&mut inline_evs, &mut heap_evs);
-            if ev_count == 0 && !vm.exited.load(Ordering::SeqCst) {
+            collect_ready(&mut ready, &mut now_mono, &mut now_real);
+            if ready.is_empty() && !vm.exited.load(Ordering::SeqCst) {
                 let mut min_wait_ns = u64::MAX;
-                for s in subs {
+                for s in &subs {
                     if s.tag == EVENTTYPE_CLOCK {
                         let now = if s.clock_or_fd == 0 {
-                            vm.realtime_ns()
+                            *now_real.get_or_insert_with(|| vm.realtime_ns())
                         } else {
-                            vm.monotonic_ns_for_cpu(cpu_id)
+                            *now_mono.get_or_insert_with(|| vm.monotonic_ns_for_cpu(cpu_id))
                         };
                         min_wait_ns = min_wait_ns.min(s.deadline.saturating_sub(now));
                     }
@@ -1346,23 +1322,20 @@ pub(super) fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
                 let wait = Duration::from_nanos(min_wait_ns.min(max_wait_ns));
                 if !wait.is_zero() {
                     if addr != 0 {
-                        let _ = vm.wait_irq_word(caller.data().cpu_id, addr, wait)?;
+                        let _ = vm.wait_irq_word(cpu_id, addr, wait)?;
                     } else {
                         std::thread::sleep(wait);
                     }
                 }
-                ev_count = collect_ready(&mut inline_evs, &mut heap_evs);
+                now_mono = None;
+                now_real = None;
+                collect_ready(&mut ready, &mut now_mono, &mut now_real);
             }
 
             if vm.exited.load(Ordering::SeqCst) {
                 return Err(format_err!("vm_exited"));
             }
-            let ready_slice = if n <= INLINE_SUBS {
-                &inline_evs[..ev_count]
-            } else {
-                &heap_evs[..ev_count]
-            };
-            for (i, (ud, err, ty, nb)) in ready_slice.iter().enumerate() {
+            for (i, (ud, err, ty, nb)) in ready.iter().enumerate() {
                 let b = out as usize + 32 * i;
                 let mut ev = [0u8; 32];
                 ev[0..8].copy_from_slice(&ud.to_le_bytes());
@@ -1371,7 +1344,7 @@ pub(super) fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
                 ev[16..24].copy_from_slice(&nb.to_le_bytes());
                 vm.mem_write(b, &ev);
             }
-            vm.mem_write_u32(nevents as usize, ev_count as u32);
+            vm.mem_write_u32(nevents as usize, ready.len() as u32);
             Ok(ESUCCESS)
         },
     )?;

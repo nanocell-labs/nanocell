@@ -547,9 +547,26 @@ impl Drop for ReadOnlyMmap {
     }
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SharedMmapKey {
+    dev: u64,
+    ino: u64,
+    len: u64,
+}
+
+#[cfg(unix)]
+fn shared_ro_mmap_registry() -> &'static Mutex<HashMap<SharedMmapKey, std::sync::Weak<ReadOnlyMmap>>>
+{
+    static REG: OnceLock<Mutex<HashMap<SharedMmapKey, std::sync::Weak<ReadOnlyMmap>>>> =
+        OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub(crate) struct ReadOnlyFileDisk {
     #[cfg(unix)]
-    mmap: Option<ReadOnlyMmap>,
+    mmap: Option<Arc<ReadOnlyMmap>>,
+    _shared_handle: Option<Arc<dax_ro::DaxFileHandle>>,
     file: Arc<File>,
     size: u64,
 }
@@ -558,13 +575,67 @@ impl ReadOnlyFileDisk {
     pub(crate) fn from_file(file: Arc<File>) -> Result<Self> {
         let size = file.metadata()?.len();
         #[cfg(unix)]
-        let mmap = ReadOnlyMmap::map_file(&file, size);
+        let mmap = Self::get_or_map_shared(&file, size);
         Ok(Self {
             #[cfg(unix)]
             mmap,
+            _shared_handle: None,
             file,
             size,
         })
+    }
+
+    /// Open a read-only image sharing a single deduplicated host `File` descriptor and a single
+    /// process-wide `PROT_READ | MAP_SHARED` mmap across all concurrent VMs (zero locks and zero
+    /// syscalls on every block read).
+    pub(crate) fn open_shared(path: &Path) -> Result<Arc<Self>> {
+        let handle = dax_ro::DaxFileHandle::open_shared(path)
+            .map_err(|e| format_err!("open shared read-only disk {}: {e}", path.display()))?;
+        let file = Arc::clone(handle.file());
+        let size = handle.len();
+        #[cfg(unix)]
+        let mmap = Self::get_or_map_shared(&file, size);
+        Ok(Arc::new(Self {
+            #[cfg(unix)]
+            mmap,
+            _shared_handle: Some(handle),
+            file,
+            size,
+        }))
+    }
+
+    #[cfg(unix)]
+    fn get_or_map_shared(file: &File, size: u64) -> Option<Arc<ReadOnlyMmap>> {
+        use std::os::unix::fs::MetadataExt;
+        if size == 0 {
+            return None;
+        }
+        let meta = file.metadata().ok()?;
+        let key = SharedMmapKey {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: size,
+        };
+        let mut reg = lock_or_recover(shared_ro_mmap_registry());
+        if let Some(existing) = reg.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Some(existing);
+        }
+        if reg.len() > 256 {
+            reg.retain(|_, w| w.strong_count() > 0);
+        }
+        let mapped = Arc::new(ReadOnlyMmap::map_file(file, size)?);
+        reg.insert(key, Arc::downgrade(&mapped));
+        Some(mapped)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file_arc(&self) -> &Arc<File> {
+        &self.file
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn mmap_ptr(&self) -> Option<*const u8> {
+        self.mmap.as_ref().map(|m| m.ptr)
     }
 }
 
@@ -2255,224 +2326,6 @@ pub(crate) fn open_lazy_erofs_disk(
     Ok(Arc::new(disk))
 }
 
-// ==================== DAX Zero-Double-Cache Read-Only Disk (/dev/wda) ====================
-
-#[allow(dead_code)]
-enum DaxDiskBacking {
-    /// Active zero-copy `MAP_SHARED | PROT_READ` DAX window with transparent fallback if all
-    /// aperture slots are momentarily pinned (`DaxError::AllSlotsPinned`).
-    Dax {
-        window: dax_ro::DaxRoWindow,
-        fallback: ReadOnlyFileDisk,
-    },
-    /// Automatic fallback when running on non-zero-copy hosts (e.g. Windows), empty files, or
-    /// when the supplied [`dax_ro::DaxAperture`] is full/unavailable.
-    Fallback(ReadOnlyFileDisk),
-}
-
-/// Read-only [`BlockDevice`] backed by [`dax_ro::DaxRoWindow`] + [`dax_ro::DaxAperture`] with
-/// automatic fallback to [`ReadOnlyFileDisk`].
-///
-/// Maps read-only `.erofs` images (`alpine.erofs`, `debian.erofs`) through a deduplicated
-/// [`dax_ro::DaxFileHandle`] into hardware-enforced `PROT_READ` `MAP_SHARED` OS page-cache
-/// slots so multiple concurrent VMs share a single physical OS page-cache copy with zero `pread`
-/// syscalls and zero per-VM buffer duplication.
-#[allow(dead_code)]
-pub(crate) struct DaxReadOnlyFileDisk {
-    handle: Arc<dax_ro::DaxFileHandle>,
-    backing: DaxDiskBacking,
-}
-
-#[allow(dead_code)]
-impl DaxReadOnlyFileDisk {
-    /// Open `path` strictly read-only via the shared [`dax_ro::DaxFileHandle`] registry and attach
-    /// it to `aperture` (or a fresh owned `DaxAperture` when `None`), falling back cleanly to
-    /// [`ReadOnlyFileDisk`] on Windows or when the aperture is unavailable/full.
-    pub(crate) fn open(
-        path: &Path,
-        aperture: Option<Arc<dax_ro::DaxAperture>>,
-    ) -> Result<Self> {
-        let handle = dax_ro::DaxFileHandle::open_shared(path)
-            .map_err(|e| format_err!("open DAX read-only disk {}: {e}", path.display()))?;
-        Self::from_handle(handle, aperture)
-    }
-
-    /// Wrap an already-opened read-only host [`File`] in a [`DaxReadOnlyFileDisk`], deduplicating
-    /// by inode on Unix and automatically falling back to [`ReadOnlyFileDisk`] if DAX is
-    /// unavailable.
-    pub(crate) fn from_file(
-        file: Arc<File>,
-        aperture: Option<Arc<dax_ro::DaxAperture>>,
-    ) -> Result<Self> {
-        let handle = dax_ro::DaxFileHandle::from_file(file)
-            .map_err(|e| format_err!("register DAX read-only disk file: {e}"))?;
-        Self::from_handle(handle, aperture)
-    }
-
-    /// Attach an existing shared [`dax_ro::DaxFileHandle`] into `aperture` (or a new owned
-    /// default aperture when `None`), automatically falling back to [`ReadOnlyFileDisk`] on
-    /// non-zero-copy platforms, zero-byte files, or when aperture registration fails.
-    pub(crate) fn from_handle(
-        handle: Arc<dax_ro::DaxFileHandle>,
-        aperture: Option<Arc<dax_ro::DaxAperture>>,
-    ) -> Result<Self> {
-        let fallback = ReadOnlyFileDisk::from_file(Arc::clone(handle.file()))?;
-        let backing = if dax_ro::supports_zero_copy_dax() && !handle.is_empty() {
-            let resolved_aperture = match aperture {
-                Some(ap) => Some(ap),
-                None => dax_ro::DaxAperture::new_owned(dax_ro::DaxConfig::tiny_256())
-                    .ok()
-                    .map(Arc::new),
-            };
-            match resolved_aperture
-                .and_then(|ap| dax_ro::DaxRoWindow::attach(ap, Arc::clone(&handle)).ok())
-            {
-                Some(window) => DaxDiskBacking::Dax { window, fallback },
-                None => DaxDiskBacking::Fallback(fallback),
-            }
-        } else {
-            DaxDiskBacking::Fallback(fallback)
-        };
-        Ok(Self { handle, backing })
-    }
-
-    /// Shared deduplicated [`dax_ro::DaxFileHandle`] backing this read-only disk.
-    #[inline]
-    pub(crate) fn file_handle(&self) -> &Arc<dax_ro::DaxFileHandle> {
-        &self.handle
-    }
-
-    /// Returns `true` when zero-copy `PROT_READ` DAX window reads are active (`false` in fallback
-    /// mode).
-    #[inline]
-    pub(crate) fn is_dax_active(&self) -> bool {
-        matches!(self.backing, DaxDiskBacking::Dax { .. })
-    }
-
-    /// Expose [`dax_ro::DaxWindowInfo`] so guest/host code can map read-only blocks zero-copy
-    /// directly from the shared DAX aperture (`None` when running in fallback mode).
-    #[inline]
-    pub(crate) fn dax_window_info(&self) -> Option<dax_ro::DaxWindowInfo> {
-        match &self.backing {
-            DaxDiskBacking::Dax { window, .. } => Some(window.window_info()),
-            DaxDiskBacking::Fallback(_) => None,
-        }
-    }
-
-    /// Access the underlying [`dax_ro::DaxRoWindow`] when DAX is active.
-    #[inline]
-    pub(crate) fn dax_window(&self) -> Option<&dax_ro::DaxRoWindow> {
-        match &self.backing {
-            DaxDiskBacking::Dax { window, .. } => Some(window),
-            DaxDiskBacking::Fallback(_) => None,
-        }
-    }
-
-    /// Snapshot live DAX telemetry from the bound aperture (`None` when running in fallback mode).
-    #[inline]
-    pub(crate) fn dax_stats(&self) -> Option<dax_ro::DaxStatsSnapshot> {
-        match &self.backing {
-            DaxDiskBacking::Dax { window, .. } => Some(window.stats()),
-            DaxDiskBacking::Fallback(_) => None,
-        }
-    }
-}
-
-impl BlockDevice for DaxReadOnlyFileDisk {
-    fn size(&self) -> u64 {
-        self.handle.len()
-    }
-
-    fn read_only(&self) -> bool {
-        true
-    }
-
-    fn flags(&self) -> u32 {
-        F_RO | F_ANY_CPU
-    }
-
-    fn read_at(&self, off: u64, dst: &mut [u8]) -> io::Result<()> {
-        match &self.backing {
-            DaxDiskBacking::Dax { window, fallback } => match window.read_at(off, dst) {
-                Ok(()) => Ok(()),
-                Err(dax_ro::DaxError::AllSlotsPinned) => fallback.read_at(off, dst),
-                Err(dax_ro::DaxError::OutOfBounds { .. }) => Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF reading DAX block device",
-                )),
-                Err(dax_ro::DaxError::Io(e)) => Err(e),
-                Err(other) => Err(io::Error::other(other.to_string())),
-            },
-            DaxDiskBacking::Fallback(fallback) => fallback.read_at(off, dst),
-        }
-    }
-
-    fn read_streaming(
-        &self,
-        off: u64,
-        len: usize,
-        sink: &mut dyn FnMut(&[u8]),
-        zero_sink: &mut dyn FnMut(usize),
-    ) -> io::Result<()> {
-        match &self.backing {
-            DaxDiskBacking::Dax { window, fallback } => {
-                let mut emitted = 0usize;
-                match window.read_streaming(off, len, &mut |chunk| {
-                    emitted += chunk.len();
-                    sink(chunk);
-                }) {
-                    Ok(()) => Ok(()),
-                    Err(dax_ro::DaxError::AllSlotsPinned) => fallback.read_streaming(
-                        off + emitted as u64,
-                        len - emitted,
-                        sink,
-                        zero_sink,
-                    ),
-                    Err(dax_ro::DaxError::OutOfBounds { .. }) => Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "read outside disk",
-                    )),
-                    Err(dax_ro::DaxError::Io(e)) => Err(e),
-                    Err(other) => Err(io::Error::other(other.to_string())),
-                }
-            }
-            DaxDiskBacking::Fallback(fallback) => {
-                fallback.read_streaming(off, len, sink, zero_sink)
-            }
-        }
-    }
-
-    fn write_at(&self, _off: u64, _src: &[u8]) -> io::Result<()> {
-        Err(erofs_error())
-    }
-
-    fn flush(&self) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn discard(&self, _off: u64, _len: u64) -> io::Result<()> {
-        Err(erofs_error())
-    }
-
-    fn write_zeroes(&self, _off: u64, _len: u64) -> io::Result<()> {
-        Err(erofs_error())
-    }
-
-    fn close(&self) {}
-}
-
-/// Open a read-only `.erofs` image as a zero-double-cache [`DaxReadOnlyFileDisk`] (automatically
-/// sharing one deduplicated [`dax_ro::DaxFileHandle`] and host OS page-cache copy across
-/// concurrent VMs, with clean automatic fallback to [`ReadOnlyFileDisk`] on Windows or when DAX
-/// aperture resources are unavailable).
-#[allow(dead_code)]
-pub(crate) fn open_dax_readonly_disk(
-    path: &Path,
-    aperture: Option<Arc<dax_ro::DaxAperture>>,
-) -> Result<Arc<DaxReadOnlyFileDisk>> {
-    Ok(Arc::new(DaxReadOnlyFileDisk::open(path, aperture)?))
-}
-
 // ==================== Lock-Free Shared I/O Ring Block Adapter & Driver ====================
 
 #[allow(dead_code)]
@@ -3805,30 +3658,18 @@ mod tests {
         image[sentinel_off..sentinel_off + 8].copy_from_slice(b"EROFSDAX");
         fs::write(&erofs_path, &image).unwrap();
 
-        // Two concurrent VMs independently opening the same `.erofs` image with separate apertures.
-        let vm1 = open_dax_readonly_disk(&erofs_path, None).unwrap();
-        let vm2 = open_dax_readonly_disk(&erofs_path, None).unwrap();
+        // Two concurrent VMs independently opening the same `.erofs` image share 1 FD + 1 mmap.
+        let vm1 = ReadOnlyFileDisk::open_shared(&erofs_path).unwrap();
+        let vm2 = ReadOnlyFileDisk::open_shared(&erofs_path).unwrap();
 
-        // Exact same deduplicated `DaxFileHandle` & underlying `File` shared across both VMs!
-        assert!(Arc::ptr_eq(vm1.file_handle(), vm2.file_handle()));
-        assert!(Arc::ptr_eq(vm1.file_handle().file(), vm2.file_handle().file()));
+        assert!(Arc::ptr_eq(vm1.file_arc(), vm2.file_arc()));
+        #[cfg(unix)]
+        assert_eq!(vm1.mmap_ptr(), vm2.mmap_ptr());
         assert_eq!(vm1.size(), total_len as u64);
         assert!(vm1.read_only());
         assert_eq!(vm1.flags(), F_RO | F_ANY_CPU);
 
-        if dax_ro::supports_zero_copy_dax() {
-            assert!(vm1.is_dax_active());
-            assert!(vm2.is_dax_active());
-            let info1 = vm1.dax_window_info().expect("VM 1 DAX window info");
-            let info2 = vm2.dax_window_info().expect("VM 2 DAX window info");
-            assert!(info1.zero_copy_active);
-            assert!(info2.zero_copy_active);
-            assert_eq!(info1.file_len, total_len as u64);
-            assert_eq!(info2.file_len, total_len as u64);
-            assert_ne!(info1.host_base_addr, info2.host_base_addr);
-        }
-
-        // Cross-slot unaligned read + tail read on both VMs directly from pinned PROT_READ slices.
+        // Cross-slot unaligned read + tail read on both VMs directly from shared PROT_READ mmap.
         let cross_off = (slot_bytes - 333) as u64;
         let cross_len = slot_bytes + 333 + 1234;
         let mut buf1 = vec![0u8; cross_len];
@@ -3859,92 +3700,14 @@ mod tests {
         assert!(vm1.write_zeroes(0, 4096).is_err());
         vm1.flush().unwrap();
 
-        // Live OS physical page-cache sharing proof on Unix: pinning slot 0 in both VMs and
-        // mutating the host file in-place makes the update instantaneously visible in BOTH VMs'
-        // already-pinned `PROT_READ` slices with 0 `pread` syscalls!
-        #[cfg(any(
-            target_os = "macos",
-            all(target_os = "linux", target_pointer_width = "64")
-        ))]
-        {
-            let pin1 = vm1
-                .dax_window()
-                .unwrap()
-                .map_and_pin_slot(0, slot_bytes)
-                .unwrap();
-            let pin2 = vm2
-                .dax_window()
-                .unwrap()
-                .map_and_pin_slot(0, slot_bytes)
-                .unwrap();
-            assert_ne!(pin1.as_ptr(), pin2.as_ptr());
-            assert_eq!(&pin1.as_slice()[sentinel_off..sentinel_off + 8], b"EROFSDAX");
-            assert_eq!(&pin2.as_slice()[sentinel_off..sentinel_off + 8], b"EROFSDAX");
-
-            {
-                let mut writer = OpenOptions::new().write(true).open(&erofs_path).unwrap();
-                writer.seek(SeekFrom::Start(sentinel_off as u64)).unwrap();
-                writer.write_all(b"1PHYSPAG").unwrap();
-                writer.flush().unwrap();
-            }
-            assert_eq!(&pin1.as_slice()[sentinel_off..sentinel_off + 8], b"1PHYSPAG");
-            assert_eq!(&pin2.as_slice()[sentinel_off..sentinel_off + 8], b"1PHYSPAG");
-
-            let st1 = vm1.dax_stats().unwrap();
-            assert!(st1.dax_hits >= 1);
-            assert!(st1.bytes_saved_vs_copy >= total_len as u64);
-        }
+        // Empty 0-byte image opens cleanly without error.
+        let empty_path = dir.path().join("empty.erofs");
+        File::create(&empty_path).unwrap();
+        let empty_disk = ReadOnlyFileDisk::open_shared(&empty_path).unwrap();
+        assert_eq!(empty_disk.size(), 0);
 
         vm1.close();
         vm2.close();
-    }
-
-    #[test]
-    fn dax_readonly_disk_falls_back_gracefully_when_aperture_is_full_or_pinned() {
-        let dir = tempfile::tempdir().unwrap();
-        let slot_bytes = dax_ro::os_page_size().max(dax_ro::DEFAULT_SLOT_BYTES);
-
-        // 1. Empty 0-byte image falls back cleanly to ReadOnlyFileDisk without error.
-        let empty_path = dir.path().join("empty.erofs");
-        File::create(&empty_path).unwrap();
-        let empty_disk = open_dax_readonly_disk(&empty_path, None).unwrap();
-        assert!(!empty_disk.is_dax_active());
-        assert!(empty_disk.dax_window_info().is_none());
-        assert_eq!(empty_disk.size(), 0);
-
-        // 2. Single-slot aperture whose only slot is pinned: `DaxReadOnlyFileDisk::read_at` and
-        //    `read_streaming` transparently fall back instead of failing with `AllSlotsPinned`!
-        let img_path = dir.path().join("pinned-fallback.erofs");
-        let data: Vec<u8> = (0..(slot_bytes * 2)).map(|i| (i.wrapping_mul(13)) as u8).collect();
-        fs::write(&img_path, &data).unwrap();
-
-        let tiny_cfg = dax_ro::DaxConfig::new(slot_bytes, slot_bytes).unwrap();
-        let tiny_ap = Arc::new(dax_ro::DaxAperture::new_owned(tiny_cfg).unwrap());
-        let disk = open_dax_readonly_disk(&img_path, Some(Arc::clone(&tiny_ap))).unwrap();
-
-        if let Some(win) = disk.dax_window() {
-            // Pin the only slot in the aperture with chunk 0.
-            let _pin = win.map_and_pin_slot(0, slot_bytes).unwrap();
-            // Reading chunk 1 would fail with `AllSlotsPinned` in DAX, so fallback must serve it!
-            let mut chunk1 = vec![0u8; slot_bytes];
-            disk.read_at(slot_bytes as u64, &mut chunk1).unwrap();
-            assert_eq!(chunk1, &data[slot_bytes..]);
-
-            // Cross-slot streaming read spanning pinned slot 0 + fallback slot 1 must emit exact bytes.
-            let streamed = std::cell::RefCell::new(Vec::with_capacity(data.len()));
-            disk.read_streaming(
-                0,
-                data.len(),
-                &mut |s| streamed.borrow_mut().extend_from_slice(s),
-                &mut |z| {
-                    let mut v = streamed.borrow_mut();
-                    let n = v.len() + z;
-                    v.resize(n, 0);
-                },
-            )
-            .unwrap();
-            assert_eq!(streamed.into_inner(), data);
-        }
     }
 
     #[test]
@@ -3978,7 +3741,7 @@ mod tests {
         let ro_path = dir.path().join("ro.erofs");
         let ro_bytes: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 29) & 0xFF) as u8).collect();
         fs::write(&ro_path, &ro_bytes).unwrap();
-        let dev0: Arc<dyn BlockDevice> = open_dax_readonly_disk(&ro_path, None).unwrap();
+        let dev0: Arc<dyn BlockDevice> = ReadOnlyFileDisk::open_shared(&ro_path).unwrap();
 
         // dev 1: MemCowDisk
         let dev1: Arc<dyn BlockDevice> = Arc::new(MemCowDisk::from_kwsparse(&sample_kwsparse()).unwrap());
