@@ -2372,19 +2372,38 @@ fn kernel_variant_selection_urls_digests_and_cache_isolation() {
         assert_eq!(DEFAULT_BUNDLE_SHA256, DEFAULT_HEADLESS_BUNDLE_SHA256);
         assert_eq!(
             KernelVariant::Headless.default_sha256(),
-            "c2a22ed4d6175c4bbce672dc7a6f0b834a70f55d5dc4ed9ab5ae001d0b163da2"
+            DEFAULT_HEADLESS_BUNDLE_SHA256
         );
         assert_eq!(
             KernelVariant::HeadlessCont.default_sha256(),
-            "c27959c50b21081f5234be5db57db654eacc7f0388a110b7be0856ca87ee578f"
+            DEFAULT_HEADLESS_CONT_BUNDLE_SHA256
         );
         assert_eq!(
             KernelVariant::Micro.default_sha256(),
-            "4a458b3413e60c85d97e067f9d03060a584be8c73d820c2b12849c7db054fbf5"
+            DEFAULT_MICRO_BUNDLE_SHA256
         );
         assert_eq!(
             KernelVariant::Full.default_sha256(),
-            "12ea770563c5669bce913e98ec00a1faa43c750204912c29584b7aebd6d61a44"
+            DEFAULT_FULL_BUNDLE_SHA256
+        );
+        let digests = [
+            KernelVariant::Headless.default_sha256(),
+            KernelVariant::HeadlessCont.default_sha256(),
+            KernelVariant::Micro.default_sha256(),
+            KernelVariant::Full.default_sha256(),
+        ];
+        for digest in digests {
+            assert_eq!(digest.len(), 64, "invalid SHA-256 length: {digest}");
+            assert!(
+                digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "invalid lowercase hex SHA-256: {digest}"
+            );
+        }
+        assert_eq!(
+            digests.into_iter().collect::<std::collections::HashSet<_>>().len(),
+            4
         );
 
         assert_eq!(KernelVariant::from_env_value(None), KernelVariant::Headless);
