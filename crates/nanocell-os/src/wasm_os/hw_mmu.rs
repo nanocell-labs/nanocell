@@ -16,7 +16,14 @@
 //!   backing at VM boot so `memory 1` aliases `memory 0` via `mmap(MAP_SHARED | MAP_FIXED,
 //!   memfd, mem0_off)` (`4 KiB` gran) and `MMU_OP_DISCARD` reclaims physical pages via
 //!   `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`.
-//! - **Windows / other platforms**: cleanly disables hardware MMU (`gran = 0`, no 4 GiB
+//! - **Windows (10 1803+ / 11 / Server 2019+)**: dynamically resolves `VirtualAlloc2`,
+//!   `MapViewOfFile3`, `UnmapViewOfFileEx`, and `DiscardVirtualMemory` from `kernelbase.dll`
+//!   via `GetProcAddress` (zero extra crate dependencies or SDK link requirements); backs
+//!   `memory 0` with an anonymous `CreateFileMappingW(SEC_RESERVE)` section view and maps
+//!   64 KiB `memory 1` slots via lazy placeholder splitting + 4 KiB `VirtualProtect` sub-page
+//!   precision. Disabled by default (`65536`-byte mapping granularity fails the 4 KiB
+//!   default gate until benchmarked on Windows) and enabled explicitly via `NANOCELL_OS_HW_MMU=1`.
+//! - **Other platforms**: cleanly disables hardware MMU (`gran = 0`, no 4 GiB
 //!   `SharedMemory` allocated), falling back seamlessly to `kwemu`'s software D-TLB with
 //!   zero warnings.
 
@@ -24,7 +31,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wasmtime::MemoryType;
 use wasmtime::{Engine, SharedMemory};
 
@@ -39,9 +46,9 @@ pub(crate) use crate::wasm_os::asid_cache::{
 use crate::wasm_os::sync_util::lock_or_recover;
 
 /// Fixed 4 GiB size of `memory 1` (`env.guest_va`, 65536 Wasm 64 KiB pages).
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 pub(crate) const APERTURE_PAGES: u32 = 65_536;
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 pub(crate) const APERTURE_BYTES: usize = 1usize << 32;
 
 // `unkernel.kw_host_jit_mmu(op, a, b, c) -> i32` operation codes.
@@ -123,13 +130,25 @@ pub(crate) struct Mem0Backing {
     file_backed_cow: AtomicBool,
     #[cfg(target_os = "linux")]
     memfd: i32,
+    #[cfg(target_os = "windows")]
+    raw_base: usize,
+    #[cfg(target_os = "windows")]
+    total_bytes: usize,
+    #[cfg(target_os = "windows")]
+    mapping_handle: usize,
+    /// Keeps Wasmtime's underlying `SharedMemory` alive until AFTER `Mem0Backing::drop`
+    /// unmaps the `MapViewOfFile3` section view and coalesces placeholders back into a single
+    /// region so Wasmtime's `Mmap::drop` (`VirtualFree(raw_base, 0, MEM_RELEASE)`) succeeds.
+    #[cfg(target_os = "windows")]
+    _memory_keepalive: SharedMemory,
 }
 
 impl Mem0Backing {
     /// Attach to a freshly allocated, idle `SharedMemory` (`vm.memory`) before any vCPU
-    /// thread starts. Returns `None` on unsupported OSes (e.g. Windows), when disabled via
-    /// `NANOCELL_OS_HW_MMU=0` or the coarse-page default gate, or if OS setup fails
-    /// (triggering clean SW D-TLB fallback).
+    /// thread starts. Returns `None` on unsupported OSes, when disabled via
+    /// `NANOCELL_OS_HW_MMU=0` or the coarse-page default gate (e.g. Apple Silicon 16 KiB or
+    /// Windows 64 KiB mapping granularity), or if OS setup fails (triggering clean SW D-TLB
+    /// fallback).
     pub(crate) fn attach(memory: &SharedMemory, memory_bytes: usize) -> Option<Arc<Self>> {
         if !hw_mmu_enabled_by_env() || memory_bytes == 0 {
             return None;
@@ -138,9 +157,9 @@ impl Mem0Backing {
     }
 
     /// Unconditionally attach the OS hardware-MMU backing in unit tests, bypassing the
-    /// coarse-page default gate so macOS Apple Silicon (16 KiB) still tests the full OS
-    /// aliasing backend under `cargo test`.
-    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    /// coarse-page default gate so macOS Apple Silicon (16 KiB) and Windows (64 KiB) still
+    /// test the full OS aliasing backend under `cargo test`.
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     pub(crate) fn attach_for_test(
         memory: &SharedMemory,
         memory_bytes: usize,
@@ -162,11 +181,12 @@ impl Mem0Backing {
         self.file_backed_cow.load(Ordering::Acquire)
     }
 
-    /// Returns `true` when `memory 0` is backed by a `MAP_SHARED` `memfd` overlay (Linux).
-    /// Snapshot restore must populate `mem0` in-place rather than replacing the VMA with a
-    /// `MAP_PRIVATE` file mapping so `memory 1` aliases remain coherent.
+    /// Returns `true` when `memory 0` is backed by a shared section/memfd overlay (Linux
+    /// `memfd_create` or Windows `CreateFileMappingW`). Snapshot restore must populate `mem0`
+    /// in-place rather than replacing the VMA with a `MAP_PRIVATE` file mapping so `memory 1`
+    /// aliases remain coherent.
     pub(crate) fn uses_memfd_overlay(&self) -> bool {
-        cfg!(target_os = "linux")
+        cfg!(any(target_os = "linux", target_os = "windows"))
     }
 
     /// Reclaim physical host RAM for `memory 0` `[off, off + len)` by inward-aligning to the
@@ -197,7 +217,7 @@ impl Mem0Backing {
             return (1, 0, 0);
         }
         let advised_len = hi - lo;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             let rc = os::discard_mem0(self, lo, advised_len);
             if rc == 1 {
@@ -206,7 +226,7 @@ impl Mem0Backing {
                 (rc, 0, 0)
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             let _ = (self.base, end, lo, advised_len);
             (1, 0, 0)
@@ -248,6 +268,13 @@ impl Drop for Mem0Backing {
                 let _ = libc::close(self.memfd);
             }
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for Mem0Backing {
+    fn drop(&mut self) {
+        os::teardown_mem0(self);
     }
 }
 
@@ -332,13 +359,27 @@ enum ProtectClass {
 }
 
 struct ApertureState {
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+        allow(dead_code)
+    )]
     base: usize,
     size: usize,
     /// Exact sorted, disjoint, PA+prot-coalesced live mapping shadow of `memory 1`:
     /// `start_va -> LiveInterval { len, mem0_off, prot }`.
     shadow: BTreeMap<u64, LiveInterval>,
     stats: HwMmuStats,
+    #[cfg(target_os = "windows")]
+    raw_base: usize,
+    #[cfg(target_os = "windows")]
+    total_bytes: usize,
+    /// Windows placeholder sub-region tracker within `[0, APERTURE_BYTES)`:
+    /// `start_va -> len`. Starts as `{0: 4 GiB}` and splits lazily into 64 KiB slots.
+    #[cfg(target_os = "windows")]
+    placeholders: BTreeMap<u64, u64>,
+    /// Active 64 KiB `MapViewOfFile3` views in `memory 1`: `slot_va -> 65536`.
+    #[cfg(target_os = "windows")]
+    mapped_views: BTreeMap<u64, u64>,
 }
 
 struct AsidController {
@@ -738,7 +779,7 @@ impl HwMmuAperture {
         }
         let mut unmapped_bytes = 0u64;
         for (va_lo, va_len) in to_unmap {
-            if os::unmap(&st, va_lo, va_len) == 1 {
+            if os::unmap(&mut st, va_lo, va_len) == 1 {
                 shadow_remove(&mut st.shadow, va_lo, va_len);
                 unmapped_bytes = unmapped_bytes.saturating_add(va_len);
             }
@@ -836,7 +877,7 @@ impl HwMmuAperture {
         }
 
         st.stats.alias_map_syscalls += 1;
-        let rc = os::alias_map(&self.mem0, &st, guest_va, mem0_off, len, prot);
+        let rc = os::alias_map(&self.mem0, &mut st, guest_va, mem0_off, len, prot);
         if rc == 1 {
             shadow_insert(&mut st.shadow, guest_va, len, mem0_off, prot);
             1
@@ -903,7 +944,7 @@ impl HwMmuAperture {
         let unmap_len = unmap_hi - unmap_lo;
 
         st.stats.unmap_syscalls += 1;
-        let rc = os::unmap(&st, unmap_lo, unmap_len);
+        let rc = os::unmap(&mut st, unmap_lo, unmap_len);
         if rc == 1 {
             shadow_remove(&mut st.shadow, unmap_lo, unmap_len);
         }
@@ -1001,7 +1042,7 @@ impl HwMmuAperture {
             let end = va.saturating_add(iv.len);
             if !run_entries.is_empty() && va > run_end {
                 syscalls += 1;
-                if os::unmap(&st, run_start, run_end - run_start) != 1 {
+                if os::unmap(&mut st, run_start, run_end - run_start) != 1 {
                     for (f_va, f_iv) in run_entries.drain(..) {
                         failed.insert(f_va, f_iv);
                     }
@@ -1021,7 +1062,7 @@ impl HwMmuAperture {
 
         if !run_entries.is_empty() {
             syscalls += 1;
-            if os::unmap(&st, run_start, run_end - run_start) != 1 {
+            if os::unmap(&mut st, run_start, run_end - run_start) != 1 {
                 for (f_va, f_iv) in run_entries.drain(..) {
                     failed.insert(f_va, f_iv);
                 }
@@ -1051,6 +1092,11 @@ impl HwMmuAperture {
 impl Drop for HwMmuAperture {
     fn drop(&mut self) {
         let _ = self.reset();
+        #[cfg(target_os = "windows")]
+        {
+            let mut st = lock_or_recover(&self.state);
+            os::teardown_aperture(&mut st);
+        }
     }
 }
 
@@ -1325,6 +1371,55 @@ fn count_coalesced_va_runs(map: &BTreeMap<u64, LiveInterval>) -> usize {
     runs
 }
 
+/// Check whether `[slot_va, slot_va + gran)` needs splitting out of an enclosing Windows
+/// placeholder interval. Returns `Ok(None)` if already an exact `gran`-byte placeholder,
+/// `Ok(Some((p_start, p_len)))` if splitting is needed, or `Err(())` if not covered.
+#[cfg(any(target_os = "windows", test))]
+fn plan_placeholder_split(
+    placeholders: &BTreeMap<u64, u64>,
+    slot_va: u64,
+    gran: u64,
+) -> std::result::Result<Option<(u64, u64)>, ()> {
+    if gran == 0 {
+        return Err(());
+    }
+    let slot_end = slot_va.checked_add(gran).ok_or(())?;
+    let Some((&p_start, &p_len)) = placeholders.range(..=slot_va).next_back() else {
+        return Err(());
+    };
+    let p_end = p_start.checked_add(p_len).ok_or(())?;
+    if slot_end > p_end {
+        return Err(());
+    }
+    if p_start == slot_va && p_len == gran {
+        Ok(None)
+    } else {
+        Ok(Some((p_start, p_len)))
+    }
+}
+
+/// Record a completed `VirtualFree(MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)` split of
+/// `[slot_va, slot_va + gran)` out of `[p_start, p_start + p_len)`.
+#[cfg(any(target_os = "windows", test))]
+fn commit_placeholder_split(
+    placeholders: &mut BTreeMap<u64, u64>,
+    p_start: u64,
+    p_len: u64,
+    slot_va: u64,
+    gran: u64,
+) {
+    let p_end = p_start.saturating_add(p_len);
+    let slot_end = slot_va.saturating_add(gran);
+    placeholders.remove(&p_start);
+    if slot_va > p_start {
+        placeholders.insert(p_start, slot_va - p_start);
+    }
+    placeholders.insert(slot_va, gran);
+    if slot_end < p_end {
+        placeholders.insert(slot_end, p_end - slot_end);
+    }
+}
+
 // ===========================================================================
 // Platform backend: macOS (mach_vm_remap + mprotect + mmap)
 // ===========================================================================
@@ -1437,7 +1532,7 @@ mod os {
 
     pub(super) fn alias_map(
         mem0: &Mem0Backing,
-        st: &ApertureState,
+        st: &mut ApertureState,
         guest_va: u64,
         mem0_off: u64,
         len: u64,
@@ -1491,7 +1586,7 @@ mod os {
         1
     }
 
-    pub(super) fn unmap(st: &ApertureState, guest_va: u64, len: u64) -> i32 {
+    pub(super) fn unmap(st: &mut ApertureState, guest_va: u64, len: u64) -> i32 {
         let target = (st.base).wrapping_add(guest_va as usize) as *mut c_void;
         // SAFETY: `[target, target + len)` is page-aligned inside `guest_va`.
         let ptr = unsafe {
@@ -1707,7 +1802,7 @@ mod os {
 
     pub(super) fn alias_map(
         mem0: &Mem0Backing,
-        st: &ApertureState,
+        st: &mut ApertureState,
         guest_va: u64,
         mem0_off: u64,
         len: u64,
@@ -1731,7 +1826,7 @@ mod os {
         1
     }
 
-    pub(super) fn unmap(st: &ApertureState, guest_va: u64, len: u64) -> i32 {
+    pub(super) fn unmap(st: &mut ApertureState, guest_va: u64, len: u64) -> i32 {
         let target = (st.base).wrapping_add(guest_va as usize) as *mut c_void;
         // SAFETY: `[target, target + len)` is page-aligned inside `guest_va`.
         let ptr = unsafe {
@@ -1824,45 +1919,761 @@ mod os {
 }
 
 // ===========================================================================
-// Platform backend: Windows & other OSes (clean SW D-TLB fallback, gran = 0,
-// VirtualAlloc(MEM_RESET) RSS reclamation on Windows)
+// Platform backend: Windows (CreateFileMappingW + VirtualAlloc2 + MapViewOfFile3)
 // ===========================================================================
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
 mod os {
     use super::*;
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
 
-    #[cfg(target_os = "windows")]
-    mod win32 {
-        use core::ffi::c_void;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
+    const MEM_PRESERVE_PLACEHOLDER: u32 = 0x0000_0002;
+    const MEM_COMMIT: u32 = 0x0000_1000;
+    const MEM_RESERVE: u32 = 0x0000_2000;
+    const MEM_REPLACE_PLACEHOLDER: u32 = 0x0000_4000;
+    const MEM_RELEASE: u32 = 0x0000_8000;
+    const MEM_RESERVE_PLACEHOLDER: u32 = 0x0004_0000;
+    const MEM_RESET: u32 = 0x0008_0000;
 
-        pub const MEM_RESET: u32 = 0x0008_0000;
-        pub const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
+    const SEC_RESERVE: u32 = 0x0400_0000;
 
-        #[repr(C)]
-        pub struct SystemInfo {
-            pub oem_id: u32,
-            pub page_size: u32,
-            pub min_app_addr: *mut c_void,
-            pub max_app_addr: *mut c_void,
-            pub active_proc_mask: usize,
-            pub num_processors: u32,
-            pub processor_type: u32,
-            pub alloc_granularity: u32,
-            pub processor_level: u16,
-            pub processor_revision: u16,
-        }
+    /// Windows `MapViewOfFile3` section-view mapping granularity (64 KiB).
+    const WIN_GRANULARITY: u32 = 65_536;
+    /// Windows `VirtualProtect` and physical-page discard granularity (4 KiB).
+    const WIN_PAGE_SIZE: u32 = 4_096;
 
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            pub fn GetSystemInfo(lp_system_info: *mut SystemInfo);
-            pub fn VirtualAlloc(
-                lp_address: *mut c_void,
-                dw_size: usize,
-                fl_allocation_type: u32,
-                fl_protect: u32,
-            ) -> *mut c_void;
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct SystemInfo {
+        oem_id: u32,
+        page_size: u32,
+        min_app_addr: *mut c_void,
+        max_app_addr: *mut c_void,
+        active_proc_mask: usize,
+        num_processors: u32,
+        processor_type: u32,
+        alloc_granularity: u32,
+        processor_level: u16,
+        processor_revision: u16,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct MemoryBasicInformation {
+        base_address: *mut c_void,
+        allocation_base: *mut c_void,
+        allocation_protect: u32,
+        #[cfg(target_pointer_width = "64")]
+        partition_id: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        type_: u32,
+    }
+
+    type VirtualAlloc2Fn = unsafe extern "system" fn(
+        process: *mut c_void,
+        base_address: *mut c_void,
+        size: usize,
+        allocation_type: u32,
+        page_protection: u32,
+        extended_parameters: *mut c_void,
+        parameter_count: u32,
+    ) -> *mut c_void;
+
+    type MapViewOfFile3Fn = unsafe extern "system" fn(
+        file_mapping: *mut c_void,
+        process: *mut c_void,
+        base_address: *mut c_void,
+        offset: u64,
+        view_size: usize,
+        allocation_type: u32,
+        page_protection: u32,
+        extended_parameters: *mut c_void,
+        parameter_count: u32,
+    ) -> *mut c_void;
+
+    type UnmapViewOfFileExFn =
+        unsafe extern "system" fn(base_address: *mut c_void, unmap_flags: u32) -> i32;
+
+    type DiscardVirtualMemoryFn =
+        unsafe extern "system" fn(virtual_address: *mut c_void, size: usize) -> u32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        fn GetSystemInfo(lp_system_info: *mut SystemInfo);
+        fn CreateFileMappingW(
+            h_file: *mut c_void,
+            lp_attributes: *mut c_void,
+            fl_protect: u32,
+            dw_maximum_size_high: u32,
+            dw_maximum_size_low: u32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn VirtualAlloc(
+            lp_address: *mut c_void,
+            dw_size: usize,
+            fl_allocation_type: u32,
+            fl_protect: u32,
+        ) -> *mut c_void;
+        fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
+        fn VirtualProtect(
+            lp_address: *mut c_void,
+            dw_size: usize,
+            fl_new_protect: u32,
+            lpfl_old_protect: *mut u32,
+        ) -> i32;
+        fn VirtualQuery(
+            lp_address: *const c_void,
+            lp_buffer: *mut MemoryBasicInformation,
+            dw_length: usize,
+        ) -> usize;
+    }
+
+    struct WinPlaceholderApi {
+        virtual_alloc2: VirtualAlloc2Fn,
+        map_view_of_file3: MapViewOfFile3Fn,
+        unmap_view_of_file_ex: UnmapViewOfFileExFn,
+        discard_virtual_memory: Option<DiscardVirtualMemoryFn>,
+    }
+
+    fn placeholder_api() -> Option<&'static WinPlaceholderApi> {
+        static API: OnceLock<Option<WinPlaceholderApi>> = OnceLock::new();
+        API.get_or_init(|| {
+            // SAFETY: `GetModuleHandleA` and `GetProcAddress` are standard Win32 dynamic
+            // symbol lookups into `kernelbase.dll` (loaded in every Win32 process).
+            unsafe {
+                let kb = GetModuleHandleA(b"kernelbase.dll\0".as_ptr());
+                if kb.is_null() {
+                    return None;
+                }
+                let va2 = GetProcAddress(kb, b"VirtualAlloc2\0".as_ptr());
+                let mv3 = GetProcAddress(kb, b"MapViewOfFile3\0".as_ptr());
+                let umx = GetProcAddress(kb, b"UnmapViewOfFileEx\0".as_ptr());
+                if va2.is_null() || mv3.is_null() || umx.is_null() {
+                    return None;
+                }
+                let dvm = GetProcAddress(kb, b"DiscardVirtualMemory\0".as_ptr());
+                let discard_virtual_memory = if dvm.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const c_void, DiscardVirtualMemoryFn>(
+                        dvm,
+                    ))
+                };
+                Some(WinPlaceholderApi {
+                    virtual_alloc2: std::mem::transmute::<*const c_void, VirtualAlloc2Fn>(va2),
+                    map_view_of_file3: std::mem::transmute::<*const c_void, MapViewOfFile3Fn>(mv3),
+                    unmap_view_of_file_ex: std::mem::transmute::<*const c_void, UnmapViewOfFileExFn>(
+                        umx,
+                    ),
+                    discard_virtual_memory,
+                })
+            }
+        })
+        .as_ref()
+    }
+
+    fn prot_to_win(prot: u32) -> u32 {
+        match prot {
+            MMU_PROT_NONE => PAGE_NOACCESS,
+            MMU_PROT_R => PAGE_READONLY,
+            MMU_PROT_RW => PAGE_READWRITE,
+            _ => PAGE_NOACCESS,
         }
     }
+
+    /// Return Windows' hardware-MMU mapping granularity (`Some(65536)`) when `VirtualAlloc2`
+    /// + `MapViewOfFile3` + `UnmapViewOfFileEx` are available on Windows 10 1803+ / 11 /
+    /// Server 2019+. Because `default_hw_mmu_enabled_for_page_size(Some(65536))` returns
+    /// `false`, Windows defaults safely to the software D-TLB until benchmarked, while
+    /// `NANOCELL_OS_HW_MMU=1` activates the real Windows hardware MMU backend.
+    pub(super) fn detect_page_size() -> Option<u32> {
+        placeholder_api().map(|_| WIN_GRANULARITY)
+    }
+
+    /// Query the exact `[raw_base, raw_base + total_bytes)` bounds of Wasmtime's `VirtualAlloc`
+    /// reservation enclosing `[data_base, data_base + data_len)` (including any pre/post guard
+    /// pages) via `VirtualQuery`.
+    fn query_allocation_bounds(data_base: usize, data_len: usize) -> Option<(usize, usize)> {
+        let gran = WIN_GRANULARITY as usize;
+        if !data_base.is_multiple_of(gran) || !data_len.is_multiple_of(gran) {
+            return None;
+        }
+        let mut first: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+        // SAFETY: `first` is a zero-initialized POD struct passed to `VirtualQuery`.
+        let queried = unsafe {
+            VirtualQuery(
+                data_base as *const c_void,
+                &raw mut first,
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        if queried < std::mem::size_of::<MemoryBasicInformation>()
+            || first.allocation_base.is_null()
+        {
+            return None;
+        }
+        let raw_base = first.allocation_base as usize;
+        if raw_base > data_base || !raw_base.is_multiple_of(gran) {
+            return None;
+        }
+        let mut cur = raw_base;
+        loop {
+            let mut info: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+            // SAFETY: Walking contiguous sub-regions belonging to `raw_base`.
+            let n = unsafe {
+                VirtualQuery(
+                    cur as *const c_void,
+                    &raw mut info,
+                    std::mem::size_of::<MemoryBasicInformation>(),
+                )
+            };
+            if n < std::mem::size_of::<MemoryBasicInformation>()
+                || info.allocation_base as usize != raw_base
+                || info.region_size == 0
+            {
+                break;
+            }
+            cur = cur.checked_add(info.region_size)?;
+        }
+        let total_bytes = cur.checked_sub(raw_base)?;
+        let data_end = data_base.checked_add(data_len)?;
+        if data_end > cur || !total_bytes.is_multiple_of(gran) {
+            return None;
+        }
+        Some((raw_base, total_bytes))
+    }
+
+    /// Best-effort restoration of a standard `VirtualAlloc` reservation after a failed
+    /// placeholder re-reservation so Wasmtime's `Mmap::drop` can still cleanly release it.
+    unsafe fn restore_plain_reservation(
+        raw_base: usize,
+        total_bytes: usize,
+        data_base: usize,
+        commit_len: usize,
+    ) -> bool {
+        // SAFETY: Caller has released or coalesced `[raw_base, raw_base + total_bytes)`.
+        let r = unsafe {
+            VirtualAlloc(
+                raw_base as *mut c_void,
+                total_bytes,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+            )
+        };
+        if r.is_null() || r as usize != raw_base {
+            return false;
+        }
+        if commit_len > 0 {
+            let c = unsafe {
+                VirtualAlloc(
+                    data_base as *mut c_void,
+                    commit_len,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            return !c.is_null();
+        }
+        true
+    }
+
+    pub(super) fn attach_mem0(memory: &SharedMemory, memory_bytes: usize) -> Option<Mem0Backing> {
+        let api = placeholder_api()?;
+        let data_base = memory.data().as_ptr() as usize;
+        let (raw_base, total_bytes) = query_allocation_bounds(data_base, memory_bytes)?;
+        let pre_guard = data_base.checked_sub(raw_base)?;
+        let post_guard = total_bytes
+            .checked_sub(pre_guard)?
+            .checked_sub(memory_bytes)?;
+
+        let cap64 = memory_bytes as u64;
+        // SAFETY: Creating an anonymous pagefile-backed `SEC_RESERVE` section object.
+        let h_map = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null_mut(),
+                PAGE_READWRITE | SEC_RESERVE,
+                (cap64 >> 32) as u32,
+                cap64 as u32,
+                std::ptr::null(),
+            )
+        };
+        if h_map.is_null() {
+            return None;
+        }
+
+        // SAFETY: `memory` is freshly allocated and exclusively owned by the caller before any
+        // vCPU or Store runs. Replace Wasmtime's `VirtualAlloc` reservation with a placeholder
+        // reservation at the exact same `[raw_base, raw_base + total_bytes)` address so `memory 0`
+        // can be backed by `h_map` via `MapViewOfFile3` and aliased zero-copy into `memory 1`.
+        let proc = unsafe { GetCurrentProcess() };
+        if unsafe { VirtualFree(raw_base as *mut c_void, 0, MEM_RELEASE) } == 0 {
+            unsafe {
+                let _ = CloseHandle(h_map);
+            }
+            return None;
+        }
+
+        let reserved = unsafe {
+            (api.virtual_alloc2)(
+                proc,
+                raw_base as *mut c_void,
+                total_bytes,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if reserved.is_null() || reserved as usize != raw_base {
+            unsafe {
+                if !reserved.is_null() {
+                    let _ = VirtualFree(reserved, 0, MEM_RELEASE);
+                }
+                let _ = CloseHandle(h_map);
+                let _ = restore_plain_reservation(raw_base, total_bytes, data_base, memory_bytes);
+            }
+            return None;
+        }
+
+        if pre_guard > 0 || post_guard > 0 {
+            let split_ok = unsafe {
+                VirtualFree(
+                    data_base as *mut c_void,
+                    memory_bytes,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                )
+            };
+            if split_ok == 0 {
+                unsafe {
+                    let _ = VirtualFree(raw_base as *mut c_void, 0, MEM_RELEASE);
+                    let _ = CloseHandle(h_map);
+                    let _ =
+                        restore_plain_reservation(raw_base, total_bytes, data_base, memory_bytes);
+                }
+                return None;
+            }
+        }
+
+        let view = unsafe {
+            (api.map_view_of_file3)(
+                h_map,
+                proc,
+                data_base as *mut c_void,
+                0,
+                memory_bytes,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if view.is_null() || view as usize != data_base {
+            unsafe {
+                let _ = VirtualFree(
+                    raw_base as *mut c_void,
+                    total_bytes,
+                    MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+                );
+                let _ = VirtualFree(raw_base as *mut c_void, 0, MEM_RELEASE);
+                let _ = CloseHandle(h_map);
+                let _ = restore_plain_reservation(raw_base, total_bytes, data_base, memory_bytes);
+            }
+            return None;
+        }
+
+        let committed = unsafe {
+            VirtualAlloc(
+                data_base as *mut c_void,
+                memory_bytes,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if committed.is_null() {
+            unsafe {
+                let _ = (api.unmap_view_of_file_ex)(
+                    data_base as *mut c_void,
+                    MEM_PRESERVE_PLACEHOLDER,
+                );
+                let _ = VirtualFree(
+                    raw_base as *mut c_void,
+                    total_bytes,
+                    MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+                );
+                let _ = VirtualFree(raw_base as *mut c_void, 0, MEM_RELEASE);
+                let _ = CloseHandle(h_map);
+                let _ = restore_plain_reservation(raw_base, total_bytes, data_base, memory_bytes);
+            }
+            return None;
+        }
+
+        Some(Mem0Backing {
+            base: data_base,
+            len: memory_bytes,
+            page_size: WIN_PAGE_SIZE,
+            file_backed_cow: AtomicBool::new(false),
+            raw_base,
+            total_bytes,
+            mapping_handle: h_map as usize,
+            _memory_keepalive: memory.clone(),
+        })
+    }
+
+    pub(super) fn teardown_mem0(mem0: &mut Mem0Backing) {
+        // SAFETY: Called from `Mem0Backing::drop` while `mem0._memory_keepalive` still holds
+        // Wasmtime's `SharedMemory` alive and all `HwMmuAperture`s holding `Arc<Mem0Backing>`
+        // have already dropped. Unmaps the section view back into a placeholder and coalesces
+        // `[raw_base, raw_base + total_bytes)` into a single placeholder so Wasmtime's
+        // `Mmap::drop` (`VirtualFree(raw_base, 0, MEM_RELEASE)`) succeeds cleanly.
+        unsafe {
+            if let Some(api) = placeholder_api() {
+                let _ = (api.unmap_view_of_file_ex)(
+                    mem0.base as *mut c_void,
+                    MEM_PRESERVE_PLACEHOLDER,
+                );
+            }
+            if mem0.mapping_handle != 0 {
+                let _ = CloseHandle(mem0.mapping_handle as *mut c_void);
+                mem0.mapping_handle = 0;
+            }
+            let _ = VirtualFree(
+                mem0.raw_base as *mut c_void,
+                mem0.total_bytes,
+                MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+            );
+        }
+    }
+
+    pub(super) fn new_aperture(engine: &Engine, mem0: Arc<Mem0Backing>) -> Option<HwMmuAperture> {
+        let api = placeholder_api()?;
+        let ty = MemoryType::shared(APERTURE_PAGES, APERTURE_PAGES).ok()?;
+        let guest_va = SharedMemory::new(engine, ty).ok()?;
+        let data_base = guest_va.data().as_ptr() as usize;
+        if guest_va.data().len() != APERTURE_BYTES {
+            return None;
+        }
+        let (raw_base, total_bytes) = query_allocation_bounds(data_base, APERTURE_BYTES)?;
+        let pre_guard = data_base.checked_sub(raw_base)?;
+        let post_guard = total_bytes
+            .checked_sub(pre_guard)?
+            .checked_sub(APERTURE_BYTES)?;
+
+        // SAFETY: `guest_va` is freshly created and exclusively owned by this constructor.
+        // Replace its reservation at `[raw_base, raw_base + total_bytes)` with a `VirtualAlloc2`
+        // placeholder reservation (0 physical RAM) and isolate `[data_base, data_base + 4 GiB)`.
+        let proc = unsafe { GetCurrentProcess() };
+        if unsafe { VirtualFree(raw_base as *mut c_void, 0, MEM_RELEASE) } == 0 {
+            return None;
+        }
+        let reserved = unsafe {
+            (api.virtual_alloc2)(
+                proc,
+                raw_base as *mut c_void,
+                total_bytes,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if reserved.is_null() || reserved as usize != raw_base {
+            unsafe {
+                if !reserved.is_null() {
+                    let _ = VirtualFree(reserved, 0, MEM_RELEASE);
+                }
+                if !restore_plain_reservation(raw_base, total_bytes, data_base, 0) {
+                    // Prevent Wasmtime's `Mmap::drop` from panicking on an already-freed address.
+                    std::mem::forget(guest_va);
+                }
+            }
+            return None;
+        }
+
+        if pre_guard > 0 || post_guard > 0 {
+            let split_ok = unsafe {
+                VirtualFree(
+                    data_base as *mut c_void,
+                    APERTURE_BYTES,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                )
+            };
+            if split_ok == 0 {
+                // Single placeholder still intact at `raw_base`; `guest_va` drop frees it cleanly.
+                return None;
+            }
+        }
+
+        let mut placeholders = BTreeMap::new();
+        placeholders.insert(0u64, APERTURE_BYTES as u64);
+
+        Some(HwMmuAperture {
+            mem0,
+            guest_va,
+            granularity: WIN_GRANULARITY,
+            page_size: WIN_PAGE_SIZE,
+            state: Mutex::new(ApertureState {
+                base: data_base,
+                size: APERTURE_BYTES,
+                shadow: BTreeMap::new(),
+                stats: HwMmuStats::default(),
+                raw_base,
+                total_bytes,
+                placeholders,
+                mapped_views: BTreeMap::new(),
+            }),
+            asid_active: AtomicBool::new(false),
+            asid: Mutex::new(AsidController::new(u64::from(WIN_GRANULARITY))),
+        })
+    }
+
+    pub(super) fn teardown_aperture(st: &mut ApertureState) {
+        // SAFETY: Called from `HwMmuAperture::drop` before `self.guest_va` drops. Unmaps any
+        // remaining views back into placeholders and coalesces `[raw_base, raw_base + total_bytes)`
+        // into one placeholder so Wasmtime's `Mmap::drop` (`VirtualFree(raw_base, 0, MEM_RELEASE)`)
+        // releases the entire reservation cleanly.
+        if let Some(api) = placeholder_api() {
+            let remaining = std::mem::take(&mut st.mapped_views);
+            for (slot_va, _) in remaining {
+                let target = st.base.wrapping_add(slot_va as usize) as *mut c_void;
+                unsafe {
+                    let _ = (api.unmap_view_of_file_ex)(target, MEM_PRESERVE_PLACEHOLDER);
+                }
+            }
+        }
+        unsafe {
+            let _ = VirtualFree(
+                st.raw_base as *mut c_void,
+                st.total_bytes,
+                MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+            );
+        }
+    }
+
+    fn ensure_64k_placeholder(st: &mut ApertureState, slot_va: u64) -> i32 {
+        let gran = u64::from(WIN_GRANULARITY);
+        let split = match plan_placeholder_split(&st.placeholders, slot_va, gran) {
+            Ok(Some(s)) => s,
+            Ok(None) => return 1,
+            Err(()) => return -2,
+        };
+        let target = st.base.wrapping_add(slot_va as usize) as *mut c_void;
+        // SAFETY: `[slot_va, slot_va + 64 KiB)` lies strictly inside an enclosing placeholder
+        // tracked in `st.placeholders`.
+        let ok = unsafe {
+            VirtualFree(
+                target,
+                WIN_GRANULARITY as usize,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            )
+        };
+        if ok == 0 {
+            return -2;
+        }
+        commit_placeholder_split(&mut st.placeholders, split.0, split.1, slot_va, gran);
+        1
+    }
+
+    fn rollback_views(api: &WinPlaceholderApi, st: &mut ApertureState, slots: &[u64]) -> i32 {
+        let mut all_ok = true;
+        for &prev_va in slots {
+            let prev_target = st.base.wrapping_add(prev_va as usize) as *mut c_void;
+            // SAFETY: `prev_va` was mapped by `MapViewOfFile3` earlier in this call.
+            if unsafe { (api.unmap_view_of_file_ex)(prev_target, MEM_PRESERVE_PLACEHOLDER) } == 0 {
+                all_ok = false;
+            } else {
+                st.mapped_views.remove(&prev_va);
+            }
+        }
+        if all_ok { -2 } else { -7 }
+    }
+
+    pub(super) fn alias_map(
+        mem0: &Mem0Backing,
+        st: &mut ApertureState,
+        guest_va: u64,
+        mem0_off: u64,
+        len: u64,
+        prot: u32,
+    ) -> i32 {
+        let Some(api) = placeholder_api() else {
+            return -1;
+        };
+        let gran = u64::from(WIN_GRANULARITY);
+        // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle.
+        let proc = unsafe { GetCurrentProcess() };
+        let mut mapped_this_call: Vec<u64> = Vec::new();
+        let mut off = 0u64;
+        while off < len {
+            let slot_va = guest_va.saturating_add(off);
+            let slot_m0 = mem0_off.saturating_add(off);
+            let target = st.base.wrapping_add(slot_va as usize) as *mut c_void;
+
+            // If this 64 KiB slot is already mapped, unmap it back to its exact 64 KiB placeholder.
+            if st.mapped_views.contains_key(&slot_va) {
+                // SAFETY: `slot_va` is a tracked 64 KiB `MapViewOfFile3` view inside `guest_va`.
+                if unsafe { (api.unmap_view_of_file_ex)(target, MEM_PRESERVE_PLACEHOLDER) } == 0 {
+                    let _ = rollback_views(api, st, &mapped_this_call);
+                    return -7;
+                }
+                st.mapped_views.remove(&slot_va);
+            } else if ensure_64k_placeholder(st, slot_va) != 1 {
+                return rollback_views(api, st, &mapped_this_call);
+            }
+
+            // Always map with `PAGE_READWRITE` AllocationProtect so later 4 KiB `VirtualProtect`
+            // can freely upgrade `R -> RW` or downgrade `RW -> R/NONE`.
+            // SAFETY: `target` is an exact 64 KiB placeholder and `slot_m0 + 64 KiB <= mem0.len`.
+            let view = unsafe {
+                (api.map_view_of_file3)(
+                    mem0.mapping_handle as *mut c_void,
+                    proc,
+                    target,
+                    slot_m0,
+                    WIN_GRANULARITY as usize,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if view.is_null() || view != target {
+                return rollback_views(api, st, &mapped_this_call);
+            }
+            if prot == MMU_PROT_R {
+                let mut old: u32 = 0;
+                // SAFETY: `target` is a live 64 KiB view mapped with `PAGE_READWRITE`.
+                if unsafe { VirtualProtect(target, WIN_GRANULARITY as usize, PAGE_READONLY, &raw mut old) }
+                    == 0
+                {
+                    let cur_ok = unsafe {
+                        (api.unmap_view_of_file_ex)(target, MEM_PRESERVE_PLACEHOLDER) != 0
+                    };
+                    let prev_rc = rollback_views(api, st, &mapped_this_call);
+                    return if cur_ok && prev_rc == -2 { -2 } else { -7 };
+                }
+            }
+            st.mapped_views.insert(slot_va, gran);
+            mapped_this_call.push(slot_va);
+            off = off.saturating_add(gran);
+        }
+        1
+    }
+
+    pub(super) fn unmap(st: &mut ApertureState, guest_va: u64, len: u64) -> i32 {
+        let Some(api) = placeholder_api() else {
+            return -1;
+        };
+        let gran = u64::from(WIN_GRANULARITY);
+        let mut off = 0u64;
+        while off < len {
+            let slot_va = guest_va.saturating_add(off);
+            if st.mapped_views.contains_key(&slot_va) {
+                let target = st.base.wrapping_add(slot_va as usize) as *mut c_void;
+                // SAFETY: `slot_va` is an active 64 KiB `MapViewOfFile3` view inside `guest_va`.
+                if unsafe { (api.unmap_view_of_file_ex)(target, MEM_PRESERVE_PLACEHOLDER) } == 0 {
+                    return -3;
+                }
+                st.mapped_views.remove(&slot_va);
+            }
+            off = off.saturating_add(gran);
+        }
+        1
+    }
+
+    pub(super) fn protect(st: &ApertureState, guest_va: u64, len: u64, prot: u32) -> i32 {
+        let gran = u64::from(WIN_GRANULARITY);
+        let win_prot = prot_to_win(prot);
+        let end = guest_va.saturating_add(len);
+        let mut cur = guest_va;
+        while cur < end {
+            // Never cross a 64 KiB `MapViewOfFile3` AllocationBase boundary in one `VirtualProtect`,
+            // preserving exact 4 KiB sub-page protection precision across view boundaries.
+            let gran_end = (cur & !(gran - 1)).saturating_add(gran);
+            let chunk = end.min(gran_end) - cur;
+            let target = st.base.wrapping_add(cur as usize) as *mut c_void;
+            let mut old: u32 = 0;
+            // SAFETY: Caller verified `[guest_va, guest_va + len)` is mapped and 4 KiB-aligned,
+            // and `chunk` lies within a single 64 KiB `MapViewOfFile3` view.
+            let ok = unsafe { VirtualProtect(target, chunk as usize, win_prot, &raw mut old) };
+            if ok == 0 {
+                return -4;
+            }
+            cur = cur.saturating_add(chunk);
+        }
+        1
+    }
+
+    fn discard_win_pages(target: *mut c_void, len: usize) -> i32 {
+        if let Some(dvm) = placeholder_api().and_then(|a| a.discard_virtual_memory) {
+            // SAFETY: `[target, target + len)` is inward-aligned to 4 KiB inside owned guest RAM.
+            if unsafe { dvm(target, len) } == 0 {
+                return 1;
+            }
+        }
+        // SAFETY: Fallback `VirtualAlloc(MEM_RESET)` marks committed pages discardable without
+        // releasing the VA reservation.
+        let ptr = unsafe { VirtualAlloc(target, len, MEM_RESET, PAGE_READWRITE) };
+        if !ptr.is_null() { 1 } else { -6 }
+    }
+
+    pub(super) fn discard_mem0(mem0: &Mem0Backing, lo: u64, len: u64) -> i32 {
+        let target = mem0.base.wrapping_add(lo as usize) as *mut c_void;
+        discard_win_pages(target, len as usize)
+    }
+
+    pub(super) fn discard_anonymous_fallback(
+        base: *const u8,
+        off: u64,
+        end: u64,
+        _file_backed_cow: bool,
+    ) -> (i32, u64) {
+        // SAFETY: `SystemInfo` is a POD struct initialized by `GetSystemInfo`.
+        let psize = unsafe {
+            let mut info: SystemInfo = std::mem::zeroed();
+            GetSystemInfo(&raw mut info);
+            info.page_size
+        };
+        if psize == 0 || !psize.is_power_of_two() {
+            return (1, 0);
+        }
+        let psize = u64::from(psize);
+        let Some(abs_start) = (base as u64).checked_add(off) else {
+            return (0, 0);
+        };
+        let Some(abs_end) = (base as u64).checked_add(end) else {
+            return (0, 0);
+        };
+        let Some(lo) = align_up_u64(abs_start, psize) else {
+            return (1, 0);
+        };
+        let hi = align_down_u64(abs_end, psize);
+        if hi <= lo {
+            return (1, 0);
+        }
+        let advised = hi - lo;
+        let rc = discard_win_pages(lo as usize as *mut c_void, advised as usize);
+        if rc == 1 { (1, advised) } else { (rc, 0) }
+    }
+}
+
+// ===========================================================================
+// Platform backend: Other OSes (clean SW D-TLB fallback, gran = 0)
+// ===========================================================================
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+mod os {
+    use super::*;
 
     pub(super) fn detect_page_size() -> Option<u32> {
         None
@@ -1878,7 +2689,7 @@ mod os {
 
     pub(super) fn alias_map(
         _mem0: &Mem0Backing,
-        _st: &ApertureState,
+        _st: &mut ApertureState,
         _guest_va: u64,
         _mem0_off: u64,
         _len: u64,
@@ -1887,7 +2698,7 @@ mod os {
         0
     }
 
-    pub(super) fn unmap(_st: &ApertureState, _guest_va: u64, _len: u64) -> i32 {
+    pub(super) fn unmap(_st: &mut ApertureState, _guest_va: u64, _len: u64) -> i32 {
         0
     }
 
@@ -1901,51 +2712,8 @@ mod os {
         end: u64,
         _file_backed_cow: bool,
     ) -> (i32, u64) {
-        #[cfg(target_os = "windows")]
-        {
-            use core::ffi::c_void;
-            // SAFETY: `SystemInfo` is a POD struct initialized by `GetSystemInfo`.
-            let psize = unsafe {
-                let mut info: win32::SystemInfo = std::mem::zeroed();
-                win32::GetSystemInfo(&raw mut info);
-                info.page_size
-            };
-            if psize == 0 || !psize.is_power_of_two() {
-                return (1, 0);
-            }
-            let psize = u64::from(psize);
-            let Some(abs_start) = (base as u64).checked_add(off) else {
-                return (0, 0);
-            };
-            let Some(abs_end) = (base as u64).checked_add(end) else {
-                return (0, 0);
-            };
-            let Some(lo) = align_up_u64(abs_start, psize) else {
-                return (1, 0);
-            };
-            let hi = align_down_u64(abs_end, psize);
-            if hi <= lo {
-                return (1, 0);
-            }
-            let advised = hi - lo;
-            // SAFETY: `[lo, hi)` is inward-aligned to Windows page size within owned guest RAM;
-            // `VirtualAlloc(..., MEM_RESET, PAGE_READWRITE)` marks pages discardable without
-            // releasing the VA reservation.
-            let ptr = unsafe {
-                win32::VirtualAlloc(
-                    lo as usize as *mut c_void,
-                    advised as usize,
-                    win32::MEM_RESET,
-                    win32::PAGE_READWRITE,
-                )
-            };
-            if ptr.is_null() { (-6, 0) } else { (1, advised) }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (base, off, end);
-            (1, 0)
-        }
+        let _ = (base, off, end);
+        (1, 0)
     }
 }
 
@@ -2100,7 +2868,7 @@ mod tests {
         assert_eq!(count_coalesced_va_runs(&map), 2);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn build_guest_va_rw_module(engine: &Engine, mem0_pages: u64) -> wasmtime::Module {
         use wasm_encoder::{
             CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
@@ -2177,7 +2945,7 @@ mod tests {
         wasmtime::Module::new(engine, m.finish()).unwrap()
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn write_mem0_u64(mem0: &SharedMemory, off: u64, val: u64) {
         // SAFETY: Test owns `mem0` exclusively with no concurrent threads accessing `off..off+8`.
         unsafe {
@@ -2189,7 +2957,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn read_mem0_u64(mem0: &SharedMemory, off: u64) -> u64 {
         let mut buf = [0u8; 8];
         // SAFETY: Test owns `mem0` exclusively with no concurrent threads accessing `off..off+8`.
@@ -3099,7 +3867,7 @@ mod tests {
             hw_mmu_enabled_from_env_and_page_size(env_raw.as_deref(), os::detect_page_size())
         );
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if env_raw.is_none() && os::detect_page_size().is_some_and(|ps| ps > 4096) {
             let engine = crate::wasm_os::vm::shared_engine().unwrap();
             let mem0_bytes = 256 * 1024usize;
@@ -3109,5 +3877,117 @@ mod tests {
                 "coarse-page host with unset NANOCELL_OS_HW_MMU must disable HW MMU by default"
             );
         }
+    }
+
+    #[test]
+    fn windows_placeholder_granule_splitting() {
+        let gran = 65_536u64;
+        let mut ph = BTreeMap::new();
+        ph.insert(0, APERTURE_BYTES as u64);
+
+        // Split middle granule -> 3 pieces
+        let s1 = plan_placeholder_split(&ph, 0x1000_0000, gran)
+            .unwrap()
+            .unwrap();
+        commit_placeholder_split(&mut ph, s1.0, s1.1, 0x1000_0000, gran);
+        assert_eq!(ph.len(), 3);
+        assert_eq!(ph.get(&0x1000_0000), Some(&gran));
+        // Second time at same slot -> already exact (None, zero VirtualFree calls)
+        assert_eq!(plan_placeholder_split(&ph, 0x1000_0000, gran), Ok(None));
+
+        // Split adjacent next granule (head of right remainder)
+        let s2 = plan_placeholder_split(&ph, 0x1001_0000, gran)
+            .unwrap()
+            .unwrap();
+        commit_placeholder_split(&mut ph, s2.0, s2.1, 0x1001_0000, gran);
+        assert_eq!(ph.get(&0x1001_0000), Some(&gran));
+        assert_eq!(plan_placeholder_split(&ph, 0x1001_0000, gran), Ok(None));
+
+        // Split VA 0 (start edge) and last granule (end edge)
+        let s0 = plan_placeholder_split(&ph, 0, gran).unwrap().unwrap();
+        commit_placeholder_split(&mut ph, s0.0, s0.1, 0, gran);
+        let last = (APERTURE_BYTES as u64) - gran;
+        let sl = plan_placeholder_split(&ph, last, gran).unwrap().unwrap();
+        commit_placeholder_split(&mut ph, sl.0, sl.1, last, gran);
+
+        // Out-of-bounds, straddling, and zero-granularity queries fail cleanly.
+        assert_eq!(plan_placeholder_split(&ph, APERTURE_BYTES as u64, gran), Err(()));
+        assert_eq!(plan_placeholder_split(&ph, 0x1000_8000, gran), Err(()));
+        assert_eq!(plan_placeholder_split(&ph, 0, 0), Err(()));
+
+        // Verify total coverage remains exactly 4 GiB with zero gaps or overlaps.
+        let mut cursor = 0u64;
+        for (&start, &len) in &ph {
+            assert_eq!(start, cursor);
+            assert!(len > 0);
+            cursor += len;
+        }
+        assert_eq!(cursor, APERTURE_BYTES as u64);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_virtual_alloc2_map_view3_alias_4k_protect_and_clean_drop() {
+        use wasmtime::{Extern, Instance, Store};
+
+        let engine = crate::wasm_os::vm::shared_engine().unwrap();
+        let mem0_bytes = 256 * 1024usize;
+        let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).unwrap();
+        let Some(backing) = Mem0Backing::attach_for_test(&mem0, mem0_bytes) else {
+            // Older Windows builds without VirtualAlloc2/MapViewOfFile3 fall back cleanly.
+            return;
+        };
+        assert!(backing.uses_memfd_overlay());
+        let aperture = HwMmuAperture::new(&engine, Arc::clone(&backing)).expect("4 GiB aperture");
+        let gran = u64::from(aperture.granularity());
+        assert_eq!(gran, 65_536);
+
+        let va = 0x0010_0000u64;
+        let m0_off = gran;
+        write_mem0_u64(&mem0, m0_off, 0xDEAD_BEEF_CAFE_BABE);
+        write_mem0_u64(&mem0, m0_off + 4096, 0x1122_3344_5566_7788);
+
+        assert_eq!(aperture.alias_map(va, m0_off, gran, MMU_PROT_RW), 1);
+
+        let module = build_guest_va_rw_module(&engine, 4);
+        let imports = [
+            Extern::SharedMemory(mem0.clone()),
+            Extern::SharedMemory(aperture.guest_va().clone()),
+        ];
+        let mut store = Store::new(&engine, ());
+        store.set_epoch_deadline(u64::MAX);
+        let inst = Instance::new(&mut store, &module, &imports).unwrap();
+        let read_va = inst.get_typed_func::<i32, i64>(&mut store, "read_va").unwrap();
+        let write_va = inst
+            .get_typed_func::<(i32, i64), ()>(&mut store, "write_va")
+            .unwrap();
+
+        assert_eq!(
+            read_va.call(&mut store, va as i32).unwrap() as u64,
+            0xDEAD_BEEF_CAFE_BABE
+        );
+        // 4 KiB sub-page VirtualProtect precision inside a 64 KiB MapViewOfFile3 slot!
+        assert_eq!(aperture.protect(va, 4096, MMU_PROT_R), 1);
+        assert!(
+            write_va.call(&mut store, (va as i32, 0)).is_err(),
+            "first 4 KiB sub-page must trap writes after MMU_PROT_R"
+        );
+        // Adjacent second 4 KiB sub-page remains RW and coherent with memory 0!
+        write_va
+            .call(&mut store, ((va + 4096) as i32, 0xFACE_B00C_1337_4242u64 as i64))
+            .unwrap();
+        assert_eq!(read_mem0_u64(&mem0, m0_off + 4096), 0xFACE_B00C_1337_4242);
+
+        // Cross-boundary 4 KiB protect spanning two 64 KiB views must succeed cleanly.
+        assert_eq!(aperture.alias_map(va + gran, m0_off + gran, gran, MMU_PROT_RW), 1);
+        assert_eq!(aperture.protect(va + gran - 4096, 8192, MMU_PROT_R), 1);
+
+        // Discard + reset + drop (validates Mmap::drop VirtualFree succeeds without panic!).
+        assert_eq!(aperture.handle_op(MMU_OP_DISCARD, 0, 4096, 0), 1);
+        assert_eq!(aperture.reset(), 1);
+        drop(store);
+        drop(aperture);
+        drop(backing);
+        drop(mem0);
     }
 }
