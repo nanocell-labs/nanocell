@@ -30,8 +30,8 @@ importers:
         specifier: workspace:*
         version: link:../native
       '@nanocell/toolbox':
-        specifier: ^0.3.1
-        version: 0.3.1
+        specifier: ^0.3.14
+        version: 0.3.14
       '@nanocell/vfs':
         specifier: workspace:*
         version: link:../vfs
@@ -43,17 +43,17 @@ importers:
         specifier: workspace:*
         version: link:../runtime-wasm-os
       '@nanocell/toolbox-office':
-        specifier: ^0.3.1
-        version: 0.3.1
+        specifier: ^0.3.14
+        version: 0.3.14
       '@nanocell/toolbox-typst':
-        specifier: ^0.3.1
-        version: 0.3.1
+        specifier: ^0.3.14
+        version: 0.3.14
 
   packages/native:
     dependencies:
       '@nanocell/toolbox':
-        specifier: ^0.3.1
-        version: 0.3.1
+        specifier: ^0.3.14
+        version: 0.3.14
       '@nanocell/vfs':
         specifier: workspace:*
         version: link:../vfs
@@ -263,16 +263,16 @@ packages:
   '@jridgewell/sourcemap-codec@1.6.0':
     resolution: {integrity: sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw==}
 
-  '@nanocell/toolbox-office@0.3.1':
-    resolution: {integrity: sha512-0S7Mr+Hgg/TzA2r2mlezhOh3nNugr/u9SIMb52kcYlORRk4QSL4RxQ1R/hBuq+HEEwIss3mNqwLE5gn4JS4+tg==}
+  '@nanocell/toolbox-office@0.3.14':
+    resolution: {integrity: sha512-WnfCeTD7DC8ss9O94C7vWnhrcSfhxvEky8nLV8I623WT+1v2Iid01X2YOt9G/oTiOhL5pH/kU2+qZb6TnIRsYg==}
     engines: {node: '>=22.18.0'}
 
-  '@nanocell/toolbox-typst@0.3.1':
-    resolution: {integrity: sha512-JbM6nOhxB5y+p/oCnGhc3NgzcMTWDZETedGG/3OZOj0FQGOQsavun2PgkwmCJULZo6Cb+GhZRVPaqYmss75rDw==}
+  '@nanocell/toolbox-typst@0.3.14':
+    resolution: {integrity: sha512-vDH8WYxy98IGa18Ri/OR/O2itktVnr/L9nFHFWkm8N9kH/riEBMFXYRj5fPYcF3zD6+3ezYV7IB31e54eOyuZQ==}
     engines: {node: '>=22.18.0'}
 
-  '@nanocell/toolbox@0.3.1':
-    resolution: {integrity: sha512-rd+fjF+zHXD7kZFXKGG0vmAwLSoxRI7R54mywmSre634s/mszNjuu4gxxbrTvhqqG7neOlFQjTiurEJdSCZlwg==}
+  '@nanocell/toolbox@0.3.14':
+    resolution: {integrity: sha512-CQoNgxDa0w8TVCwLab+yxngwGOKoHMdqCXE0dvzSVple7UBItQYbOoqGCn72vn1Q8HsDZ/T/z2GZ80dKuPvYpg==}
     engines: {node: '>=22.18.0'}
 
   '@rollup/rollup-android-arm-eabi@4.70.2':
@@ -773,11 +773,11 @@ snapshots:
 
   '@jridgewell/sourcemap-codec@1.6.0': {}
 
-  '@nanocell/toolbox-office@0.3.1': {}
+  '@nanocell/toolbox-office@0.3.14': {}
 
-  '@nanocell/toolbox-typst@0.3.1': {}
+  '@nanocell/toolbox-typst@0.3.14': {}
 
-  '@nanocell/toolbox@0.3.1': {}
+  '@nanocell/toolbox@0.3.14': {}
 
   '@rollup/rollup-android-arm-eabi@4.70.2':
     optional: true

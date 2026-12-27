@@ -420,6 +420,20 @@ jobs:
             cat dist/release-notes.md
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Fetch prebuilt WASI 0.3 toolboxes for release smoke tests
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TOOLBOX_TAG: ${{ inputs.toolbox_tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          if [[ -n "$INPUT_TOOLBOX_TAG" ]]; then
+            node scripts/fetch-toolbox.mjs --suite all --tag "$INPUT_TOOLBOX_TAG"
+          else
+            MINOR_TRACK=$(node -p "const m = /^(\d+\.\d+)/.exec(process.env.RELEASE_VERSION); if (!m) process.exit(1); m[1]")
+            node scripts/fetch-toolbox.mjs --suite all --track "$MINOR_TRACK" --fallback-previous
+          fi
+
       - name: Run full workspace test suite against release linux-x64-gnu binary
         run: |
           mkdir -p packages/native/native
