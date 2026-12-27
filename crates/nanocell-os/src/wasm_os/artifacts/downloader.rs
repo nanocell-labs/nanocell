@@ -102,7 +102,11 @@ pub(super) fn resolve_proxy_for(url: &url::Url) -> Option<ParsedHttpProxy> {
     parse_http_proxy(raw.trim()).ok()
 }
 
-pub(super) async fn open_http_get(raw_url: &str) -> Result<http::Response<hyper::body::Incoming>> {
+pub(super) async fn send_http_request(
+    raw_url: &str,
+    method: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<http::Response<hyper::body::Incoming>> {
     let mut current = validate_remote_url(raw_url)?;
     let initial_was_https = current.scheme() == "https";
     for _redirect in 0..=MAX_REDIRECTS {
@@ -172,11 +176,14 @@ pub(super) async fn open_http_get(raw_url: &str) -> Result<http::Response<hyper:
             None => host.clone(),
         };
         let mut req_builder = Request::builder()
-            .method("GET")
+            .method(method)
             .uri(target_uri)
             .header("Host", host_header)
             .header("User-Agent", "nanocell-os/0.3")
             .header("Connection", "close");
+        for &(k, v) in extra_headers {
+            req_builder = req_builder.header(k, v);
+        }
         if let Some(auth) = proxy.as_ref().filter(|_| !use_tls).and_then(|p| p.basic_auth.as_deref()) {
             req_builder = req_builder.header("Proxy-Authorization", auth);
         }
@@ -198,12 +205,77 @@ pub(super) async fn open_http_get(raw_url: &str) -> Result<http::Response<hyper:
             current = validate_redirect_url(initial_was_https, next.as_str())?;
             continue;
         }
-        if status != StatusCode::OK {
-            bail!("GET {current} failed with HTTP {status}");
-        }
         return Ok(resp);
     }
-    bail!("too many redirects downloading {raw_url}")
+    bail!("too many redirects requesting {raw_url}")
+}
+
+pub(super) async fn open_http_get(raw_url: &str) -> Result<http::Response<hyper::body::Incoming>> {
+    let resp = send_http_request(raw_url, "GET", &[]).await?;
+    let status = resp.status();
+    if status != StatusCode::OK {
+        bail!("GET {raw_url} failed with HTTP {status}");
+    }
+    Ok(resp)
+}
+
+/// Probe whether `raw_url` supports HTTP byte-range reads (`Accept-Ranges: bytes` + valid
+/// `Content-Length`, or `206 Partial Content` on `Range: bytes=0-0` when `HEAD` returns 405/501).
+///
+/// Returns `Ok(Some(total_size))` when byte-range serving is confirmed and consistent with
+/// `expected_size`, or `Ok(None)` when the server does not advertise byte ranges or reports a
+/// missing/mismatched size so callers can cleanly fall back to full file download.
+pub(super) async fn probe_http_range_support(
+    raw_url: &str,
+    expected_size: Option<u64>,
+) -> Result<Option<u64>> {
+    let resp = send_http_request(raw_url, "HEAD", &[]).await?;
+    let status = resp.status();
+    if status.is_success() {
+        let accepts_bytes = resp
+            .headers()
+            .get_all(http::header::ACCEPT_RANGES)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
+            .any(|tok| tok.trim().eq_ignore_ascii_case("bytes"));
+        if !accepts_bytes {
+            return Ok(None);
+        }
+        let Some(total) = resp
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0 && n <= MAX_DISTRO_BYTES)
+        else {
+            return Ok(None);
+        };
+        if expected_size.is_some_and(|exp| total != exp) {
+            return Ok(None);
+        }
+        return Ok(Some(total));
+    }
+
+    if status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_IMPLEMENTED {
+        let range_resp = send_http_request(raw_url, "GET", &[("Range", "bytes=0-0")]).await?;
+        if range_resp.status() == StatusCode::PARTIAL_CONTENT
+            && let Some(cr) = range_resp
+                .headers()
+                .get(http::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+            && cr.starts_with("bytes 0-0/")
+            && let Some((_, total_str)) = cr.rsplit_once('/')
+            && let Ok(total) = total_str.trim().parse::<u64>()
+            && total > 0
+            && total <= MAX_DISTRO_BYTES
+            && expected_size.is_none_or(|exp| total == exp)
+        {
+            return Ok(Some(total));
+        }
+    }
+
+    Ok(None)
 }
 
 pub(super) async fn fetch_text(url: &str) -> Result<String> {

@@ -15,6 +15,9 @@ pub(crate) mod accel;
 pub(crate) mod aot_pack;
 pub use crate::wasm_os::aot_pack::RegistryStatsSnapshot as AotPackStatsSnapshot;
 pub(crate) mod artifacts;
+pub use crate::wasm_os::artifacts::{
+    ENV_KERNEL_VARIANT, ENV_LAZY_EROFS, KernelVariant, lazy_erofs_enabled_from_env,
+};
 pub(crate) mod asid_cache;
 pub(crate) mod cmd_bridge;
 #[allow(dead_code)]
@@ -76,9 +79,12 @@ use crate::config::{
 };
 use crate::paths::{expand_tilde, resolve_os_data_disk_path, resolve_os_image_cache_dir};
 use crate::router::wrap_non_shell_shebang_script;
-use crate::wasm_os::artifacts::{ArtifactRequest, prepare_artifacts};
+use crate::wasm_os::artifacts::{
+    ArtifactRequest, download_lazy_distro_full_fallback, prepare_artifacts,
+};
 use crate::wasm_os::disk::{
-    BlockDevice, MemCowDisk, ReadOnlyFileDisk, open_dax_readonly_disk, open_persistent_data_disk,
+    BlockDevice, MemCowDisk, ReadOnlyFileDisk, open_dax_readonly_disk, open_lazy_erofs_disk,
+    open_persistent_data_disk,
 };
 use crate::wasm_os::kwtty::{KwttyExecOptions, exec_subprocess};
 use crate::wasm_os::mem_pressure::{
@@ -480,10 +486,7 @@ impl WasmOsSandbox {
         .map_err(|e| OsError::unavailable(format!("OS Sandbox artifacts unavailable: {e}")))?;
 
         let is_named_distro = artifacts.distro_name.is_some();
-        let distro_id = artifacts
-            .distro_file_path
-            .as_deref()
-            .map(|p| build_distro_identity(p, artifacts.distro_sha256.as_deref()));
+        let distro_id = build_artifacts_distro_identity(&artifacts);
         let template_key = snapshot::compute_warm_snapshot_key(
             &artifacts.kernel_sha256,
             &artifacts.cmdline,
@@ -495,23 +498,20 @@ impl WasmOsSandbox {
             is_named_distro,
         );
 
+        let shared_lazy_disk = if artifacts.distro_file_path.is_none() {
+            self.open_distro_block_device(&artifacts)?
+        } else {
+            None
+        };
+
         let snap = if let Some(cached) = snapshot::load_warm_snapshot(&self.cache_root, &template_key)
         {
             cached
         } else {
             let mut disks: Vec<Arc<dyn BlockDevice>> = Vec::new();
-            if let Some(ref distro_path) = artifacts.distro_file_path {
-                let ro: Arc<dyn BlockDevice> = match open_dax_readonly_disk(distro_path, None) {
-                    Ok(dax_disk) => dax_disk,
-                    Err(_) => {
-                        let file = File::open(distro_path)
-                            .map_err(|e| OsError::runtime(format!("open distro disk: {e}")))?;
-                        Arc::new(
-                            ReadOnlyFileDisk::from_file(Arc::new(file))
-                                .map_err(|e| OsError::runtime(format!("open distro disk: {e}")))?,
-                        )
-                    }
-                };
+            if let Some(ref lazy_ro) = shared_lazy_disk {
+                disks.push(Arc::clone(lazy_ro));
+            } else if let Some(ro) = self.open_distro_block_device(&artifacts)? {
                 disks.push(ro);
             }
             let placeholder_vfs =
@@ -558,6 +558,7 @@ impl WasmOsSandbox {
             captured
         };
 
+        let extra_ro_disks = shared_lazy_disk.into_iter().collect();
         let template = Arc::new(
             vm_pool::SharedVmTemplate::new(vm_pool::SharedVmTemplateParams {
                 template_key,
@@ -565,7 +566,7 @@ impl WasmOsSandbox {
                 artifacts,
                 snapshot: snap,
                 cache_root: &self.cache_root,
-                extra_ro_disks: Vec::new(),
+                extra_ro_disks,
                 memory_mib: self.memory_mib,
                 cpus: self.cpus,
                 jit: self.config.jit,
@@ -1082,6 +1083,35 @@ impl WasmOsSandbox {
         vm
     }
 
+    pub(crate) fn open_distro_block_device(
+        &self,
+        artifacts: &artifacts::ResolvedArtifacts,
+    ) -> OsResult<Option<Arc<dyn BlockDevice>>> {
+        if let Some(ref distro_path) = artifacts.distro_file_path {
+            return Ok(Some(open_local_readonly_distro_disk(distro_path)?));
+        }
+        if let Some(ref lazy_src) = artifacts.distro_lazy_source {
+            let fetcher_cfg = lazy_erofs::HttpRangeFetcherConfig::new(&lazy_src.url);
+            if let Ok(fetcher) =
+                lazy_erofs::HttpRangeFetcher::new(fetcher_cfg, self.runtime_handle.clone())
+            {
+                let disk_cfg = lazy_erofs::LazyRangeDiskConfig::from_base_path(
+                    &lazy_src.cache_base_path,
+                    lazy_src.total_size,
+                );
+                if let Ok(disk) = open_lazy_erofs_disk(disk_cfg, Arc::new(fetcher)) {
+                    return Ok(Some(disk));
+                }
+            }
+            let local_path =
+                download_lazy_distro_full_fallback(lazy_src, &self.runtime_handle).map_err(|e| {
+                    OsError::unavailable(format!("distro fallback download failed: {e}"))
+                })?;
+            return Ok(Some(open_local_readonly_distro_disk(&local_path)?));
+        }
+        Ok(None)
+    }
+
     fn ensure_booted_locked(&self) -> OsResult<Arc<VmInstance>> {
         let (dead_vm, dead_swap) = {
             let mut slot = lock_or_recover(&self.live);
@@ -1142,18 +1172,14 @@ impl WasmOsSandbox {
         .map_err(|e| OsError::unavailable(format!("OS Sandbox artifacts unavailable: {e}")))?;
 
         let mut disks: Vec<Arc<dyn BlockDevice>> = Vec::new();
-        if let Some(ref distro_path) = artifacts.distro_file_path {
-            let ro: Arc<dyn BlockDevice> = match open_dax_readonly_disk(distro_path, None) {
-                Ok(dax_disk) => dax_disk,
-                Err(_) => {
-                    let file = File::open(distro_path)
-                        .map_err(|e| OsError::runtime(format!("open distro disk: {e}")))?;
-                    Arc::new(
-                        ReadOnlyFileDisk::from_file(Arc::new(file))
-                            .map_err(|e| OsError::runtime(format!("open distro disk: {e}")))?,
-                    )
-                }
-            };
+        let opened_lazy_ro = if artifacts.distro_file_path.is_none() {
+            self.open_distro_block_device(&artifacts)?
+        } else {
+            None
+        };
+        if let Some(ref lazy_ro) = opened_lazy_ro {
+            disks.push(Arc::clone(lazy_ro));
+        } else if let Some(ro) = self.open_distro_block_device(&artifacts)? {
             disks.push(ro);
         }
 
@@ -1234,10 +1260,7 @@ impl WasmOsSandbox {
         };
         let swap_key_cmdline = format!("{} kw.host_swap_mib={}", artifacts.cmdline, self.swap_mib);
         let warm_snap_key = if can_warm_snapshot {
-            let distro_id = artifacts
-                .distro_file_path
-                .as_deref()
-                .map(|p| build_distro_identity(p, artifacts.distro_sha256.as_deref()));
+            let distro_id = build_artifacts_distro_identity(&artifacts);
             Some(snapshot::compute_warm_snapshot_key(
                 &artifacts.kernel_sha256,
                 &swap_key_cmdline,
@@ -1306,7 +1329,7 @@ impl WasmOsSandbox {
                     artifacts: artifacts.clone(),
                     snapshot: Arc::clone(snap),
                     cache_root: &self.cache_root,
-                    extra_ro_disks: Vec::new(),
+                    extra_ro_disks: opened_lazy_ro.clone().into_iter().collect(),
                     memory_mib: self.memory_mib,
                     cpus: self.cpus,
                     jit: self.config.jit,
@@ -1486,7 +1509,7 @@ impl WasmOsSandbox {
                                     artifacts: seed_artifacts,
                                     snapshot: snap,
                                     cache_root: &self.cache_root,
-                                    extra_ro_disks: Vec::new(),
+                                    extra_ro_disks: opened_lazy_ro.clone().into_iter().collect(),
                                     memory_mib: self.memory_mib,
                                     cpus: self.cpus,
                                     jit: self.config.jit,
@@ -2763,6 +2786,40 @@ fn apply_staged_argv_plan(
             out
         }
     }
+}
+
+fn open_local_readonly_distro_disk(distro_path: &std::path::Path) -> OsResult<Arc<dyn BlockDevice>> {
+    match open_dax_readonly_disk(distro_path, None) {
+        Ok(dax_disk) => Ok(dax_disk),
+        Err(_) => {
+            let file = File::open(distro_path)
+                .map_err(|e| OsError::runtime(format!("open distro disk: {e}")))?;
+            Ok(Arc::new(
+                ReadOnlyFileDisk::from_file(Arc::new(file))
+                    .map_err(|e| OsError::runtime(format!("open distro disk: {e}")))?,
+            ))
+        }
+    }
+}
+
+fn build_artifacts_distro_identity(artifacts: &artifacts::ResolvedArtifacts) -> Option<String> {
+    if let Some(path) = artifacts.distro_file_path.as_deref() {
+        return Some(build_distro_identity(
+            path,
+            artifacts.distro_sha256.as_deref(),
+        ));
+    }
+    artifacts.distro_lazy_source.as_ref().map(|src| {
+        format!(
+            "lazy:{}:{}:{}",
+            src.url,
+            src.total_size,
+            src.sha256
+                .as_deref()
+                .or(artifacts.distro_sha256.as_deref())
+                .unwrap_or("none")
+        )
+    })
 }
 
 fn build_distro_identity(path: &std::path::Path, distro_sha256: Option<&str>) -> String {

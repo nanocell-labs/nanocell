@@ -2247,7 +2247,6 @@ pub(crate) fn open_ephemeral_ram_disk_from_kwsparse(
 
 /// Open a lazy on-demand HTTP-Range sparse-file EROFS [`BlockDevice`] (`LazyRangeDisk`) with
 /// zero-overhead passthrough to `BlockDevice` (`F_RO | F_ANY_CPU`).
-#[allow(dead_code)]
 pub(crate) fn open_lazy_erofs_disk(
     config: super::lazy_erofs::LazyRangeDiskConfig,
     fetcher: Arc<dyn super::lazy_erofs::ChunkFetcher>,
