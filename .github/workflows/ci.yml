@@ -28,6 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       has_rust_changes: ${{ steps.plan.outputs.has_rust_changes }}
+      has_os_changes: ${{ steps.plan.outputs.has_os_changes }}
       has_ffi_changes: ${{ steps.plan.outputs.has_ffi_changes }}
       has_conformance_changes: ${{ steps.plan.outputs.has_conformance_changes }}
     steps:
@@ -55,9 +56,9 @@ jobs:
             const { execFileSync } = require("node:child_process");
             const fs = require("node:fs");
             const eventName = process.env.EVENT_NAME;
-            let hasRust = false, hasFfi = false, hasConf = false;
+            let hasRust = false, hasOs = false, hasFfi = false, hasConf = false;
             if (eventName !== "pull_request") {
-              hasRust = hasFfi = hasConf = true;
+              hasRust = hasOs = hasFfi = hasConf = true;
             } else {
               let changed = [];
               try {
@@ -66,7 +67,7 @@ jobs:
                   .split(/\r?\n/)
                   .filter(Boolean);
               } catch {
-                hasRust = hasFfi = hasConf = true;
+                hasRust = hasOs = hasFfi = hasConf = true;
               }
               for (const f of changed) {
                 const isInfra =
@@ -76,6 +77,15 @@ jobs:
                   f === "scripts/fetch-toolbox.mjs";
                 if (isInfra || f.startsWith("crates/") || f.startsWith("packages/vfs/")) {
                   hasRust = true;
+                }
+                if (
+                  isInfra ||
+                  f.startsWith("crates/nanocell-os/") ||
+                  f.startsWith("crates/nanocell-common/") ||
+                  f.startsWith("crates/nanocell-vfs/") ||
+                  f.startsWith("crates/nanocell-core/")
+                ) {
+                  hasOs = true;
                 }
                 if (
                   isInfra ||
@@ -103,9 +113,10 @@ jobs:
             }
             const out = process.env.GITHUB_OUTPUT;
             fs.appendFileSync(out, `has_rust_changes=${hasRust}\n`);
+            fs.appendFileSync(out, `has_os_changes=${hasOs}\n`);
             fs.appendFileSync(out, `has_ffi_changes=${hasFfi}\n`);
             fs.appendFileSync(out, `has_conformance_changes=${hasConf}\n`);
-            console.log({ hasRust, hasFfi, hasConf });
+            console.log({ hasRust, hasOs, hasFfi, hasConf });
           '
 
   abi-and-changelog-check:
@@ -196,6 +207,35 @@ jobs:
         run: |
           cargo nextest run --workspace --release --no-fail-fast
           cargo test --workspace --doc --release
+
+  windows-os-check:
+    name: Windows OS Check & Unit Tests
+    needs: [detect]
+    if: ${{ needs.detect.outputs.has_os_changes == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-rust-windows-os-v1
+          cache-on-failure: true
+
+      - name: Run cargo clippy (nanocell-os)
+        run: cargo clippy -p nanocell-os --all-targets --no-deps -- -D warnings
+
+      - name: Run Windows OS unit tests (hw_mmu & artifacts)
+        run: |
+          cargo test -p nanocell-os --lib -- wasm_os::hw_mmu:: wasm_os::artifacts::tests::
 
   ffi-smoke:
     name: C-ABI FFI Smoke (${{ matrix.os }})
