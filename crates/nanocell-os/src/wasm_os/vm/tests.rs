@@ -121,6 +121,7 @@ fn cached_base_linker_reuses_engine_and_isolates_per_vm_shared_memory() {
                 started: AtomicBool::new(true),
                 jit: SharedJitState::with_budget(false, jit_budget),
                 hw_mmu: None,
+                aot_live: Mutex::new(AotLiveVcpuState::new()),
                 wait_addr: AtomicU64::new(NO_WAIT),
                 wait_native: AtomicBool::new(false),
                 last_monotonic_ns: AtomicU64::new(0),
@@ -136,6 +137,7 @@ fn cached_base_linker_reuses_engine_and_isolates_per_vm_shared_memory() {
             io_ring_irqs_raised: AtomicU64::new(0),
             io_ring_net_drained: AtomicU64::new(0),
             elf_buildid: ElfBuildIdState::new(None),
+            hw_perm_base_off: AtomicU32::new(0),
             vsock: OnceLock::new(),
             net: OnceLock::new(),
             snapshot_waiter: Mutex::new(None),
@@ -227,6 +229,7 @@ fn mk_test_vm(engine: &Engine, module: Module) -> Arc<VmState> {
             started: AtomicBool::new(true),
             jit: SharedJitState::with_budget(false, jit_budget),
             hw_mmu: None,
+            aot_live: Mutex::new(AotLiveVcpuState::new()),
             wait_addr: AtomicU64::new(NO_WAIT),
             wait_native: AtomicBool::new(false),
             last_monotonic_ns: AtomicU64::new(0),
@@ -242,6 +245,7 @@ fn mk_test_vm(engine: &Engine, module: Module) -> Arc<VmState> {
         io_ring_irqs_raised: AtomicU64::new(0),
         io_ring_net_drained: AtomicU64::new(0),
         elf_buildid: ElfBuildIdState::new(None),
+        hw_perm_base_off: AtomicU32::new(0),
         vsock: OnceLock::new(),
         net: OnceLock::new(),
         snapshot_waiter: Mutex::new(None),
@@ -791,6 +795,7 @@ fn kw_host_jit_mmu_asid_switch_and_packed_batch_e2e() {
             started: AtomicBool::new(true),
             jit: SharedJitState::with_budget(false, jit_budget),
             hw_mmu: Some(aperture),
+            aot_live: Mutex::new(AotLiveVcpuState::new()),
             wait_addr: AtomicU64::new(NO_WAIT),
             wait_native: AtomicBool::new(false),
             last_monotonic_ns: AtomicU64::new(0),
@@ -806,6 +811,7 @@ fn kw_host_jit_mmu_asid_switch_and_packed_batch_e2e() {
         io_ring_irqs_raised: AtomicU64::new(0),
         io_ring_net_drained: AtomicU64::new(0),
         elf_buildid: ElfBuildIdState::new(None),
+        hw_perm_base_off: AtomicU32::new(0),
         vsock: OnceLock::new(),
         net: OnceLock::new(),
         snapshot_waiter: Mutex::new(None),
@@ -1094,6 +1100,7 @@ fn pooled_spawn_worker_isolates_panic_and_reuses_thread_with_zero_leaks() {
                 started: AtomicBool::new(true),
                 jit: SharedJitState::with_budget(false, jit_budget),
                 hw_mmu: None,
+                aot_live: Mutex::new(AotLiveVcpuState::new()),
                 wait_addr: AtomicU64::new(NO_WAIT),
                 wait_native: AtomicBool::new(false),
                 last_monotonic_ns: AtomicU64::new(0),
@@ -1109,6 +1116,7 @@ fn pooled_spawn_worker_isolates_panic_and_reuses_thread_with_zero_leaks() {
             io_ring_irqs_raised: AtomicU64::new(0),
             io_ring_net_drained: AtomicU64::new(0),
             elf_buildid: ElfBuildIdState::new(None),
+            hw_perm_base_off: AtomicU32::new(0),
             vsock: OnceLock::new(),
             net: OnceLock::new(),
             snapshot_waiter: Mutex::new(None),
@@ -1309,6 +1317,7 @@ fn vm_state_host_ext_wires_io_ring_elf_buildid_and_dax_ro_end_to_end() {
             started: AtomicBool::new(true),
             jit: SharedJitState::with_budget(false, jit_budget),
             hw_mmu: None,
+            aot_live: Mutex::new(AotLiveVcpuState::new()),
             wait_addr: AtomicU64::new(NO_WAIT),
             wait_native: AtomicBool::new(false),
             last_monotonic_ns: AtomicU64::new(0),
@@ -1319,6 +1328,7 @@ fn vm_state_host_ext_wires_io_ring_elf_buildid_and_dax_ro_end_to_end() {
         host_ext_cfg: HostExtConfig {
             io_ring_enabled: true,
             elf_buildid_enabled: true,
+            wave18_aot_enabled: true,
             dax_ro_mode: DaxRoMode::Force,
         },
         io_rings: Mutex::new(HashMap::new()),
@@ -1328,6 +1338,7 @@ fn vm_state_host_ext_wires_io_ring_elf_buildid_and_dax_ro_end_to_end() {
         io_ring_irqs_raised: AtomicU64::new(0),
         io_ring_net_drained: AtomicU64::new(0),
         elf_buildid: ElfBuildIdState::new(None),
+        hw_perm_base_off: AtomicU32::new(0),
         vsock: OnceLock::new(),
         net: OnceLock::new(),
         snapshot_waiter: Mutex::new(None),
@@ -1787,6 +1798,7 @@ fn stack_switch_mode_selection_and_zero_sync_task_async_cont_loop_invariant() {
                 started: AtomicBool::new(id == 0),
                 jit: SharedJitState::with_budget(false, Arc::clone(&jit_budget)),
                 hw_mmu: None,
+                aot_live: Mutex::new(AotLiveVcpuState::new()),
                 wait_addr: AtomicU64::new(NO_WAIT),
                 wait_native: AtomicBool::new(false),
                 last_monotonic_ns: AtomicU64::new(0),
@@ -1803,6 +1815,7 @@ fn stack_switch_mode_selection_and_zero_sync_task_async_cont_loop_invariant() {
         io_ring_irqs_raised: AtomicU64::new(0),
         io_ring_net_drained: AtomicU64::new(0),
         elf_buildid: ElfBuildIdState::new(None),
+        hw_perm_base_off: AtomicU32::new(0),
         vsock: OnceLock::new(),
         net: OnceLock::new(),
         snapshot_waiter: Mutex::new(None),
@@ -2119,6 +2132,7 @@ fn tiny256_closed_loop_pressure_swap_discard_aot_and_host_stack_survival() {
             started: AtomicBool::new(true),
             jit: SharedJitState::with_budget(false, jit_budget),
             hw_mmu: aperture,
+            aot_live: Mutex::new(AotLiveVcpuState::new()),
             wait_addr: AtomicU64::new(NO_WAIT),
             wait_native: AtomicBool::new(false),
             last_monotonic_ns: AtomicU64::new(0),
@@ -2134,6 +2148,7 @@ fn tiny256_closed_loop_pressure_swap_discard_aot_and_host_stack_survival() {
         io_ring_irqs_raised: AtomicU64::new(0),
         io_ring_net_drained: AtomicU64::new(0),
         elf_buildid: ElfBuildIdState::new(Some(Arc::clone(&aot_reg))),
+        hw_perm_base_off: AtomicU32::new(0),
         vsock: OnceLock::new(),
         net: OnceLock::new(),
         snapshot_waiter: Mutex::new(None),
@@ -2196,4 +2211,621 @@ fn tiny256_closed_loop_pressure_swap_discard_aot_and_host_stack_survival() {
         .filter_map(std::result::Result::ok)
         .collect();
     assert!(leftovers.is_empty(), "swap dir must have 0 leftover files");
+}
+
+#[test]
+fn wave18_live_dispatch_return_bailout_pgd_isolation_and_unmap_invalidation() {
+    use crate::wasm_os::aot_pack::{
+        AOT_STATUS_BAILOUT_SVC, AOT_STATUS_RETURNED, AOT_STATUS_SMC_INVALIDATED,
+        AotFunctionEntry, AotPackManifest, AotPackStats, BuildIdSource, KW_REGS_PC_OFF,
+        KW_REGS_SP_OFF, KW_REGS_X_OFF, MANIFEST_SCHEMA_VERSION_V2, RoTextRange,
+        normalize_aot_wasm_for_shared_memory,
+    };
+    use crate::wasm_os::super_jit::{FnFragmentMeta, append_fn_meta_section};
+    use wasm_encoder::{
+        BlockType, CodeSection, ConstExpr, EntityType, ExportKind, ExportSection, Function,
+        FunctionSection, GlobalSection, GlobalType, ImportSection, Instruction, MemArg,
+        MemoryType as EncMemoryType, Module as EncModule, RefType, TableSection, TableType,
+        TypeSection, ValType,
+    };
+
+    // 1. Build a v2 Wave-18 Whole-ELF AOT pack exporting 3 functions:
+    //    - `fn_add` (pc_offset 0x100): returns (x0 + x1, AOT_STATUS_RETURNED) after checking $g_seg_valid
+    //    - `fn_bail_mid` (pc_offset 0x200): bails out at mid-function PC (entry_pc + 0x24) with SVC
+    //    - `fn_bail_entry` (pc_offset 0x300): bails out at exact entry_pc with SVC (must hand back op 0!)
+    //    Uses single `env.memory` import (unshared in raw pack -> normalized to SharedMemory at live prep!).
+    let make_wave18_v2_pack_wasm = |pc_base: u64| -> Vec<u8> {
+        let mut m = EncModule::new();
+        let mut types = TypeSection::new();
+        // type 0: v2 regABI (x0..x7, sp, regs_ptr, perm_base) -> (i64, i32)
+        types.ty().function(
+            [
+                ValType::I64,
+                ValType::I64,
+                ValType::I64,
+                ValType::I64,
+                ValType::I64,
+                ValType::I64,
+                ValType::I64,
+                ValType::I64,
+                ValType::I64,
+                ValType::I32,
+                ValType::I32,
+            ],
+            [ValType::I64, ValType::I32],
+        );
+        m.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import(
+            "env",
+            "memory",
+            EntityType::Memory(EncMemoryType {
+                minimum: 1,
+                maximum: None,
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            }),
+        );
+        m.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        funcs.function(0);
+        funcs.function(0);
+        m.section(&funcs);
+
+        let mut globals = GlobalSection::new();
+        // global 0: g_seg_valid (mut i32) = 1
+        globals.global(
+            GlobalType {
+                val_type: ValType::I32,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::i32_const(1),
+        );
+        // global 1: g_elf_base (mut i64) = 0
+        globals.global(
+            GlobalType {
+                val_type: ValType::I64,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::i64_const(0),
+        );
+        m.section(&globals);
+
+        let mut exports = ExportSection::new();
+        exports.export("g_seg_valid", ExportKind::Global, 0);
+        exports.export("g_elf_base", ExportKind::Global, 1);
+        exports.export("fn_add", ExportKind::Func, 0);
+        exports.export("fn_bail_mid", ExportKind::Func, 1);
+        exports.export("fn_bail_entry", ExportKind::Func, 2);
+        m.section(&exports);
+
+        let mut code = CodeSection::new();
+
+        // func 0 (`fn_add`): if g_seg_valid == 0 return (0, SMC_INVALIDATED), else return (x0 + x1 + g_elf_base, OK)
+        let mut f0 = Function::new([]);
+        f0.instruction(&Instruction::GlobalGet(0));
+        f0.instruction(&Instruction::I32Eqz);
+        f0.instruction(&Instruction::If(BlockType::Empty));
+        f0.instruction(&Instruction::I64Const(0));
+        f0.instruction(&Instruction::I32Const(AOT_STATUS_SMC_INVALIDATED as i32));
+        f0.instruction(&Instruction::Return);
+        f0.instruction(&Instruction::End);
+        f0.instruction(&Instruction::LocalGet(0));
+        f0.instruction(&Instruction::LocalGet(1));
+        f0.instruction(&Instruction::I64Add);
+        f0.instruction(&Instruction::GlobalGet(1));
+        f0.instruction(&Instruction::I64Add);
+        f0.instruction(&Instruction::I32Const(AOT_STATUS_RETURNED as i32));
+        f0.instruction(&Instruction::End);
+        code.function(&f0);
+
+        // func 1 (`fn_bail_mid`): returns (pc_base + 0x224 + g_elf_base, BAILOUT_SVC)
+        let mut f1 = Function::new([]);
+        f1.instruction(&Instruction::I64Const((pc_base + 0x224) as i64));
+        f1.instruction(&Instruction::GlobalGet(1));
+        f1.instruction(&Instruction::I64Add);
+        f1.instruction(&Instruction::I32Const(AOT_STATUS_BAILOUT_SVC as i32));
+        f1.instruction(&Instruction::End);
+        code.function(&f1);
+
+        // func 2 (`fn_bail_entry`): returns (pc_base + 0x300 + g_elf_base, BAILOUT_SVC)
+        let mut f2 = Function::new([]);
+        f2.instruction(&Instruction::I64Const((pc_base + 0x300) as i64));
+        f2.instruction(&Instruction::GlobalGet(1));
+        f2.instruction(&Instruction::I64Add);
+        f2.instruction(&Instruction::I32Const(AOT_STATUS_BAILOUT_SVC as i32));
+        f2.instruction(&Instruction::End);
+        code.function(&f2);
+
+        m.section(&code);
+        m.finish()
+    };
+
+    // Build a synthetic `kwemu` JIT block carrying `"kwemu.fn"` with `entry_pc` and an `initPtrs`
+    // `i32.load offset=0x2000` off `cpu` (`local.get 1`) so `extract_hw_perm_base_off` is verified too!
+    let make_kwemu_jit_block = |entry_pc: u64, hw_perm_off: u64| -> Vec<u8> {
+        let mut m = EncModule::new();
+        let mut types = TypeSection::new();
+        types.ty().function(
+            [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+            [ValType::I64],
+        );
+        m.section(&types);
+        let mut imports = ImportSection::new();
+        imports.import(
+            "env",
+            "memory",
+            EntityType::Memory(EncMemoryType {
+                minimum: 1,
+                maximum: Some(65_536),
+                memory64: false,
+                shared: true,
+                page_size_log2: None,
+            }),
+        );
+        m.section(&imports);
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        m.section(&funcs);
+        let mut exports = ExportSection::new();
+        exports.export("f", ExportKind::Func, 0);
+        m.section(&exports);
+        let mut code = CodeSection::new();
+        let mut f = Function::new([(2, ValType::I32)]);
+        // local 4 = cpu32 = i32.wrap_i64(local 1); local 5 = i32.load offset=hw_perm_off(local 4)
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I32WrapI64);
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Load(MemArg {
+            offset: hw_perm_off,
+            align: 2,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
+        }));
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I64Const(8));
+        f.instruction(&Instruction::I64Shl);
+        f.instruction(&Instruction::End);
+        code.function(&f);
+        m.section(&code);
+        let base = m.finish();
+        let meta = FnFragmentMeta::inferred_legacy(&[entry_pc], 16);
+        append_fn_meta_section(&base, &meta).unwrap()
+    };
+
+    // Build a tiny kernel harness module that imports `kw_host_jit_compile`, `kw_host_jit_free`,
+    // `wasm_driver_accel_op`, exports `__indirect_function_table` (8 slots of stub `f(i64,i64,i64,i64)->i64`),
+    // and exports `call_slot(slot, x, cpu, irqp, jl) -> i64`.
+    let harness_wasm = {
+        let mut m = EncModule::new();
+        let mut types = TypeSection::new();
+        // type 0: jit slot fn (i64, i64, i64, i64) -> i64
+        types.ty().function(
+            [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+            [ValType::I64],
+        );
+        // type 1: kw_host_jit_compile (i64, i64, i32, i32) -> i32
+        types.ty().function(
+            [ValType::I64, ValType::I64, ValType::I32, ValType::I32],
+            [ValType::I32],
+        );
+        // type 2: call_slot (i32, i64, i64, i64, i64) -> i64
+        types.ty().function(
+            [ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+            [ValType::I64],
+        );
+        m.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import(
+            "env",
+            "memory",
+            EntityType::Memory(EncMemoryType {
+                minimum: 1,
+                maximum: Some(65_536),
+                memory64: false,
+                shared: true,
+                page_size_log2: None,
+            }),
+        );
+        imports.import("unkernel", "kw_host_jit_compile", EntityType::Function(1));
+        m.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(0); // func 1: fallback stub returning 0xDEAD
+        funcs.function(1); // func 2: do_compile
+        funcs.function(2); // func 3: call_slot
+        m.section(&funcs);
+
+        let mut tables = TableSection::new();
+        tables.table(TableType {
+            element_type: RefType::FUNCREF,
+            minimum: 8,
+            maximum: Some(8),
+            table64: false,
+            shared: false,
+        });
+        m.section(&tables);
+
+        let mut exports = ExportSection::new();
+        exports.export("__indirect_function_table", ExportKind::Table, 0);
+        exports.export("do_compile", ExportKind::Func, 2);
+        exports.export("call_slot", ExportKind::Func, 3);
+        m.section(&exports);
+
+        let mut elems = wasm_encoder::ElementSection::new();
+        elems.active(
+            Some(0),
+            &ConstExpr::i32_const(0),
+            wasm_encoder::Elements::Functions(std::borrow::Cow::Borrowed(&[1, 1, 1, 1, 1, 1, 1, 1])),
+        );
+        m.section(&elems);
+
+        let mut code = CodeSection::new();
+        // func 1: stub returning 0xDEAD
+        let mut f_stub = Function::new([]);
+        f_stub.instruction(&Instruction::I64Const(0xDEAD));
+        f_stub.instruction(&Instruction::End);
+        code.function(&f_stub);
+
+        // func 2: forward to kw_host_jit_compile
+        let mut f_comp = Function::new([]);
+        f_comp.instruction(&Instruction::LocalGet(0));
+        f_comp.instruction(&Instruction::LocalGet(1));
+        f_comp.instruction(&Instruction::LocalGet(2));
+        f_comp.instruction(&Instruction::LocalGet(3));
+        f_comp.instruction(&Instruction::Call(0));
+        f_comp.instruction(&Instruction::End);
+        code.function(&f_comp);
+
+        // func 3: call_indirect slot(x, cpu, irqp, jl)
+        let mut f_call = Function::new([]);
+        f_call.instruction(&Instruction::LocalGet(1));
+        f_call.instruction(&Instruction::LocalGet(2));
+        f_call.instruction(&Instruction::LocalGet(3));
+        f_call.instruction(&Instruction::LocalGet(4));
+        f_call.instruction(&Instruction::LocalGet(0));
+        f_call.instruction(&Instruction::CallIndirect {
+            type_index: 0,
+            table_index: 0,
+        });
+        f_call.instruction(&Instruction::End);
+        code.function(&f_call);
+
+        m.section(&code);
+        m.finish()
+    };
+
+    let engine = shared_engine().unwrap();
+    let harness_mod = Module::new(&engine, &harness_wasm).unwrap();
+
+    // Precompile and register the Wave-18 v2 PIE pack.
+    let tmp = tempfile::tempdir().unwrap();
+    let reg = Arc::new(BuildIdAotRegistry::new(tmp.path()));
+    let build_id = "cafe0123456789abcdef0123456789ab";
+    let pc_base = 0x1000u64;
+    let load_bias = 0x5555_0000u64;
+    let pack_wasm = make_wave18_v2_pack_wasm(pc_base);
+
+    // Sanity check `normalize_aot_wasm_for_shared_memory` directly.
+    let (norm_bytes, analysis) = normalize_aot_wasm_for_shared_memory(&pack_wasm).unwrap();
+    assert!(!analysis.requires_guest_va);
+    assert!(!analysis.has_unsupported_imports);
+    assert!(analysis.helper_free_exports.contains("fn_add"));
+    assert!(Module::new(&engine, &norm_bytes).is_ok());
+
+    let wasm_sha = artifacts::sha256_hex(&pack_wasm);
+    let manifest = AotPackManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION_V2,
+        build_id: build_id.to_string(),
+        build_id_source: BuildIdSource::GnuBuildId,
+        elf_name: "wave18_unit.so".to_string(),
+        is_pie: true,
+        load_vaddr: pc_base,
+        entry_vaddr: pc_base + 0x100,
+        elf_entry: pc_base + 0x100,
+        pc_base,
+        abi_mode: "whole-elf-v2".to_string(),
+        reg_abi: true,
+        witness_global: aot_pack::DEFAULT_WITNESS_GLOBAL.to_string(),
+        elf_base_global: Some(aot_pack::DEFAULT_ELF_BASE_GLOBAL.to_string()),
+        wasm_file: format!("pack-{build_id}.wasm"),
+        wasm_sha256: wasm_sha.clone(),
+        wasm_bytes: pack_wasm.len() as u64,
+        raw_wasm_bytes: pack_wasm.len() as u64,
+        wasm_opt_level: "none".to_string(),
+        math_imports: Vec::new(),
+        ro_text_ranges: vec![RoTextRange {
+            vaddr: pc_base,
+            offset: 0,
+            filesz: 0x2000,
+            memsz: 0x2000,
+            sha256: wasm_sha,
+        }],
+        stats: AotPackStats {
+            hw_mem_direct: false,
+            ..AotPackStats::default()
+        },
+        func_table: vec![
+            AotFunctionEntry {
+                pc_offset: 0x100,
+                guest_va: pc_base + 0x100,
+                size: 16,
+                byte_len: 16,
+                export_name: "fn_add".to_string(),
+                symbol_name: "fn_add".to_string(),
+                ..AotFunctionEntry::default()
+            },
+            AotFunctionEntry {
+                pc_offset: 0x200,
+                guest_va: pc_base + 0x200,
+                size: 64,
+                byte_len: 64,
+                export_name: "fn_bail_mid".to_string(),
+                symbol_name: "fn_bail_mid".to_string(),
+                ..AotFunctionEntry::default()
+            },
+            AotFunctionEntry {
+                pc_offset: 0x300,
+                guest_va: pc_base + 0x300,
+                size: 16,
+                byte_len: 16,
+                export_name: "fn_bail_entry".to_string(),
+                symbol_name: "fn_bail_entry".to_string(),
+                ..AotFunctionEntry::default()
+            },
+        ],
+    };
+    reg.precompile_and_register(&engine, &manifest, &pack_wasm)
+        .unwrap();
+
+    // Build a live `VmState` with JIT + Wave-18 AOT enabled.
+    let memory_bytes = 2 * 1024 * 1024;
+    let memory = SharedMemory::new(
+        &engine,
+        MemoryType::shared((memory_bytes / 65_536) as u32, (memory_bytes / 65_536) as u32)
+            .unwrap(),
+    )
+    .unwrap();
+    let jit_budget = Arc::new(Mutex::new(JitBudget::default()));
+    let (workers_tx, workers_rx) = mpsc::channel();
+    let vm = Arc::new(VmState {
+        engine: engine.clone(),
+        module: harness_mod.clone(),
+        stack_switch_mode: StackSwitchMode::HostTaskFiberFallback,
+        single_store_cont_active: AtomicBool::new(false),
+        sync_task_async_calls: AtomicU64::new(0),
+        smp_migration_contract: Arc::new(SmpContinuationMigrationContract::new(1)),
+        instance_pre: OnceLock::new(),
+        mutable_global_names: OnceLock::new(),
+        dax: VmDaxState::new(memory_bytes, None, HashMap::new()),
+        memory,
+        memory_bytes,
+        mem0_backing: None,
+        mem0_file_backed_cow: AtomicBool::new(false),
+        up_unguarded_init: false,
+        up_mem_initialized: AtomicBool::new(true),
+        up_reinit_lock: RwLock::new(()),
+        boot_instant: Instant::now(),
+        monotonic_offset_ns: AtomicU64::new(0),
+        last_irq_ns: AtomicU64::new(0),
+        irq_spin_hits: AtomicU64::new(0),
+        irq_sleep_waits: AtomicU64::new(0),
+        discard_ops: AtomicU64::new(0),
+        reclaimed_guest_bytes: AtomicU64::new(0),
+        args: Vec::new(),
+        initrd: Arc::new(Vec::new()),
+        disks: Vec::new(),
+        irq_addr: AtomicUsize::new(0),
+        kernel_end: AtomicUsize::new(0),
+        fingerprint: Mutex::new(String::new()),
+        jit_budget: Arc::clone(&jit_budget),
+        cpus: vec![Vcpu {
+            started: AtomicBool::new(true),
+            jit: SharedJitState::with_budget(true, Arc::clone(&jit_budget)),
+            hw_mmu: None,
+            aot_live: Mutex::new(AotLiveVcpuState::new()),
+            wait_addr: AtomicU64::new(NO_WAIT),
+            wait_native: AtomicBool::new(false),
+            last_monotonic_ns: AtomicU64::new(0),
+            stores_created: AtomicUsize::new(0),
+        }],
+        open_files: Mutex::new(HashMap::new()),
+        accel: AccelHost::new(),
+        host_ext_cfg: HostExtConfig {
+            io_ring_enabled: false,
+            elf_buildid_enabled: true,
+            wave18_aot_enabled: true,
+            dax_ro_mode: DaxRoMode::Disabled,
+        },
+        io_rings: Mutex::new(HashMap::new()),
+        io_ring_blk: IoRingBlockAdapter::new(Vec::new()),
+        io_ring_vsock: OnceLock::new(),
+        io_ring_kicks: AtomicU64::new(0),
+        io_ring_irqs_raised: AtomicU64::new(0),
+        io_ring_net_drained: AtomicU64::new(0),
+        elf_buildid: ElfBuildIdState::new(Some(Arc::clone(&reg))),
+        hw_perm_base_off: AtomicU32::new(0),
+        vsock: OnceLock::new(),
+        net: OnceLock::new(),
+        snapshot_waiter: Mutex::new(None),
+        vcpu_pool: Arc::clone(global_vcpu_pool()),
+        vcpu_handles: Mutex::new(Vec::new()),
+        workers: Mutex::new(Some(Arc::new(workers_tx))),
+        workers_done: Mutex::new(workers_rx),
+        exited: AtomicBool::new(false),
+        stopped: AtomicBool::new(false),
+    });
+
+    // Notify ELF_MAP_NOTIFY for process PGD 0x4000 with PIE load_bias 0x5555_0000.
+    let bid_raw = [
+        0xca, 0xfe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89,
+        0xab,
+    ];
+    let mut bid_arr = [0u8; 64];
+    bid_arr[..bid_raw.len()].copy_from_slice(&bid_raw);
+    let pgd_a = 0x4000u64;
+    let map_ev = KwElfNotifyEvent {
+        magic: accel::KW_ELF_NOTIFY_MAGIC,
+        version: accel::KW_ELF_NOTIFY_VERSION,
+        event_kind: accel::KW_ELF_EV_EXEC_MAP,
+        flags: accel::KW_ELF_NOTIFY_F_PIE | accel::KW_ELF_NOTIFY_F_HAS_BUILD_ID,
+        elf_type: 3,
+        build_id_len: bid_raw.len() as u8,
+        pid: 100,
+        mm_pgd: pgd_a,
+        load_bias,
+        text_start: load_bias + pc_base,
+        text_len: 0x2000,
+        file_offset: 0,
+        _reserved: 0,
+        build_id: bid_arr,
+    };
+    vm.on_elf_map_notify(&map_ev).unwrap();
+    assert_eq!(vm.elf_buildid.aot_pack_hits.load(Ordering::Relaxed), 1);
+
+    let mut store = Store::new(
+        &engine,
+        TaskStore {
+            vm: Arc::clone(&vm),
+            cpu_id: 0,
+            globals: None,
+            init_flag_val: 0,
+            jit: TaskJitState::with_budget(Arc::clone(&vm.jit_budget)),
+            limits: StoreLimitsBuilder::new().build(),
+        },
+    );
+    store.set_epoch_deadline(u64::MAX);
+    let linker = build_linker(&vm, &store).unwrap();
+    let pre = linker.instantiate_pre(&harness_mod).unwrap();
+    let inst = block_on_ready(pre.instantiate_async(&mut store)).unwrap();
+    store.data_mut().jit.table = inst.get_table(&mut store, "__indirect_function_table");
+
+    let do_compile = inst
+        .get_typed_func::<(i64, i64, i32, i32), i32>(&mut store, "do_compile")
+        .unwrap();
+    let call_slot = inst
+        .get_typed_func::<(i32, i64, i64, i64, i64), i64>(&mut store, "call_slot")
+        .unwrap();
+
+    // Stage guest kw_regs at 0x1000, kw_cpu at 0x2000 (hw_perm_base at cpu + 0x2000 = 0x10000),
+    // irq_pending at 0x1800, and kwemu JIT block bytes at 0x8000.
+    let regs_off = 0x1000usize;
+    let cpu_off = 0x2000usize;
+    let hw_perm_off = 0x2000u64;
+    let irqp_off = 0x1800usize;
+    let block_buf_off = 0x8000usize;
+    vm.mem_write_u64(cpu_off + 8, pgd_a);
+    vm.mem_write_u32(cpu_off + hw_perm_off as usize, 0x10000);
+    vm.mem_write_u32(irqp_off, 0);
+
+    // Install slots 0 (`fn_add`), 1 (`fn_bail_mid`), 2 (`fn_bail_entry`) via `kw_host_jit_compile`!
+    for (slot_idx, pc_off) in [(0i32, 0x100u64), (1, 0x200), (2, 0x300)] {
+        let block = make_kwemu_jit_block(load_bias + pc_base + pc_off, hw_perm_off);
+        vm.mem_write(block_buf_off, &block);
+        let rc = block_on_ready(do_compile.call_async(
+            &mut store,
+            (block_buf_off as i64, block.len() as i64, slot_idx, 0),
+        ))
+        .unwrap();
+        assert_eq!(rc, 0, "Wave-18 slot {slot_idx} must install cleanly");
+    }
+    assert_eq!(vm.hw_perm_base_off.load(Ordering::Acquire), hw_perm_off as u32);
+    assert_eq!(reg.stats().aot_live_slots_installed, 3);
+
+    // A. Warm probe (`cpu == 0`) returns 0 cleanly without counting a live call.
+    assert_eq!(
+        block_on_ready(call_slot.call_async(&mut store, (0, regs_off as i64, 0, irqp_off as i64, 100)))
+            .unwrap(),
+        0
+    );
+
+    // B. Live `Returned(x0)`: x0=40, x1=2, x30=0xAA_0000_0000_0400 (tagged TBI0!) -> x0 = 42 + load_bias, pc = untag(x30)!
+    let tagged_x30 = 0xAA00_0000_0000_0400u64;
+    vm.mem_write_u64(regs_off + KW_REGS_X_OFF, 40);
+    vm.mem_write_u64(regs_off + KW_REGS_X_OFF + 8, 2);
+    vm.mem_write_u64(regs_off + KW_REGS_SP_OFF, 0x7000);
+    vm.mem_write_u64(regs_off + KW_REGS_X_OFF + 30 * 8, tagged_x30);
+    let ret0 = block_on_ready(call_slot.call_async(
+        &mut store,
+        (0, regs_off as i64, cpu_off as i64, irqp_off as i64, 100),
+    ))
+    .unwrap() as u64;
+    assert_eq!(ret0, (99 << 8) | KWEMU_CODE_DONE);
+    assert_eq!(vm.mem_read_u64(regs_off + KW_REGS_X_OFF), 42 + load_bias);
+    assert_eq!(vm.mem_read_u64(regs_off + KW_REGS_X_OFF + 30 * 8), tagged_x30);
+    assert_eq!(vm.mem_read_u64(regs_off + KW_REGS_PC_OFF), 0x0000_0000_0000_0400);
+    assert_eq!(reg.stats().aot_live_calls, 1);
+    assert_eq!(reg.stats().aot_live_returns, 1);
+
+    // C. Mid-function `Bailout` (`fn_bail_mid` -> pc = load_bias + pc_base + 0x224): writes kw_regs.pc & returns CODE_DONE!
+    let ret1 = block_on_ready(call_slot.call_async(
+        &mut store,
+        (1, regs_off as i64, cpu_off as i64, irqp_off as i64, 50),
+    ))
+    .unwrap() as u64;
+    assert_eq!(ret1, (49 << 8) | KWEMU_CODE_DONE);
+    assert_eq!(
+        vm.mem_read_u64(regs_off + KW_REGS_PC_OFF),
+        load_bias + pc_base + 0x224
+    );
+    assert_eq!(reg.stats().aot_live_bailouts, 1);
+
+    // D. Entry-PC `Bailout` (`fn_bail_entry` -> pc == entry_pc): MUST hand back op 0 `(jl << 8)` (zero infinite loop!).
+    let ret2 = block_on_ready(call_slot.call_async(
+        &mut store,
+        (2, regs_off as i64, cpu_off as i64, irqp_off as i64, 50),
+    ))
+    .unwrap() as u64;
+    assert_eq!(ret2, 50 << 8);
+    assert_eq!(reg.stats().aot_live_bailouts, 2);
+
+    // E. Multi-process `cpu.pgd` isolation: switch `cpu.pgd` to another process (0x9000) -> hands back op 0!
+    vm.mem_write_u64(cpu_off + 8, 0x9000);
+    let ret_wrong_pgd = block_on_ready(call_slot.call_async(
+        &mut store,
+        (0, regs_off as i64, cpu_off as i64, irqp_off as i64, 77),
+    ))
+    .unwrap() as u64;
+    assert_eq!(ret_wrong_pgd, 77 << 8);
+    assert_eq!(reg.stats().aot_live_calls, 3, "wrong PGD must not enter AOT pack");
+    vm.mem_write_u64(cpu_off + 8, pgd_a);
+
+    // F. `ELF_UNMAP_NOTIFY` / `mprotect(PROT_WRITE)` invalidation: clears `$g_seg_valid = 0` & invalidates slot!
+    let unmap_ev = KwElfNotifyEvent {
+        magic: accel::KW_ELF_NOTIFY_MAGIC,
+        version: accel::KW_ELF_NOTIFY_VERSION,
+        event_kind: accel::KW_ELF_EV_UNMAP_OR_SMC,
+        flags: 0,
+        elf_type: 0,
+        build_id_len: 0,
+        pid: 100,
+        mm_pgd: pgd_a,
+        load_bias: 0,
+        text_start: load_bias + pc_base,
+        text_len: 0x2000,
+        file_offset: 0,
+        _reserved: 0,
+        build_id: [0u8; 64],
+    };
+    vm.on_elf_unmap_notify(&unmap_ev).unwrap();
+    let ret_after_unmap = block_on_ready(call_slot.call_async(
+        &mut store,
+        (0, regs_off as i64, cpu_off as i64, irqp_off as i64, 88),
+    ))
+    .unwrap() as u64;
+    assert_eq!(
+        ret_after_unmap,
+        88 << 8,
+        "UNMAP_NOTIFY must immediately prevent stale AOT code from executing"
+    );
+    assert_eq!(reg.stats().aot_live_calls, 3);
 }

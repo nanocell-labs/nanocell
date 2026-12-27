@@ -14,6 +14,7 @@ pub(super) enum DaxRoMode {
 pub(super) struct HostExtConfig {
     pub(super) io_ring_enabled: bool,
     pub(super) elf_buildid_enabled: bool,
+    pub(super) wave18_aot_enabled: bool,
     pub(super) dax_ro_mode: DaxRoMode,
 }
 
@@ -40,6 +41,7 @@ impl HostExtConfig {
         Self {
             io_ring_enabled: parse_bool("NANOCELL_OS_IO_RING", true),
             elf_buildid_enabled: parse_bool("NANOCELL_OS_ELF_BUILDID", true),
+            wave18_aot_enabled: aot_pack::wave18_aot_enabled_by_env(),
             dax_ro_mode,
         }
     }
@@ -49,6 +51,7 @@ impl HostExtConfig {
         Self {
             io_ring_enabled: false,
             elf_buildid_enabled: false,
+            wave18_aot_enabled: false,
             dax_ro_mode: DaxRoMode::Disabled,
         }
     }
@@ -121,15 +124,28 @@ pub(super) struct TrackedElfMapping {
     pub(super) matched_pack: Option<Arc<LoadedAotPack>>,
 }
 
+#[derive(Clone)]
+pub(super) struct MatchedElfForPc {
+    pub(super) build_id: String,
+    pub(super) load_bias: u64,
+    pub(super) export_name: String,
+    pub(super) pack: Arc<LoadedAotPack>,
+}
+
 pub(super) struct ElfBuildIdState {
     pub(super) aot_registry: RwLock<Option<Arc<BuildIdAotRegistry>>>,
-    pub(super) mappings: Mutex<HashMap<u64, Vec<TrackedElfMapping>>>,
+    pub(super) mappings: RwLock<HashMap<u64, Vec<TrackedElfMapping>>>,
+    pub(super) has_matched_packs_flag: AtomicBool,
     pub(super) map_events: AtomicU64,
     pub(super) unmap_events: AtomicU64,
     pub(super) mm_exit_events: AtomicU64,
     pub(super) build_id_events: AtomicU64,
     pub(super) aot_pack_hits: AtomicU64,
     pub(super) aot_pack_invalidations: AtomicU64,
+    pub(super) aot_live_slots_installed: AtomicU64,
+    pub(super) aot_live_calls: AtomicU64,
+    pub(super) aot_live_returns: AtomicU64,
+    pub(super) aot_live_bailouts: AtomicU64,
     pub(super) last_map_event: Mutex<Option<KwElfNotifyEvent>>,
     pub(super) last_matched_build_id: Mutex<Option<String>>,
     pub(super) last_matched_load_bias: Mutex<Option<u64>>,
@@ -139,17 +155,126 @@ impl ElfBuildIdState {
     pub(super) fn new(aot_registry: Option<Arc<BuildIdAotRegistry>>) -> Self {
         Self {
             aot_registry: RwLock::new(aot_registry),
-            mappings: Mutex::new(HashMap::new()),
+            mappings: RwLock::new(HashMap::new()),
+            has_matched_packs_flag: AtomicBool::new(false),
             map_events: AtomicU64::new(0),
             unmap_events: AtomicU64::new(0),
             mm_exit_events: AtomicU64::new(0),
             build_id_events: AtomicU64::new(0),
             aot_pack_hits: AtomicU64::new(0),
             aot_pack_invalidations: AtomicU64::new(0),
+            aot_live_slots_installed: AtomicU64::new(0),
+            aot_live_calls: AtomicU64::new(0),
+            aot_live_returns: AtomicU64::new(0),
+            aot_live_bailouts: AtomicU64::new(0),
             last_map_event: Mutex::new(None),
             last_matched_build_id: Mutex::new(None),
             last_matched_load_bias: Mutex::new(None),
         }
+    }
+
+    #[inline]
+    pub(super) fn has_matched_packs(&self) -> bool {
+        self.has_matched_packs_flag.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn record_live_slot_installed(&self) {
+        self.aot_live_slots_installed
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(reg) = read_or_recover(&self.aot_registry).as_ref() {
+            reg.record_live_slot_installed();
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_live_call(&self) {
+        self.aot_live_calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(reg) = read_or_recover(&self.aot_registry).as_ref() {
+            reg.record_live_call();
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_live_return(&self) {
+        self.aot_live_returns.fetch_add(1, Ordering::Relaxed);
+        if let Some(reg) = read_or_recover(&self.aot_registry).as_ref() {
+            reg.record_live_return();
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_live_bailout(&self) {
+        self.aot_live_bailouts.fetch_add(1, Ordering::Relaxed);
+        if let Some(reg) = read_or_recover(&self.aot_registry).as_ref() {
+            reg.record_live_bailout();
+        }
+    }
+
+    fn refresh_has_matched_packs(map: &HashMap<u64, Vec<TrackedElfMapping>>, flag: &AtomicBool) {
+        let any = map
+            .values()
+            .any(|v| v.iter().any(|m| m.matched_pack.is_some()));
+        flag.store(any, Ordering::Release);
+    }
+
+    /// Find an active ELF mapping containing `entry_pc` whose matched [`LoadedAotPack`]
+    /// lifts `entry_pc` (and has not been SMC-invalidated).
+    pub(super) fn find_matched_mapping_for_pc(&self, entry_pc: u64) -> Option<MatchedElfForPc> {
+        let map = read_or_recover(&self.mappings);
+        for entries in map.values() {
+            for m in entries {
+                let Some(ref pack) = m.matched_pack else {
+                    continue;
+                };
+                let seg_end = m.text_start.saturating_add(m.text_len);
+                if !(entry_pc >= m.text_start && entry_pc < seg_end) {
+                    continue;
+                }
+                let Some(pc_offset) = pack.pc_offset_from_guest_va(entry_pc, m.load_bias) else {
+                    continue;
+                };
+                let Some(fn_entry) = pack.lookup_pc_offset(pc_offset) else {
+                    continue;
+                };
+                return Some(MatchedElfForPc {
+                    build_id: pack.build_id().to_string(),
+                    load_bias: m.load_bias,
+                    export_name: fn_entry.export_name.clone(),
+                    pack: Arc::clone(pack),
+                });
+            }
+        }
+        None
+    }
+
+    /// Hot-path multi-process isolation check verifying that `mm_pgd` currently owns an
+    /// active, non-invalidated mapping for `(build_id, load_bias)` covering `entry_pc`.
+    #[inline]
+    pub(super) fn is_mapping_active_for_pgd(
+        &self,
+        mm_pgd: u64,
+        build_id: &str,
+        load_bias: u64,
+        entry_pc: u64,
+    ) -> bool {
+        let map = read_or_recover(&self.mappings);
+        let Some(entries) = map.get(&mm_pgd) else {
+            return false;
+        };
+        entries.iter().any(|m| {
+            let Some(ref pack) = m.matched_pack else {
+                return false;
+            };
+            let seg_end = m.text_start.saturating_add(m.text_len);
+            m.load_bias == load_bias
+                && entry_pc >= m.text_start
+                && entry_pc < seg_end
+                && pack.build_id() == build_id
+                && pack
+                    .pc_offset_from_guest_va(entry_pc, load_bias)
+                    .is_some_and(|off| pack.is_pc_offset_valid(off))
+        })
     }
 
     pub(super) fn set_registry(&self, reg: Option<Arc<BuildIdAotRegistry>>) {
@@ -190,7 +315,7 @@ impl ElfBuildIdState {
             }
         });
 
-        let mut map = lock_or_recover(&self.mappings);
+        let mut map = write_or_recover(&self.mappings);
         let total: usize = map.values().map(Vec::len).sum();
         if total >= MAX_TRACKED_ELF_MAPPINGS {
             // Bounded FIFO/arbitrary eviction so adversarial guests cannot exhaust host RAM.
@@ -198,6 +323,7 @@ impl ElfBuildIdState {
                 map.remove(&evict_key);
             }
         }
+        let has_pack = matched_pack.is_some();
         let entry = map.entry(ev.mm_pgd).or_default();
         entry.retain(|m| !(m.text_start == ev.text_start && m.text_len == ev.text_len));
         entry.push(TrackedElfMapping {
@@ -208,12 +334,20 @@ impl ElfBuildIdState {
             flags: ev.flags,
             matched_pack,
         });
+        if has_pack {
+            self.has_matched_packs_flag.store(true, Ordering::Release);
+        }
     }
 
     pub(super) fn on_unmap(&self, ev: &KwElfNotifyEvent) {
         if ev.event_kind == accel::KW_ELF_EV_MM_EXIT {
             self.mm_exit_events.fetch_add(1, Ordering::Relaxed);
-            let removed = lock_or_recover(&self.mappings).remove(&ev.mm_pgd);
+            let removed = {
+                let mut map = write_or_recover(&self.mappings);
+                let removed = map.remove(&ev.mm_pgd);
+                Self::refresh_has_matched_packs(&map, &self.has_matched_packs_flag);
+                removed
+            };
             // Drop per-process `Arc<LoadedAotPack>` references before evaluating eviction so
             // packs no longer pinned by any live process drop to `strong_count == 1` immediately.
             let had_matched_pack = removed
@@ -243,7 +377,7 @@ impl ElfBuildIdState {
         type InvalidatedAotMapping = (Option<String>, Option<Arc<LoadedAotPack>>, u64, u64);
         let mut invalidated: Vec<InvalidatedAotMapping> = Vec::new();
         {
-            let mut map = lock_or_recover(&self.mappings);
+            let mut map = write_or_recover(&self.mappings);
             if let Some(entries) = map.get_mut(&ev.mm_pgd) {
                 entries.retain(|m| {
                     let seg_end = m.text_start.saturating_add(m.text_len);
@@ -267,6 +401,7 @@ impl ElfBuildIdState {
                     map.remove(&ev.mm_pgd);
                 }
             }
+            Self::refresh_has_matched_packs(&map, &self.has_matched_packs_flag);
         }
         if !invalidated.is_empty() {
             let reg = self.resolve_registry();
@@ -290,11 +425,12 @@ impl ElfBuildIdState {
     }
 
     pub(super) fn clear_on_snapshot_restore(&self) {
-        lock_or_recover(&self.mappings).clear();
+        write_or_recover(&self.mappings).clear();
+        self.has_matched_packs_flag.store(false, Ordering::Release);
     }
 
     pub(super) fn active_mapping_count(&self) -> usize {
-        lock_or_recover(&self.mappings).values().map(Vec::len).sum()
+        read_or_recover(&self.mappings).values().map(Vec::len).sum()
     }
 }
 
@@ -520,6 +656,10 @@ pub(crate) struct HostExtStatsSnapshot {
     pub elf_build_id_events: u64,
     pub elf_aot_pack_hits: u64,
     pub elf_aot_pack_invalidations: u64,
+    pub aot_live_slots_installed: u64,
+    pub aot_live_calls: u64,
+    pub aot_live_returns: u64,
+    pub aot_live_bailouts: u64,
     pub elf_active_mappings: usize,
     pub elf_last_map_event: Option<KwElfNotifyEvent>,
     pub elf_last_matched_build_id: Option<String>,
