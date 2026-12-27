@@ -25,7 +25,7 @@
 
 - **纯 Rust OS Sandbox（`crates/nanocell-os`）、`nanocell-core` 深度集成与 C-ABI v4 核心能力对齐（`crates/nanocell-os`、`crates/nanocell-core`、`crates/nanocell-ffi`）**：
   - 新增 `crates/nanocell-os`，默认启用两套纯 Rust OS Sandbox 后端（`wasm-os` 与 `native`）：
-    - **Wasm-Linux 后端（`wasm-os`）**：基于仓库唯一 `wasmtime 51` 运行时直接承载 `unkernel` Linux 微虚拟机，默认开启 Cranelift Guest JIT（`jit: true`），零 Node.js / JSPI 依赖；通过 9P2000.L 直连 `SharedVfs`/`PolicyVfs`、SLiRP NAT 直连 `NetworkPolicy`、紧凑型 SQLite 4 KiB 稀疏数据盘持久化、vsock `kwbox cmd` 宿主命令桥接，并采用外部按需 SHA-256 加载机制（绝不将 GPL-2.0 `unkernel.wasm` 打包进 MIT 发布二进制）。
+    - **Wasm-Linux 后端（`wasm-os`）**：基于仓库唯一 `wasmtime 52.0.1` 运行时直接承载 `unkernel` Linux 微虚拟机，默认开启 Cranelift Guest JIT（`jit: true`），零 Node.js / JSPI 依赖；通过 9P2000.L 直连 `SharedVfs`/`PolicyVfs`、SLiRP NAT 直连 `NetworkPolicy`、紧凑型 SQLite 4 KiB 稀疏数据盘持久化、vsock `kwbox cmd` 宿主命令桥接，并采用外部按需 SHA-256 加载机制（绝不将 GPL-2.0 `unkernel.wasm` 打包进 MIT 发布二进制）。
     - **Native OS 后端（`native`）**：支持 Linux `bwrap` 与 macOS `seatbelt`，配合增量 VFS 暂存同步与 `atomic` 快照回滚（Windows 现阶段统一使用 `wasm-os`，后续规划以 WSL2 实现 Windows 原生后端）。
   - 将 `nanocell-os` 懒加载集成至 `crates/nanocell-core`（`SessionConfig.os`、`ExecRuntime::Os`、`SessionExecRequest.fallback_to_os`、`NanocellSession::os_status` / `os_control`、`SessionExecMeta.escalated_from` / `signal`、`CoreError::os_unavailable` -> `OS_SANDBOX_UNAVAILABLE`），支持 Shell 词法命令位 POSIX 自动路由、优先 `/bin/bash` 与非 Shell 内联 Shebang 包装、`$HOME`/额外挂载 9P 镜像、`PATH` 覆写保留 `/run/kw/bin`、宿主 CLI 回调内零死锁重入 9P 动态挂载同步以及升级前快照回滚。
   - 全面对齐纯 Rust `nanocell-core` 与 C-ABI v4 `nanocell-ffi`（70 个导出符号）：补齐 `RuntimeConfig.totalMemoryLimitBytes` 与 `nanocell_runtime_stats`、`SessionConfig.env` 与 `timezone`、`nanocell_session_os_control`（`status`/`boot`/`stop`/`warmup`）、`nanocell_session_ptc_register_wasip3_{file,bytes}`、`nanocell_session_ptc_remove_tools` 的 WIT PTC 卸载字段（`witComponents`/`witNamespaces`/`clearAll`）以及 `nanocell_session_ptc_inspect` 全部 12 种查询动作（含 `full`、`includePreset`、`searchToolSchema`）。
@@ -41,8 +41,22 @@
     - 将 `HostRoVfs`/`OverlayVfs`/`MountVfs`/`PolicyVfs` 句柄表升级为 O(1) 槽位表并消除普通文件冗余 `path: String` 分配；在 `VirtualDeviceRegistry` 增加 O(1) `/dev` 前缀短路；宿主机 `readdir` 改为零拷贝 `OsString::into_string()`；`fs_p3` 支持 `<= 64 KiB` 只读小文件单次往返内联 `read_via_stream`、`Vec` 直出 `read_directory`、缓存 `file_type` 与 512B 栈缓冲路径解析。
     - 新增 [`crates/nanocell-vfs/examples/vfs_profile.rs`](./crates/nanocell-vfs/examples/vfs_profile.rs) 用于延迟、精确堆分配与经验复杂度（Big-O）剖析。
 
+- **Wasm-Linux OS Sandbox 全面加速、跨平台 HW-MMU、Wave-18 AOT/内建算子与 `@nanocell/unkernel` 集成（`crates/nanocell-os`、`crates/nanocell-common`）**：
+  - **多变体 `@nanocell/unkernel` 分发与按需 `LazyRangeDisk` EROFS**：将 `nanocell-os` 产物源切换至 `nanocell-labs/unkernel`（`@nanocell/unkernel`），默认采用精简版 `unkernel-headless.wasm`（UP + 内嵌 SMP `kwpatch`），新增可选 `unkernel-headless-cont.wasm`（x86_64 Wasm 3.0 stack-switching）、`unkernel-micro.wasm` 与 `unkernel.wasm` 变体，锁定 `@nanocell/unkernel@0.3.0-261227-ff862a3`（内置 `kwemu v0.3.1`，含 Software RAS 失效修复、16 KiB 内核影子栈安全护栏、`KW_ISA_FCMA`/`HWCAP_FCMA` 与 `CAP_RO_ZERO_SMC`），并接入按需 HTTP-Range 稀疏 EROFS（`LazyRangeDisk`）。
+  - **跨平台 HW-MMU（含 Windows）、双速 Cranelift JIT 与 Tier-3 `.cwasm` 缓存**：新增 4 KiB 宿主页门控的 `CAP_HW_MMU` 与 ASID 缓存，并新增一等 Windows `VirtualAlloc2`/`MapViewOfFile3` HW-MMU 后端；实现双速 Cranelift JIT、忽略分支提示的规范 JIT 哈希、跨 VM 共享 `Module` 缓存、统一有界自愈式 Tier-3 `.cwasm` / `super_jit` 磁盘缓存、子进程 AOT 预编译与冷 AOT RSS 回收。
+  - **OS Sandbox I/O、快照与调度热路径优化**：实现单线程 Fiber、热 CoW 快照、持久化热 Shell、`msize=512k` 与一致性默认 9P `cache=loose`、版本号校验的 9P `readdir` 预取、全零拷贝 9P 响应、热路径整数映射切换 `FxHashMap`、有界 `io_ring`/vsock 自适应轮询、批量 `kwtty` 流式合并、共享只读 EROFS DAX 后端（`NANOCELL_OS_DAX_EROFS`）以及 APFS/`FICLONE` reflink 暂存。
+  - **Wave-18 全 ELF AOT、`NativeIntrinsicRegistry` 与 Codegen Observatory**：将 Wave-18 全 ELF AOT 实时分发接入 `kwemu` 热路径，新增 `NativeIntrinsicRegistry`（`GuestMemView` + 基于 `zlib-rs`/`zerocopy`/`smallvec`/`zeroize` 的原生加解密/压缩/矩阵算子与 `HostExt` 遥测），并新增零开销热 JIT Wasm 导出开关与 Codegen Observatory（`scripts/wasm-codegen-observatory.mjs`）。
+  - **OS 端到端一致性测试、三列基准流水线与 Windows CI 门禁**：新增实机 OS Sandbox 与 `unkernel` 端到端一致性测试、`os_e2e_bench` 基准套件（含 3 个带校验和的纯 CPU AArch64 ELF 基准：SHA-256、JSON 解析、FP64 DGEMM）、非阻塞三列 Base vs PR vs Native 端到端基准流水线（`.github/workflows/os-bench.yml`），以及一等 Windows OS clippy 与单测 CI 门禁。
+
+- **VFS 并发共享读、跨平台统一配置根目录与 Manifest 自动发现工具链（`crates/nanocell-{vfs,common,engine,core,ffi,napi}`）**：
+  - 将 `SharedVfs` 与挂载路由升级为 `VfsRwLock`，支持 `Send + Sync` 并发共享读路径、大文件快速写入、服务端 `copy_file_range`/reflink 与无符号链接快速共享读，并全面减少 `core`/`engine`/`ffi`/`napi` 管线内存分配与拷贝。
+  - 统一 Rust 与 TypeScript 跨平台配置及存储根目录解析（`crates/nanocell-common` 与 `@nanocell/core`），并在 `nanocell-engine` 与 `@nanocell/native` 中实现基于 manifest 的基础 WASI 工具链命令与元数据自动发现。
+
 ### Changed
 
+- **全仓升级 Wasmtime 至 `52.0.1` 并解耦 L1/L2 架构（`Cargo.toml`、`crates/nanocell-common`、`crates/nanocell-{engine,os,core}`）**：
+  - 将工作区 `wasmtime` 依赖从 `51` 升级至 `52.0.1`，并为内核任务预留 Wasmtime pooling core-instance 额度。
+  - 新增 `crates/nanocell-common` 解耦 L1 `nanocell-engine` 与 L2 `nanocell-os`，将 Shell 自动路由器迁移至 `crates/nanocell-core`，并以标准 crate 与统一状态机瘦身重构 `wasm_os` 与 `accel`。
 - **将 WASI 0.3 基础 CLI 工具链与可选 ToolPacks 拆分至 `nanocell-labs/wasi-toolbox`**：
   - 将 `crates/nanocell-{curl,xh,wasi-init-cwd}`、`wasi/{archive,bc,find,git,jaq,strings,office,typst}`、`packages/toolbox{,-office,-typst}` 以及 WASI 工具链构建与发布流水线迁移至独立仓库 [`nanocell-labs/wasi-toolbox`](https://github.com/nanocell-labs/wasi-toolbox)。
   - 将核心 base shell 组件 `wasi/brush` 移入 `crates/nanocell-brush`，`@nanocell/core` 与 `@nanocell/native` 改为直接依赖 npm 上的 `@nanocell/toolbox`，并同步更新 `THIRD_PARTY_NOTICES.md`。
@@ -50,6 +64,13 @@
   - 将 `@nanocell/dsh-nanocell`（`harnesses/dsh`）与 `.github/workflows/dsh.yml` 迁移至独立仓库 [`nanocell-labs/dsh-nanocell`](https://github.com/nanocell-labs/dsh-nanocell)。
   - 将 `@nanocell/harness-runtime`（`harnesses/runtime`）与 `@nanocell/ai-sdk`（`harnesses/ai-sdk`）迁移至独立 Monorepo [`nanocell-labs/nanocell-integrations`](https://github.com/nanocell-labs/nanocell-integrations)。
   - 将私有模拟 Agent 端到端测试套件（`@nanocell/agent-e2e`）从 `harnesses/agent-e2e` 移至 `e2e/agent-e2e`，并移除 `harnesses/` 工作区目录。
+
+### Fixed
+
+- **Fiber TLS、`vsock` 帧保护、Tier-1 编译队列与跨平台健壮性修复（`crates/nanocell-{core,os,vfs}`）**：
+  - 修复 AArch64 下 `MontyTrackingAllocator` 在跨 Wasmtime Fiber 切换时发生 TLSDESC 提升导致的 TLS 错乱（`crates/nanocell-core`）。
+  - 修复 `vsock` `rx_len` 数据包被控制帧抢占、Tier-1 JIT 编译队列丢包，以及 Windows 下原子替换 `.cwasm` 前未释放 mmap 句柄的问题。
+  - 清除工作区内的 `clippy::unwrap_used` 以及 Windows/Linux/macOS 跨平台 clippy 告警。
 
 ## [0.3.1] - 2026-12-24
 
