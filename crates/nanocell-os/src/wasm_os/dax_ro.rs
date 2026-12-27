@@ -879,16 +879,15 @@ impl DaxWindowManager {
         let Ok(meta) = file.metadata() else {
             return false;
         };
-        if !meta.is_file() || meta.len() == 0 {
-            return false;
-        }
+        let valid_size = meta.is_file() && meta.len() > 0;
         #[cfg(unix)]
         {
-            if libc::off_t::try_from(meta.len()).is_err() {
-                return false;
-            }
+            valid_size && libc::off_t::try_from(meta.len()).is_ok()
         }
-        true
+        #[cfg(not(unix))]
+        {
+            valid_size
+        }
     }
 
     /// Register an already-opened read-only host regular [`File`] and return its [`DaxFileId`].
