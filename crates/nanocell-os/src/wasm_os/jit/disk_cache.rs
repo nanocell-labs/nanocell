@@ -508,12 +508,7 @@ pub(super) fn super_jit_enabled() -> bool {
 }
 
 pub(super) fn super_jit_caps(has_hw_mmu: bool) -> u32 {
-    let mut caps =
-        CAP_AVAILABLE | CAP_MEM32 | CAP_SHARED | CAP_TABLE | probed_shared_engine_caps();
-    if has_hw_mmu {
-        caps |= CAP_HW_MMU;
-    }
-    caps as u32
+    compute_jit_caps(false, has_hw_mmu) as u32
 }
 
 pub(super) fn super_jit_builder_for_inner(
