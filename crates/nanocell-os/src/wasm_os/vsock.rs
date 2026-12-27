@@ -1080,6 +1080,53 @@ impl VsockHost {
         queued
     }
 
+    /// Try to enqueue as many `max_payload`-sized `OP_RW` packets from `data` as currently fit
+    /// in `to_guest` without blocking, under a single `HostState` lock and ONE coalesced IRQ.
+    /// Returns the exact payload byte count queued (`0..=data.len()`).
+    fn try_queue_data_batch_to_guest(
+        &self,
+        conn: &ConnHandle,
+        fwd_cnt: u32,
+        data: &[u8],
+        max_payload: usize,
+    ) -> io::Result<usize> {
+        let mut st = lock_or_recover(&self.state);
+        if st.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "vsock closed",
+            ));
+        }
+        let mut pushed = 0usize;
+        while pushed < data.len() {
+            let chunk = (data.len() - pushed).min(max_payload);
+            let needed = VSOCK_HEADER_SIZE + chunk;
+            if !st.to_guest.can_push(needed) {
+                break;
+            }
+            let mut pkt = st
+                .pkt_pool
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(needed));
+            self.encode_conn_packet_into(
+                &mut pkt,
+                conn,
+                OP_RW,
+                0,
+                fwd_cnt,
+                &data[pushed..pushed + chunk],
+            );
+            let _ = st.to_guest.push(pkt);
+            pushed += chunk;
+        }
+        if pushed > 0 {
+            self.sync_rx_len(&st);
+            drop(st);
+            self.notify_guest_irq();
+        }
+        Ok(pushed)
+    }
+
     fn queue_data_to_guest_interruptible(
         &self,
         conn: &ConnHandle,
@@ -2006,6 +2053,23 @@ pub(crate) enum WriteInterruptibleOutcome {
     TimedOut { written: usize },
 }
 
+/// Result of a non-blocking batched prefix write on [`VsockStream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TryWritePrefixOutcome {
+    pub queued: usize,
+    /// `true` when peer TX credit was available but `to_guest` had no space right now.
+    pub queue_full: bool,
+}
+
+/// Outcome of reading a complete `kwtty` frame (`[ftype, flags, len_lo, len_hi, payload...]`).
+pub(crate) enum KwttyReadOutcome {
+    Frame(u8, u8),
+    /// Peer advertised TX credit while the caller has pending stdin bytes to flush inline.
+    TxCreditAvailable,
+    TimedOut { mid_frame: bool },
+    Aborted { mid_frame: bool },
+}
+
 /// Blocking bidirectional stream over a guest-host virtio-vsock connection.
 #[derive(Clone)]
 pub(crate) struct VsockStream {
@@ -2261,6 +2325,302 @@ impl VsockStream {
         result
     }
 
+    /// Read a complete `kwtty` frame (`[ftype: u8, flags: u8, len: u16 LE, payload...]`) directly
+    /// into `payload` under a single `conn.inner` lock whenever the full frame is already buffered,
+    /// avoiding per-frame double locking and zero-fill before copy.
+    ///
+    /// When `wake_on_tx_credit` is `true` and no complete frame is buffered yet, returns
+    /// [`KwttyReadOutcome::TxCreditAvailable`] as soon as peer TX credit becomes non-zero so
+    /// single-threaded `kwtty` stdin/stdout streaming never spawns an OS thread or deadlocks.
+    pub(crate) fn read_frame_kwtty_interruptible(
+        &self,
+        payload: &mut Vec<u8>,
+        deadline: Option<Instant>,
+        abort_flag: Option<&Arc<AtomicBool>>,
+        wake_on_tx_credit: bool,
+    ) -> io::Result<KwttyReadOutcome> {
+        const POLL_SLICE: Duration = Duration::from_millis(50);
+        let mut hdr = [0u8; 4];
+        let mut hdr_filled = 0usize;
+        let mut body_len: Option<usize> = None;
+        let mut body_filled = 0usize;
+        let mut need_credit_update = false;
+        let mut last_credit_req: Option<Instant> = None;
+
+        let result = {
+            let mut c = lock_or_recover(&self.lease.conn.inner);
+            loop {
+                // Single-lock fast path: full frame already sits in `rx_buf`.
+                if hdr_filled == 0 && body_len.is_none() && c.rx_buf.len() >= 4 {
+                    let (front, back) = c.rx_buf.as_slices();
+                    let n1 = 4.min(front.len());
+                    hdr[..n1].copy_from_slice(&front[..n1]);
+                    if n1 < 4 {
+                        hdr[n1..4].copy_from_slice(&back[..4 - n1]);
+                    }
+                    let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+                    let total = 4 + len;
+                    if c.rx_buf.len() >= total {
+                        payload.clear();
+                        if len > 0 {
+                            payload.reserve(len);
+                            let (front, back) = c.rx_buf.as_slices();
+                            if front.len() >= total {
+                                payload.extend_from_slice(&front[4..total]);
+                            } else if front.len() <= 4 {
+                                let back_off = 4 - front.len();
+                                payload.extend_from_slice(&back[back_off..back_off + len]);
+                            } else {
+                                let f_take = front.len() - 4;
+                                payload.extend_from_slice(&front[4..]);
+                                payload.extend_from_slice(&back[..len - f_take]);
+                            }
+                        }
+                        c.rx_buf.drain(..total);
+                        c.fwd_cnt = c.fwd_cnt.wrapping_add(total as u32);
+                        let in_flight = c.rx_cnt.wrapping_sub(c.sent_fwd);
+                        let freed = c.fwd_cnt.wrapping_sub(c.sent_fwd);
+                        need_credit_update = c.state == ConnState::Established
+                            && (freed >= DEFAULT_BUF_ALLOC / 4
+                                || (c.rx_buf.is_empty()
+                                    && DEFAULT_BUF_ALLOC.saturating_sub(in_flight)
+                                        < DEFAULT_BUF_ALLOC / 2
+                                    && freed > 0));
+                        break Ok(KwttyReadOutcome::Frame(hdr[0], hdr[1]));
+                    }
+                }
+
+                // Drain any buffered header bytes first.
+                if hdr_filled < 4 && !c.rx_buf.is_empty() {
+                    let want = 4 - hdr_filled;
+                    let take = want.min(c.rx_buf.len());
+                    let (front, back) = c.rx_buf.as_slices();
+                    let n1 = take.min(front.len());
+                    hdr[hdr_filled..hdr_filled + n1].copy_from_slice(&front[..n1]);
+                    if take > n1 {
+                        hdr[hdr_filled + n1..hdr_filled + take]
+                            .copy_from_slice(&back[..take - n1]);
+                    }
+                    c.rx_buf.drain(..take);
+                    hdr_filled += take;
+                    c.fwd_cnt = c.fwd_cnt.wrapping_add(take as u32);
+                    let in_flight = c.rx_cnt.wrapping_sub(c.sent_fwd);
+                    let freed = c.fwd_cnt.wrapping_sub(c.sent_fwd);
+                    if c.state == ConnState::Established
+                        && (freed >= DEFAULT_BUF_ALLOC / 4
+                            || (c.rx_buf.is_empty()
+                                && DEFAULT_BUF_ALLOC.saturating_sub(in_flight)
+                                    < DEFAULT_BUF_ALLOC / 2
+                                && freed > 0))
+                    {
+                        need_credit_update = true;
+                    }
+                    if hdr_filled == 4 {
+                        let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+                        payload.clear();
+                        if len == 0 {
+                            break Ok(KwttyReadOutcome::Frame(hdr[0], hdr[1]));
+                        }
+                        payload.reserve(len);
+                        body_len = Some(len);
+                    }
+                }
+
+                // Drain any buffered payload bytes.
+                if let Some(len) = body_len
+                    && !c.rx_buf.is_empty()
+                {
+                    let want = len - body_filled;
+                    let take = want.min(c.rx_buf.len());
+                    let (front, back) = c.rx_buf.as_slices();
+                    let n1 = take.min(front.len());
+                    payload.extend_from_slice(&front[..n1]);
+                    if take > n1 {
+                        payload.extend_from_slice(&back[..take - n1]);
+                    }
+                    c.rx_buf.drain(..take);
+                    body_filled += take;
+                    c.fwd_cnt = c.fwd_cnt.wrapping_add(take as u32);
+                    let in_flight = c.rx_cnt.wrapping_sub(c.sent_fwd);
+                    let freed = c.fwd_cnt.wrapping_sub(c.sent_fwd);
+                    if c.state == ConnState::Established
+                        && (freed >= DEFAULT_BUF_ALLOC / 4
+                            || (c.rx_buf.is_empty()
+                                && DEFAULT_BUF_ALLOC.saturating_sub(in_flight)
+                                    < DEFAULT_BUF_ALLOC / 2
+                                && freed > 0))
+                    {
+                        need_credit_update = true;
+                    }
+                    if body_filled == len {
+                        break Ok(KwttyReadOutcome::Frame(hdr[0], hdr[1]));
+                    }
+                }
+
+                if need_credit_update {
+                    need_credit_update = false;
+                    drop(c);
+                    self.lease.host.send_conn_packet(
+                        &self.lease.conn,
+                        OP_CREDIT_UPDATE,
+                        0,
+                        &[],
+                    );
+                    c = lock_or_recover(&self.lease.conn.inner);
+                    continue;
+                }
+
+                // Only yield for TX credit when no partial RX frame has been consumed yet
+                // (preserves exact byte stream integrity without losing `hdr`/`body_filled`).
+                if wake_on_tx_credit
+                    && hdr_filled == 0
+                    && body_len.is_none()
+                    && c.state == ConnState::Established
+                    && !c.peer_shut_rcv
+                {
+                    if ConnHandle::peer_credit(&c) > 0 {
+                        break Ok(KwttyReadOutcome::TxCreditAvailable);
+                    }
+                    if last_credit_req
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
+                    {
+                        last_credit_req = Some(Instant::now());
+                        drop(c);
+                        self.lease.host.send_conn_packet(
+                            &self.lease.conn,
+                            OP_CREDIT_REQUEST,
+                            0,
+                            &[],
+                        );
+                        c = lock_or_recover(&self.lease.conn.inner);
+                        continue;
+                    }
+                }
+
+                if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    payload.clear();
+                    break Ok(KwttyReadOutcome::Aborted {
+                        mid_frame: hdr_filled > 0 || body_filled > 0,
+                    });
+                }
+
+                if c.peer_shut_send {
+                    break Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "vsock unexpected EOF",
+                    ));
+                }
+                if matches!(c.state, ConnState::Closing | ConnState::Closed) {
+                    if let Some(kind) = c.error {
+                        break Err(io::Error::new(kind, "vsock connection closed"));
+                    }
+                    break Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "vsock unexpected EOF",
+                    ));
+                }
+
+                let now = Instant::now();
+                if let Some(dl) = deadline
+                    && now >= dl
+                {
+                    payload.clear();
+                    break Ok(KwttyReadOutcome::TimedOut {
+                        mid_frame: hdr_filled > 0 || body_filled > 0,
+                    });
+                }
+                let max_slice = if (wake_on_tx_credit && hdr_filled == 0 && body_len.is_none())
+                    || abort_flag.is_some()
+                {
+                    Some(POLL_SLICE)
+                } else {
+                    None
+                };
+                let wait = match (deadline, max_slice) {
+                    (Some(dl), Some(slice)) => Some((dl - now).min(slice)),
+                    (Some(dl), None) => Some(dl - now),
+                    (None, Some(slice)) => Some(slice),
+                    (None, None) => None,
+                };
+                if let Some(w) = wait {
+                    c = self.lease.conn.wait_timeout(c, w);
+                } else {
+                    c = self.lease.conn.wait(c);
+                }
+            }
+        };
+
+        if need_credit_update {
+            self.lease
+                .host
+                .send_conn_packet(&self.lease.conn, OP_CREDIT_UPDATE, 0, &[]);
+        }
+        result
+    }
+
+    /// Non-blocking batched prefix write: queues as many `max_payload`-sized `OP_RW` packets
+    /// from `data` as currently fit in peer credit and `to_guest` under ONE lock + ONE IRQ.
+    pub(crate) fn try_write_prefix_nonblocking(
+        &self,
+        data: &[u8],
+    ) -> io::Result<TryWritePrefixOutcome> {
+        if data.is_empty() {
+            return Ok(TryWritePrefixOutcome {
+                queued: 0,
+                queue_full: false,
+            });
+        }
+        let _tx = lock_or_recover(&self.lease.conn.tx_lock);
+        let max_payload = self.lease.host.max_payload.load(Ordering::Relaxed);
+        let (batch, fwd_cnt) = {
+            let mut c = lock_or_recover(&self.lease.conn.inner);
+            if c.state != ConnState::Established {
+                return Err(io::Error::new(
+                    c.error.unwrap_or(io::ErrorKind::BrokenPipe),
+                    "vsock closed",
+                ));
+            }
+            if c.peer_shut_rcv {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "guest shut down receive side",
+                ));
+            }
+            let credit = ConnHandle::peer_credit(&c) as usize;
+            let n = credit.min(data.len());
+            if n == 0 {
+                return Ok(TryWritePrefixOutcome {
+                    queued: 0,
+                    queue_full: false,
+                });
+            }
+            c.tx_cnt = c.tx_cnt.wrapping_add(n as u32);
+            (n, c.fwd_cnt)
+        };
+        match self.lease.host.try_queue_data_batch_to_guest(
+            &self.lease.conn,
+            fwd_cnt,
+            &data[..batch],
+            max_payload,
+        ) {
+            Ok(pushed) => {
+                if pushed < batch {
+                    let mut c = lock_or_recover(&self.lease.conn.inner);
+                    c.tx_cnt = c.tx_cnt.wrapping_sub((batch - pushed) as u32);
+                }
+                Ok(TryWritePrefixOutcome {
+                    queued: pushed,
+                    queue_full: pushed < batch,
+                })
+            }
+            Err(err) => {
+                let mut c = lock_or_recover(&self.lease.conn.inner);
+                c.tx_cnt = c.tx_cnt.wrapping_sub(batch as u32);
+                Err(err)
+            }
+        }
+    }
+
     fn write_all_inner(
         &self,
         data: &[u8],
@@ -2279,7 +2639,7 @@ impl VsockStream {
         let mut pos = 0usize;
         while pos < data.len() {
             let remaining_data = &data[pos..];
-            let (chunk_len, fwd_cnt) = {
+            let (batch_len, fwd_cnt) = {
                 let mut c = lock_or_recover(&self.lease.conn.inner);
                 let mut last_credit_req: Option<Instant> = None;
                 loop {
@@ -2305,7 +2665,7 @@ impl VsockStream {
                         {
                             return Ok(WriteInterruptibleOutcome::TimedOut { written: pos });
                         }
-                        let n = credit.min(max_payload).min(remaining_data.len());
+                        let n = credit.min(remaining_data.len());
                         c.tx_cnt = c.tx_cnt.wrapping_add(n as u32);
                         break (n, c.fwd_cnt);
                     }
@@ -2344,6 +2704,35 @@ impl VsockStream {
                     c = self.lease.conn.wait_timeout(c, wait);
                 }
             };
+            // Fast path: push up to `batch_len` bytes across `max_payload`-sized packets in one
+            // `HostState` lock + one coalesced IRQ whenever `to_guest` has room.
+            match self.lease.host.try_queue_data_batch_to_guest(
+                &self.lease.conn,
+                fwd_cnt,
+                &data[pos..pos + batch_len],
+                max_payload,
+            ) {
+                Ok(pushed) if pushed > 0 => {
+                    if pushed < batch_len {
+                        let mut c = lock_or_recover(&self.lease.conn.inner);
+                        c.tx_cnt = c.tx_cnt.wrapping_sub((batch_len - pushed) as u32);
+                    }
+                    pos += pushed;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let mut c = lock_or_recover(&self.lease.conn.inner);
+                    c.tx_cnt = c.tx_cnt.wrapping_sub(batch_len as u32);
+                    return Err(err);
+                }
+            }
+            // Queue is currently full: reserve only a single `max_payload` packet and wait.
+            let chunk_len = batch_len.min(max_payload);
+            if chunk_len < batch_len {
+                let mut c = lock_or_recover(&self.lease.conn.inner);
+                c.tx_cnt = c.tx_cnt.wrapping_sub((batch_len - chunk_len) as u32);
+            }
             match self.lease.host.queue_data_to_guest_interruptible(
                 &self.lease.conn,
                 fwd_cnt,
@@ -4357,6 +4746,107 @@ mod tests {
             let pkt = host.driver_recv().expect("queued reply");
             assert_eq!(&pkt[VSOCK_HEADER_SIZE..], &[i as u8; 32]);
         }
+        host.shutdown();
+    }
+
+    #[test]
+    fn batched_write_coalesces_irqs_and_read_frame_kwtty_handles_split_and_tx_credit() {
+        let irqs = Arc::new(AtomicUsize::new(0));
+        let irqs_cb = Arc::clone(&irqs);
+        let host = VsockHost::new(Arc::new(move || {
+            irqs_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+        // max_payload = 16_384 - 44 = 16_340
+        host.driver_init(3, 16_384);
+
+        let stream_slot = Arc::new(Mutex::new(None::<VsockStream>));
+        let slot_bg = Arc::clone(&stream_slot);
+        host.listen_with_limit(2099, 4, move |s| {
+            *slot_bg.lock().unwrap() = Some(s);
+        });
+
+        let req = VsockHeader {
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 41_001,
+            dst_port: 2099,
+            len: 0,
+            pkt_type: TYPE_STREAM,
+            op: OP_REQUEST,
+            flags: 0,
+            buf_alloc: 131_072,
+            fwd_cnt: 0,
+        };
+        host.driver_send(&req.encode(&[]));
+        let _ = host.driver_recv().expect("OP_RESPONSE");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let stream = loop {
+            if let Some(s) = stream_slot.lock().unwrap().take() {
+                break s;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        };
+
+        // 1. Batched non-blocking prefix write of 100 KiB across 7 packets raises ONE IRQ.
+        irqs.store(0, Ordering::Relaxed);
+        let payload: Vec<u8> = (0..100 * 1024).map(|i| (i & 0xFF) as u8).collect();
+        let out = stream.try_write_prefix_nonblocking(&payload).unwrap();
+        assert_eq!(out.queued, payload.len());
+        assert!(!out.queue_full);
+        assert_eq!(
+            irqs.load(Ordering::Relaxed),
+            1,
+            "multi-packet batch must raise exactly 1 coalesced IRQ"
+        );
+        let mut received = Vec::with_capacity(payload.len());
+        let mut pkt_count = 0usize;
+        while let Some(pkt) = host.driver_recv() {
+            let h = VsockHeader::decode(&pkt).unwrap();
+            assert_eq!(h.op, OP_RW);
+            received.extend_from_slice(&pkt[VSOCK_HEADER_SIZE..]);
+            pkt_count += 1;
+        }
+        assert!(pkt_count >= 6);
+        assert_eq!(received, payload);
+
+        // 2. Single-lock fast path AND split-packet frame assembly in `read_frame_kwtty_interruptible`.
+        let rw = VsockHeader { op: OP_RW, ..req };
+        let mut full_frame = vec![2u8, 0, 5, 0];
+        full_frame.extend_from_slice(b"hello");
+        host.driver_send(&rw.encode(&full_frame));
+        let mut buf = Vec::new();
+        match stream
+            .read_frame_kwtty_interruptible(&mut buf, Some(Instant::now() + Duration::from_secs(1)), None, false)
+            .unwrap()
+        {
+            KwttyReadOutcome::Frame(2, 0) => assert_eq!(buf, b"hello"),
+            _ => panic!("expected complete kwtty frame"),
+        }
+
+        // Split header (2 + 2 bytes) and payload (3 + 4 bytes) across 4 packets.
+        host.driver_send(&rw.encode(&[8u8, 0]));
+        host.driver_send(&rw.encode(&[7u8, 0]));
+        host.driver_send(&rw.encode(b"abc"));
+        host.driver_send(&rw.encode(b"defg"));
+        match stream
+            .read_frame_kwtty_interruptible(&mut buf, Some(Instant::now() + Duration::from_secs(1)), None, false)
+            .unwrap()
+        {
+            KwttyReadOutcome::Frame(8, 0) => assert_eq!(buf, b"abcdefg"),
+            _ => panic!("expected reassembled split kwtty frame"),
+        }
+
+        // 3. `wake_on_tx_credit = true` returns `TxCreditAvailable` immediately when credit > 0.
+        match stream
+            .read_frame_kwtty_interruptible(&mut buf, Some(Instant::now() + Duration::from_secs(1)), None, true)
+            .unwrap()
+        {
+            KwttyReadOutcome::TxCreditAvailable => {}
+            _ => panic!("expected TxCreditAvailable when peer credit > 0"),
+        }
+
         host.shutdown();
     }
 }

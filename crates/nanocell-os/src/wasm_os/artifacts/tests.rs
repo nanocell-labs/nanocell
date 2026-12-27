@@ -207,10 +207,13 @@ fn patch_initrd_kwbox_9p_opts_preserves_length_and_enforces_uniqueness() {
     assert!(KWBOX_9P_MOUNT_OPTS_LOOSE.contains("msize=524288"));
     assert!(!KWBOX_9P_MOUNT_OPTS_LOOSE.contains("metatimeout="));
 
-    // Option selector routes shared RW vs guest-exclusive/RO modes cleanly.
-    assert_eq!(select_9p_mount_opts(None), KWBOX_9P_MOUNT_OPTS_512K);
+    // Option selector defaults to `cache=loose` for VM-exclusive mounts with explicit opt-out
+    // to `readahead` / `shared` / `0` / `false`.
+    assert_eq!(select_9p_mount_opts(None), KWBOX_9P_MOUNT_OPTS_LOOSE);
     assert_eq!(select_9p_mount_opts(Some("readahead")), KWBOX_9P_MOUNT_OPTS_512K);
     assert_eq!(select_9p_mount_opts(Some("shared")), KWBOX_9P_MOUNT_OPTS_512K);
+    assert_eq!(select_9p_mount_opts(Some("0")), KWBOX_9P_MOUNT_OPTS_512K);
+    assert_eq!(select_9p_mount_opts(Some("false")), KWBOX_9P_MOUNT_OPTS_512K);
     assert_eq!(select_9p_mount_opts(Some("loose")), KWBOX_9P_MOUNT_OPTS_LOOSE);
     assert_eq!(select_9p_mount_opts(Some("RO")), KWBOX_9P_MOUNT_OPTS_LOOSE);
     assert_eq!(select_9p_mount_opts(Some("exclusive")), KWBOX_9P_MOUNT_OPTS_LOOSE);
