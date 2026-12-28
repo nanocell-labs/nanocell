@@ -1,6 +1,6 @@
 {
   "name": "@nanocell/core",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "type": "module",
   "description": "Nanocell unified Core Sandbox + optional OS Sandbox orchestrator, capability policy guard, and CLI",
   "bin": {
