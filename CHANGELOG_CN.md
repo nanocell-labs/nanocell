@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 客户机 Tier-0 JIT 改用回溯寄存器分配，GitHub Actions 的 OS 基准报告新增 Python 3 和 SQLite对比。
+
 ## [0.4.0] - 2026-12-27
 
 ### BREAKINGCHANGE:

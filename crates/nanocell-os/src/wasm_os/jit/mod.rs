@@ -5,8 +5,8 @@
 //! structurally, compiled through a two-tier Cranelift pipeline under a bounded budget, and
 //! synchronized across per-task `Store`s using a lock-free epoch check on task resume:
 //!
-//! - **Tier-0 Fast Baseline** (`tier0_jit_engine()`): `OptLevel::None` + `single_pass` regalloc
-//!   with alias analysis and LICM disabled, precompiled and deserialized directly into the
+//! - **Tier-0 Fast Baseline** (`tier0_jit_engine()`): `OptLevel::None` + backtracking regalloc,
+//!   precompiled and deserialized directly into the
 //!   ABI-compatible `shared_engine()` (`OptLevel::Speed`) for low-latency first execution.
 //! - **Tier-1 Background Optimizing Recompiler**: a lazy process-wide pool of background
 //!   worker threads (`nanocell-os-jit-tier1-*`, `(avail / 2).clamp(1, 4)` workers) recompiles
@@ -111,8 +111,8 @@ fn no_budget_enabled() -> bool {
 /// Opt-out / tuning env var for Dual-Speed Cranelift Dynamic JIT Compilation (`0|1`, default ON).
 ///
 /// When enabled (`1`, default), cold first-compile uses fast Tier-0 baseline (`OptLevel::None` +
-/// `SinglePass` regalloc + `Inlining::No` + `branch_hinting(false)` + no alias analysis/LICM) for
-/// minimal cold compile stalls, while hot blocks/regions upgrade asynchronously on the background
+/// `Backtracking` regalloc + `Inlining::No` + `branch_hinting(false)`), while hot
+/// blocks/regions upgrade asynchronously on the background
 /// Tier-2 optimizing pool (`OptLevel::Speed` + `Backtracking` regalloc) and persist to Tier-3
 /// file-backed `.cwasm` / `.super.cwasm` disk caches. When disabled (`0`), compiles synchronously
 /// on first encounter using the optimizing Tier-2 engine (single-speed mode).
@@ -927,28 +927,20 @@ pub(crate) fn file_backed_cwasm_hits() -> u64 {
 }
 
 /// Fast Tier-0 Cranelift baseline [`Engine`] configured to be binary ABI-compatible with
-/// `vm::shared_engine()` (`OptLevel::Speed`), using `OptLevel::None` + single-pass regalloc
-/// with inlining, branch-hint layout, alias analysis, LICM, and CLIF verifier disabled to
-/// minimize first-compile stall latency.
+/// `vm::shared_engine()` (`OptLevel::Speed`), using backtracking to reduce register spills
+/// in large regions while skipping the full optimization pipeline.
 fn tier0_jit_engine() -> Result<Engine> {
     static ENGINE: OnceLock<std::result::Result<Engine, String>> = OnceLock::new();
     let cached = ENGINE.get_or_init(|| {
         let mut cfg = crate::wasm_os::vm::base_vm_config();
         cfg.parallel_compilation(false);
         cfg.cranelift_opt_level(OptLevel::None);
-        cfg.cranelift_regalloc_algorithm(RegallocAlgorithm::SinglePass);
+        cfg.cranelift_regalloc_algorithm(RegallocAlgorithm::Backtracking);
         cfg.compiler_inlining(Inlining::No);
         // Wasmtime's `serialization::check_compatible` explicitly ignores `branch_hinting` so
         // cold Tier-0 can skip parsing/applying hundreds of branch hints per multi-member region
         // while still deserializing zero-copy into `shared_engine()`.
         cfg.wasm_branch_hinting(false);
-        // SAFETY: Valid Cranelift backend settings that only trade codegen optimization effort
-        // for compile speed while preserving full ABI compatibility with `shared_engine()`.
-        unsafe {
-            cfg.cranelift_flag_set("enable_alias_analysis", "false");
-            cfg.cranelift_flag_set("enable_licm", "false");
-            cfg.cranelift_flag_set("enable_verifier", "false");
-        }
         Engine::new(&cfg).map_err(|e| format!("failed to initialize Tier-0 JIT engine: {e}"))
     });
     cached.clone().map_err(|e| format_err!("{e}"))
@@ -1593,7 +1585,7 @@ struct ResolvedJitModule {
 ///    (positive + bounded raw-hash negative cache)
 /// 2. Persistent disk Tier-3 `.cwasm` cache (promotes hit directly into in-memory cache so
 ///    subsequent lookups never re-read disk or re-verify checksums)
-/// 3. Tier-0 fast baseline Cranelift compile (`OptLevel::None` + single-pass regalloc) or
+/// 3. Tier-0 fast baseline Cranelift compile (`OptLevel::None` + backtracking regalloc) or
 ///    single-speed Tier-2 optimizing compile (`NANOCELL_OS_DUAL_SPEED_JIT=0`)
 fn resolve_or_compile_jit_module(
     engine: &Engine,

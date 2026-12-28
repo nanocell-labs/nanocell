@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Use backtracking register allocation for Tier-0 guest JIT. Compare Python 3 and SQLite in the GitHub Actions OS benchmark report.
+
 ## [0.4.0] - 2026-12-27
 
 ### BREAKINGCHANGE:
