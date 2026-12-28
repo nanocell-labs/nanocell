@@ -4624,3 +4624,461 @@ fn cross_vm_shared_module_cache_zero_recompiles_slot_isolation_and_engine_tier_k
         JitTier::Tier1
     );
 }
+
+#[test]
+fn super_jit_generation_swap_migrates_active_slots_retains_disjoint_and_never_leaks_budget() {
+    use crate::wasm_os::super_jit::{InputModule, SuperJitPack, SuperLinkOptions};
+
+    let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
+    let _reset = ResetDiskCacheGuard;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, memory) = new_shared_test_jit_env();
+    configure_disk_jit_cache(dir.path(), &engine);
+
+    let pid_mix = ((std::process::id() as i32) & 0xff) * 1000;
+    let build_blk = |tag: i32| -> (Vec<u8>, [u8; 32], i32) {
+        let ret = 0x1910_0000i32.wrapping_add(pid_mix).wrapping_add(tag);
+        let wasm = build_const_jit_wasm(ret, false);
+        let hash: [u8; 32] = Sha256::digest(&wasm).into();
+        (wasm, hash, ret)
+    };
+
+    let (wasm_a, hash_a, ret_a) = build_blk(1);
+    let (wasm_b, hash_b, ret_b) = build_blk(2);
+    let (wasm_c, hash_c, ret_c) = build_blk(3);
+    let (wasm_d, hash_d, ret_d) = build_blk(4);
+    let (wasm_e, hash_e, ret_e) = build_blk(5);
+    let (wasm_f, hash_f, ret_f) = build_blk(6);
+    let (wasm_g, hash_g, ret_g) = build_blk(7);
+    let (wasm_h, hash_h, ret_h) = build_blk(8);
+
+    // Part 1: Superset generation swaps (Gen 1 -> Gen 2 -> Gen 3 -> Gen 4) via `SuperJitBuilder`.
+    // Every active slot in `env.table` must migrate atomically to the new pack, witness globals
+    // must remain non-zero on the active runtime, and `JitBudget::instances` must stay at 1!
+    let builder = super_jit_builder_for(&engine, false).expect("super builder active");
+    assert!(builder.record_block(hash_a, &wasm_a));
+    assert!(builder.record_block(hash_b, &wasm_b));
+    let pack1 = builder
+        .flush_and_wait(Duration::from_secs(10))
+        .expect("Gen 1 super pack");
+    assert_eq!(builder.generation(), 1);
+    assert!(pack1.contains_hash(&hash_a) && pack1.contains_hash(&hash_b));
+
+    let budget = Arc::new(Mutex::new(JitBudget::default()));
+    let shared = SharedJitState::with_budget(true, Arc::clone(&budget));
+    let (mut store, mut task) = new_task_store_with_table(&engine, &budget);
+
+    assert_eq!(
+        shared.compile(&mut store, &engine, &memory, None, &mut task, &wasm_a, 1, 0),
+        0
+    );
+    assert_eq!(
+        shared.compile(&mut store, &engine, &memory, None, &mut task, &wasm_b, 2, 0),
+        0
+    );
+    assert_eq!(task.live_instances(), 1);
+    assert_eq!(budget.lock().unwrap().instances, 1);
+
+    // Publish 3 consecutive superset generations (Gen 2: +C, Gen 3: +D, Gen 4: +E).
+    for (slot, (wasm, hash, expected_ret)) in [
+        (3u32, (&wasm_c, hash_c, ret_c)),
+        (4u32, (&wasm_d, hash_d, ret_d)),
+        (5u32, (&wasm_e, hash_e, ret_e)),
+    ] {
+        assert!(builder.record_block(hash, wasm));
+        let next_pack = builder
+            .flush_and_wait(Duration::from_secs(10))
+            .expect("superset pack must build");
+        assert!(next_pack.contains_hash(&hash_a));
+        assert!(next_pack.contains_hash(&hash));
+
+        assert_eq!(
+            shared.compile(&mut store, &engine, &memory, None, &mut task, wasm, slot, 0),
+            0
+        );
+        // Superset swap migrates ALL active slots into the new runtime and retires old_rt
+        // immediately, so `live_instances` and `budget.instances` MUST NOT LEAK (stay == 1)!
+        assert_eq!(
+            task.live_instances(),
+            1,
+            "superset swap for slot {slot} must release retired super-instance budget"
+        );
+        assert_eq!(
+            budget.lock().unwrap().instances,
+            1,
+            "JitBudget::instances must stay at 1 after superset swap for slot {slot}"
+        );
+        assert!(
+            task.retained_super_rts.is_empty(),
+            "all active slots migrated to superset pack; no old runtime should be retained"
+        );
+
+        // Verify ALL previously installed slots (1..=slot) still have live non-zero witness
+        // globals on the active `super_rt` and execute with exact expected return values!
+        let active_rt = task.super_rt.as_ref().expect("active super_rt");
+        let g_a = active_rt.lookup(&hash_a).unwrap().witness_global;
+        let g_b = active_rt.lookup(&hash_b).unwrap().witness_global;
+        let g_cur = active_rt.lookup(&hash).unwrap().witness_global;
+        assert_eq!(
+            g_a.get(&mut store).unwrap_i32(),
+            1,
+            "slot 1 witness global must stay 1 (migrated) after gen swap"
+        );
+        assert_eq!(
+            g_b.get(&mut store).unwrap_i32(),
+            2,
+            "slot 2 witness global must stay 2 (migrated) after gen swap"
+        );
+        assert_eq!(g_cur.get(&mut store).unwrap_i32(), slot as i32);
+
+        let f_cur = task
+            .table
+            .unwrap()
+            .get(&mut store, u64::from(slot))
+            .and_then(|r| match r {
+                Ref::Func(f) => f,
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            f_cur
+                .typed::<(), i32>(&store)
+                .unwrap()
+                .call(&mut store, ())
+                .unwrap(),
+            expected_ret
+        );
+    }
+
+    // Part 2: Warm-restart disjoint pack swap (exact Issue #91 scenario!).
+    // Drop the builder so a fresh builder reloads Pack Gen 4 from disk with empty `accumulated`.
+    drop(builder);
+    {
+        let old_builders: Vec<Arc<SuperJitBuilder>> = {
+            let mut mgr = lock_or_recover(disk_jit_cache_manager());
+            mgr.super_builders.drain().map(|(_, b)| b).collect()
+        };
+        drop(old_builders);
+    }
+    configure_disk_jit_cache(dir.path(), &engine);
+
+    let budget2 = Arc::new(Mutex::new(JitBudget::default()));
+    let shared2 = SharedJitState::with_budget(true, Arc::clone(&budget2));
+    let (mut store2, mut task2) = new_task_store_with_table(&engine, &budget2);
+
+    // Install A (slot 1) & B (slot 2) from warm-loaded Pack Gen 4.
+    assert_eq!(
+        shared2.compile(&mut store2, &engine, &memory, None, &mut task2, &wasm_a, 1, 0),
+        0
+    );
+    assert_eq!(
+        shared2.compile(&mut store2, &engine, &memory, None, &mut task2, &wasm_b, 2, 0),
+        0
+    );
+    assert_eq!(task2.live_instances(), 1);
+    let g_a_warm = task2
+        .super_rt
+        .as_ref()
+        .unwrap()
+        .lookup(&hash_a)
+        .unwrap()
+        .witness_global;
+    let g_b_warm = task2
+        .super_rt
+        .as_ref()
+        .unwrap()
+        .lookup(&hash_b)
+        .unwrap()
+        .witness_global;
+    assert_eq!(g_a_warm.get(&mut store2).unwrap_i32(), 1);
+    assert_eq!(g_b_warm.get(&mut store2).unwrap_i32(), 2);
+
+    // Now build a DISJOINT supplemental pack containing ONLY F & G (simulating new blocks in Run 2).
+    let warm_builder = super_jit_builder_for(&engine, false).expect("warm builder active");
+    assert!(warm_builder.record_block(hash_f, &wasm_f));
+    assert!(warm_builder.record_block(hash_g, &wasm_g));
+    let supp_pack = warm_builder
+        .flush_and_wait(Duration::from_secs(10))
+        .expect("supplemental disjoint pack must build");
+    assert!(supp_pack.contains_hash(&hash_f) && !supp_pack.contains_hash(&hash_a));
+
+    // Compile/install F in slot 3 -> triggers swap from warm Pack -> supplemental Pack!
+    assert_eq!(
+        shared2.compile(&mut store2, &engine, &memory, None, &mut task2, &wasm_f, 3, 0),
+        0
+    );
+    // CRITICAL INVARIANT: Warm pack's active slots 1 & 2 MUST NOT have their $slot globals zeroed!
+    assert_eq!(
+        g_a_warm.get(&mut store2).unwrap_i32(),
+        1,
+        "disjoint gen swap MUST NOT zero active old_rt $slot global for slot 1"
+    );
+    assert_eq!(
+        g_b_warm.get(&mut store2).unwrap_i32(),
+        2,
+        "disjoint gen swap MUST NOT zero active old_rt $slot global for slot 2"
+    );
+    assert_eq!(task2.retained_super_rts.len(), 1);
+    assert_eq!(task2.live_instances(), 2);
+    assert_eq!(budget2.lock().unwrap().instances, 2);
+
+    // Requesting block C (which lives in the warm pack now in `retained_super_rts`) in slot 4
+    // must hit the retained runtime directly with ZERO extra instantiations!
+    assert_eq!(
+        shared2.compile(&mut store2, &engine, &memory, None, &mut task2, &wasm_c, 4, 0),
+        0
+    );
+    assert_eq!(task2.live_instances(), 2);
+    assert_eq!(budget2.lock().unwrap().instances, 2);
+
+    // Verify all 4 slots execute cleanly.
+    for (slot, expected) in [(1u64, ret_a), (2, ret_b), (3, ret_f), (4, ret_c)] {
+        let f = task2
+            .table
+            .unwrap()
+            .get(&mut store2, slot)
+            .and_then(|r| match r {
+                Ref::Func(f) => f,
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            f.typed::<(), i32>(&store2)
+                .unwrap()
+                .call(&mut store2, ())
+                .unwrap(),
+            expected
+        );
+    }
+
+    // Freeing all slots owned by the retained warm pack (slots 1, 2, 4) automatically retires
+    // it and releases its `JitBudget` instance permit!
+    shared2.free(&mut store2, &mut task2, 1);
+    shared2.free(&mut store2, &mut task2, 2);
+    assert_eq!(
+        task2.retained_super_rts.len(),
+        1,
+        "retained warm pack must stay alive while slot 4 still references it"
+    );
+    shared2.free(&mut store2, &mut task2, 4);
+    assert!(
+        task2.retained_super_rts.is_empty(),
+        "retained warm pack must auto-retire once all its active slots are freed"
+    );
+    assert_eq!(task2.live_instances(), 1);
+    assert_eq!(budget2.lock().unwrap().instances, 1);
+
+    // Part 3: Bounded retained ring eviction cap across 5 disjoint packs restores fallback stubs
+    // and never exceeds `1 + MAX_RETAINED_SUPER_RTS` budgeted instances.
+    let caps = super_jit_caps(false);
+    let mut disjoint_packs = Vec::new();
+    for (idx, (w, _h, _r)) in [
+        (&wasm_a, hash_a, ret_a),
+        (&wasm_b, hash_b, ret_b),
+        (&wasm_c, hash_c, ret_c),
+        (&wasm_d, hash_d, ret_d),
+        (&wasm_h, hash_h, ret_h),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pdir = tempfile::tempdir().unwrap();
+        let (p, _) = SuperJitPack::build_and_save(
+            pdir.path(),
+            &engine,
+            caps,
+            &[InputModule::from_bytes(w.clone(), idx)],
+            &SuperLinkOptions::default(),
+        )
+        .unwrap();
+        disjoint_packs.push((pdir, Arc::new(p)));
+    }
+    let budget3 = Arc::new(Mutex::new(JitBudget::default()));
+    let shared3 = SharedJitState::with_budget(true, Arc::clone(&budget3));
+    let (mut store3, mut task3) = new_task_store_with_table(&engine, &budget3);
+    let table3 = task3.table.unwrap();
+    let hashes5 = [hash_a, hash_b, hash_c, hash_d, hash_h];
+    for (i, ((_, pack), hash)) in disjoint_packs.iter().zip(hashes5.iter()).enumerate() {
+        let slot = (i + 1) as u32;
+        assert!(SharedJitState::test_block_on(
+            shared3.install_super_slot_for_sync_async(
+                &mut store3,
+                &memory,
+                None,
+                table3,
+                &mut task3,
+                slot,
+                pack,
+                hash,
+            )
+        ));
+    }
+    assert!(
+        task3.retained_super_rts.len() <= MAX_RETAINED_SUPER_RTS,
+        "retained ring must stay bounded at <= {MAX_RETAINED_SUPER_RTS}"
+    );
+    assert_eq!(
+        task3.live_instances(),
+        1 + task3.retained_super_rts.len(),
+        "live_instances must exactly match active + retained super runtimes"
+    );
+    assert_eq!(budget3.lock().unwrap().instances, task3.live_instances());
+    // Slot 1 (from the evicted oldest pack) must have been restored to its original `Ref::Func(None)`
+    // fallback stub BEFORE its witness global was cleared!
+    let slot1_after_evict = table3.get(&mut store3, 1);
+    assert!(
+        matches!(slot1_after_evict, Some(Ref::Func(None))),
+        "evicted oldest retained pack slot must restore fallback table stub"
+    );
+    // Slot 5 (active) must still execute cleanly.
+    let f5 = table3
+        .get(&mut store3, 5)
+        .and_then(|r| match r {
+            Ref::Func(f) => f,
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        f5.typed::<(), i32>(&store3)
+            .unwrap()
+            .call(&mut store3, ())
+            .unwrap(),
+        ret_h
+    );
+
+    // Dropping all TaskJitStates releases 100% of budgeted instances cleanly.
+    drop(task);
+    drop(task2);
+    drop(task3);
+    assert_eq!(budget.lock().unwrap().instances, 0);
+    assert_eq!(budget2.lock().unwrap().instances, 0);
+    assert_eq!(budget3.lock().unwrap().instances, 0);
+    let _ = (ret_e, ret_g, ret_d);
+}
+
+#[test]
+fn disk_hit_16k_page_accounting_avoids_budget_exhaustion_and_cache_churn() {
+    let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
+    let _reset = ResetDiskCacheGuard;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, memory) = new_shared_test_jit_env();
+    let tag = engine_compat_tag(&engine);
+    configure_disk_jit_cache(dir.path(), &engine);
+
+    // Precompile 64 distinct small `.cwasm` blocks to disk (simulating a populated Tier-3
+    // disk cache directory on 16 KiB Apple Silicon or 4 KiB x86_64 hosts).
+    const N: usize = 64;
+    let base_ret = ((std::process::id() as i32) & 0xfff) * 1000 + 0x2910_0000;
+    let mut blocks = Vec::with_capacity(N);
+    for i in 0..N {
+        let wasm = build_const_jit_wasm(base_ret + i as i32, false);
+        let hash: [u8; 32] = Sha256::digest(&wasm).into();
+        let cwasm = engine.precompile_module(&wasm).unwrap();
+        let path = cwasm_file_path_for(dir.path(), &tag, &hash);
+        write_private_cwasm_atomic(&path, &cwasm).unwrap();
+        blocks.push((wasm, hash));
+    }
+
+    // Clear in-memory global cache and disable SuperJit pack hits by ensuring no super pack exists.
+    {
+        let mut gcache = lock_or_recover(global_jit_cache());
+        for (_, h) in &blocks {
+            gcache.remove_semantic_hash(h);
+        }
+    }
+
+    // Inspect raw `image_range()` vs `accounted_module_native_bytes()` on a file-backed `.cwasm`.
+    let (sample_mod, _, accounted_bytes, _) =
+        try_load_from_disk_cache(&engine, &blocks[0].1, None).expect("disk hit must succeed");
+    let image = sample_mod.image_range();
+    let raw_image_bytes = (image.end as usize).saturating_sub(image.start as usize);
+    let func_code_bytes: usize = sample_mod.functions().map(|f| f.len).sum();
+    eprintln!(
+        "[issue-91 audit] single .cwasm block: raw_image_range={raw_image_bytes} B, \
+         text_section={} B, func_code_bytes={func_code_bytes} B, accounted_file_backed={accounted_bytes} B",
+        sample_mod.text().len()
+    );
+    assert!(accounted_bytes > 0);
+    assert!(accounted_bytes <= raw_image_bytes);
+    assert!(
+        accounted_bytes <= 8192,
+        "small JIT block file-backed accounting ({accounted_bytes} B) must not be inflated by 16 KiB ELF section padding (raw image_range={raw_image_bytes} B)"
+    );
+
+    // Load all N blocks through `SharedJitState::compile` (DiskHit path) into a tight
+    // 1 MiB `GlobalJitModuleCache` override:
+    // - With old ~50–100 KiB `image_range()` accounting, 64 blocks = 3.2–6.4 MiB -> heavy LRU churn!
+    // - With compact 4 KiB file-backed accounting, 64 blocks = 256 KiB -> ZERO LRU evictions!
+    struct ResetGlobalCacheOverrideGuard;
+    impl Drop for ResetGlobalCacheOverrideGuard {
+        fn drop(&mut self) {
+            lock_or_recover(global_jit_cache()).max_bytes_override = None;
+        }
+    }
+    let _reset_override = ResetGlobalCacheOverrideGuard;
+    let evictions_before = {
+        let mut gcache = lock_or_recover(global_jit_cache());
+        gcache.max_bytes_override = Some(1024 * 1024); // 1 MiB tight cap
+        gcache.lru_evictions
+    };
+    let budget = Arc::new(Mutex::new(JitBudget::default()));
+    let shared = SharedJitState::with_budget(true, Arc::clone(&budget));
+    let mut store = new_store(&engine);
+    let table = Table::new(
+        &mut store,
+        wasmtime::TableType::new(wasmtime::RefType::FUNCREF, (N + 8) as u32, None).unwrap(),
+        Ref::Func(None),
+    )
+    .unwrap();
+    let mut task = TaskJitState::with_budget(Arc::clone(&budget));
+    task.table = Some(table);
+
+    for (i, (wasm, _)) in blocks.iter().enumerate() {
+        assert_eq!(
+            shared.compile(
+                &mut store,
+                &engine,
+                &memory,
+                None,
+                &mut task,
+                wasm,
+                (i + 1) as u32,
+                0
+            ),
+            0
+        );
+    }
+
+    let snap = shared.snapshot();
+    assert_eq!(snap.disk_cache_hits, N as u64);
+    assert_eq!(snap.tier0_compiled, 0);
+    // File-backed `.cwasm` DiskHits must NOT charge anonymous `JitBudget::native_bytes`!
+    assert_eq!(
+        budget.lock().unwrap().native_bytes,
+        0,
+        "file-backed DiskHit must not exhaust anonymous JitBudget::native_bytes"
+    );
+
+    let (evictions_after, resident_bytes) = {
+        let mut gcache = lock_or_recover(global_jit_cache());
+        let ev = gcache.lru_evictions;
+        let mut sum = 0usize;
+        for (_, h) in &blocks {
+            assert!(
+                gcache.get(h, &engine).is_some(),
+                "all 64 disk-hit blocks must remain resident in 1 MiB cache without eviction churn"
+            );
+            sum += accounted_bytes;
+        }
+        for (_, h) in &blocks {
+            gcache.remove_semantic_hash(h);
+        }
+        (ev, sum)
+    };
+    assert_eq!(
+        evictions_after, evictions_before,
+        "64 tiny file-backed .cwasm blocks ({resident_bytes} B total) must incur ZERO LRU evictions in 1 MiB cache"
+    );
+}

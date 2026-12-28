@@ -2287,7 +2287,7 @@ fn run_vcpu_fiber_loop(
             }
             Poll::Ready((maybe_reusable, res)) => {
                 if let Some(reusable) = maybe_reusable {
-                    let live = reusable.store.data().jit.live_instances();
+                    let live = reusable.store.data().jit.store_instance_footprint();
                     idle_stores.checkin(reusable, live, vm.exited.load(Ordering::Acquire));
                 }
                 match pending {

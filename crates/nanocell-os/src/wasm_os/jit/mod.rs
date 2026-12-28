@@ -478,6 +478,39 @@ const MAX_JIT_INSTANCES: usize = 65_536;
 const MAX_GLOBAL_JIT_CACHE_ENTRIES: usize = 2048;
 const MAX_GLOBAL_JIT_CACHE_BYTES: usize = 64 << 20;
 const MAX_NEGATIVE_JIT_CACHE_ENTRIES: usize = 256;
+/// Maximum older `SuperJitRuntime` instances retained per task alongside the active `super_rt`
+/// when a newer pack does not cover every currently-active `env.table` slot.
+const MAX_RETAINED_SUPER_RTS: usize = 3;
+
+/// Estimate the resident native code footprint charged to `GlobalJitModuleCache` / `JitBudget`
+/// without 16 KiB host-page ELF section padding inflation (e.g., Apple Silicon macOS).
+///
+/// Wasmtime's `Module::image_range()` spans the entire `.cwasm` ELF image where every section
+/// (header, `.text`, `.wasmtime.info`, trap/address maps) is aligned to the host page size
+/// (16 KiB on Apple Silicon → 64–112 KiB even for a tiny 500 B JIT block).
+///
+/// - For **file-backed** `.cwasm` mappings (`Module::deserialize_open_file`), cold ELF metadata
+///   pages are clean OS-reclaimable file cache and remain unfaulted on the hot path; we account
+///   actual compiled machine code (`sum(func.len)`) rounded up to 4 KiB (clamped to `image_range`).
+/// - For **anonymous in-memory** modules (`Module::deserialize`, e.g., Tier-0 baseline), we
+///   account compiled code plus one 4 KiB metadata page (clamped to `image_range`).
+pub(super) fn accounted_module_native_bytes(module: &Module, file_backed: bool) -> usize {
+    let image = module.image_range();
+    let image_bytes = (image.end as usize).saturating_sub(image.start as usize);
+    if image_bytes == 0 {
+        return 0;
+    }
+    let func_code_bytes: usize = module.functions().map(|f| f.len).sum();
+    if file_backed {
+        let rounded_code = func_code_bytes.max(1).saturating_add(4095) & !4095usize;
+        return rounded_code.min(image_bytes);
+    }
+    let est = func_code_bytes
+        .saturating_add(4096)
+        .saturating_add(4095)
+        & !4095usize;
+    est.min(image_bytes).max(1)
+}
 
 const TIER1_QUEUE_CAP: usize = 2048;
 /// Reserved high-priority overflow headroom so hot Tier-2 / Tier-3 `.cwasm` promotions are
@@ -1490,19 +1523,18 @@ fn compile_tier1_and_persist(
     let persist_key = canonical_codegen_wasm_hash(&normalized).unwrap_or(semantic_hash);
 
     // When a disk cache directory is configured, write `.cwasm` atomically and prefer
-    // `Module::deserialize_file` so JIT code pages are OS-reclaimable read-only file cache
+    // `Module::deserialize_open_file` so JIT code pages are OS-reclaimable read-only file cache
     // instead of pinned anonymous RAM.
-    let module = if let Some(file_backed) =
+    let (module, file_backed) = if let Some(file_backed_mod) =
         persist_and_load_file_backed_cwasm(engine, &persist_key, &precompiled)
     {
-        file_backed
+        (file_backed_mod, true)
     } else {
         // SAFETY: `precompiled` was just produced in-process by `precompile_tier2_hot`.
-        unsafe { Module::deserialize(engine, &precompiled)? }
+        (unsafe { Module::deserialize(engine, &precompiled)? }, false)
     };
     let import_layout = inspect_jit_import_layout(&module)?;
-    let image = module.image_range();
-    let native_bytes = (image.end as usize).saturating_sub(image.start as usize);
+    let native_bytes = accounted_module_native_bytes(&module, file_backed);
 
     {
         let mut gcache = lock_or_recover(global_jit_cache());
@@ -1637,6 +1669,9 @@ fn resolve_or_compile_jit_module(
     // 2. Check persistent disk Tier-3 `.cwasm` cache BEFORE running `validate_jit_wasm`:
     //    entries in the private 0600 cache directory were only persisted after passing full
     //    validation and Tier-2 compilation, so warm hits bypass `wasmparser` scanning completely.
+    //    File-backed `.cwasm` mappings are read-only OS-reclaimable clean page cache bounded by
+    //    `GlobalJitModuleCache`, so they do not charge anonymous `JitBudget::native_bytes`
+    //    (matching `MemoryHit` and `SuperJitPack` `DiskHit`).
     if let Some((module, import_layout, bytes, used_canonical)) =
         try_load_from_disk_cache(engine, &wasm_hash, canonical_hash.as_ref())
     {
@@ -1655,7 +1690,7 @@ fn resolve_or_compile_jit_module(
             origin_raw_hash: wasm_hash,
             module,
             import_layout,
-            charge_native_bytes: bytes,
+            charge_native_bytes: 0,
             source: CompileSource::DiskHit {
                 semantic_dedup: used_canonical,
             },
@@ -1689,24 +1724,25 @@ fn resolve_or_compile_jit_module(
             return Err(err);
         }
     };
-    let module = if tier == JitTier::Tier1 {
+    let (module, file_backed) = if tier == JitTier::Tier1 {
         let precompiled_buf = match precompiled_tier2 {
             Some(buf) => Some(buf),
             None => precompile_tier2_hot(engine, &normalized).ok(),
         };
-        if let Some(ref precompiled) = precompiled_buf {
+        if let Some(ref precompiled) = precompiled_buf
+            && let Some(fb) =
+                persist_and_load_file_backed_cwasm(engine, &semantic_hash, precompiled)
+        {
             // Persist single-speed / fallback Tier-1/2 compilations directly as file-backed `.cwasm`
-            // and prefer the zero-copy file-backed `Module::deserialize_file` mapping.
-            persist_and_load_file_backed_cwasm(engine, &semantic_hash, precompiled)
-                .unwrap_or(module)
+            // and prefer the zero-copy file-backed `Module::deserialize_open_file` mapping.
+            (fb, true)
         } else {
-            module
+            (module, false)
         }
     } else {
-        module
+        (module, false)
     };
-    let image = module.image_range();
-    let bytes = (image.end as usize).saturating_sub(image.start as usize);
+    let bytes = accounted_module_native_bytes(&module, file_backed);
     {
         let mut gcache = lock_or_recover(global_jit_cache());
         let entry = CachedJitModule {
@@ -1970,8 +2006,7 @@ impl SharedJitCore {
         if !self.enabled {
             return false;
         }
-        let image = tier1_module.image_range();
-        let native_bytes = (image.end as usize).saturating_sub(image.start as usize);
+        let native_bytes = accounted_module_native_bytes(tier1_module, true);
         self.cross_vcpu_index
             .upgrade_tier1(match_hash, tier1_module, import_layout, native_bytes);
 
@@ -2054,8 +2089,14 @@ pub(crate) struct TaskJitState {
     cursor: TaskJitCursor,
     budget: Option<Arc<Mutex<JitBudget>>>,
     live_instances: usize,
+    retired_store_instances: usize,
     super_rt: Option<SuperJitRuntime>,
     super_pack: Option<Arc<SuperJitPack>>,
+    /// Bounded ring of older `SuperJitRuntime` instances that still own active `env.table`
+    /// slots not covered by the newer `super_rt` (e.g., warm-loaded pack alongside a newly
+    /// built supplemental pack). Automatically pruned and budget-released as soon as their
+    /// remaining active slots are migrated, overwritten, or freed.
+    retained_super_rts: VecDeque<(SuperJitRuntime, Arc<SuperJitPack>)>,
     super_gen: u64,
     delta_scratch: Vec<SlotDelta>,
     update_scratch: Vec<PlannedSlotUpdate>,
@@ -2069,8 +2110,10 @@ impl Default for TaskJitState {
             cursor: TaskJitCursor::new_user_active(),
             budget: None,
             live_instances: 0,
+            retired_store_instances: 0,
             super_rt: None,
             super_pack: None,
+            retained_super_rts: VecDeque::new(),
             super_gen: 0,
             delta_scratch: Vec::new(),
             update_scratch: Vec::new(),
@@ -2086,16 +2129,187 @@ impl TaskJitState {
             cursor: TaskJitCursor::new_user_active(),
             budget: Some(budget),
             live_instances: 0,
+            retired_store_instances: 0,
             super_rt: None,
             super_pack: None,
+            retained_super_rts: VecDeque::new(),
             super_gen: 0,
             delta_scratch: Vec::new(),
             update_scratch: Vec::new(),
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn live_instances(&self) -> usize {
         self.live_instances
+    }
+
+    /// Total Wasmtime core instances created inside this task's `Store` (active + retired),
+    /// used by `TaskStorePool` hygiene checks when deciding whether to recycle a `Store`.
+    pub(crate) fn store_instance_footprint(&self) -> usize {
+        self.live_instances
+            .saturating_add(self.retired_store_instances)
+    }
+
+    #[inline]
+    fn has_super_member(&self, wasm_hash: &[u8; 32]) -> bool {
+        self.super_rt
+            .as_ref()
+            .is_some_and(|rt| rt.lookup(wasm_hash).is_some())
+            || self
+                .retained_super_rts
+                .iter()
+                .any(|(rt, _)| rt.lookup(wasm_hash).is_some())
+    }
+
+    #[inline]
+    fn has_any_super_member(
+        &self,
+        wasm_hash: &[u8; 32],
+        canonical_hash: Option<&[u8; 32]>,
+    ) -> bool {
+        let matches_rt = |rt: &SuperJitRuntime| {
+            rt.lookup(wasm_hash).is_some()
+                || canonical_hash.is_some_and(|ch| rt.lookup(ch).is_some())
+        };
+        self.super_rt.as_ref().is_some_and(matches_rt)
+            || self
+                .retained_super_rts
+                .iter()
+                .any(|(rt, _)| matches_rt(rt))
+    }
+
+    /// Clear `slot` across `super_rt` and all retained `SuperJitRuntime`s, pruning any retained
+    /// runtime whose `active_slot_count()` drops to `0` and returning how many retired instances
+    /// must be released from `JitBudget`.
+    fn clear_super_slot_in_rts<T>(
+        &mut self,
+        mut store: impl AsContextMut<Data = T>,
+        slot: u32,
+    ) -> usize {
+        if let Some(rt) = self.super_rt.as_mut() {
+            rt.clear_slot(&mut store, slot);
+        }
+        let mut retired = 0usize;
+        let mut i = 0usize;
+        while i < self.retained_super_rts.len() {
+            self.retained_super_rts[i].0.clear_slot(&mut store, slot);
+            if self.retained_super_rts[i].0.active_slot_count() == 0 {
+                self.retained_super_rts.remove(i);
+                retired += 1;
+            } else {
+                i += 1;
+            }
+        }
+        retired
+    }
+
+    /// Install `wasm_hash` (or `canonical_hash`) into `table[slot]` from an already-instantiated
+    /// `super_rt` or `retained_super_rts`, clearing `slot` from all other super runtimes and
+    /// pruning any retained runtime that becomes empty.
+    fn install_from_resident_super_rts<T>(
+        &mut self,
+        mut store: impl AsContextMut<Data = T>,
+        table: &Table,
+        slot: u32,
+        wasm_hash: &[u8; 32],
+        canonical_hash: Option<&[u8; 32]>,
+    ) -> Option<(Arc<SuperJitPack>, [u8; 32], usize)> {
+        // 1. Prefer the active `super_rt`.
+        if let (Some(rt), Some(pack)) = (self.super_rt.as_mut(), self.super_pack.as_ref())
+            && let Some(member_key) = pack.matching_member_key(wasm_hash, canonical_hash)
+        {
+            let had_orig = self.saved_originals.contains_key(&slot);
+            let prev_orig = if !had_orig {
+                table.get(&mut store, u64::from(slot))
+            } else {
+                None
+            };
+            match rt.install_member_in_slot(&mut store, table, slot, &member_key) {
+                Ok(Some(_)) => {
+                    if !had_orig
+                        && let Some(orig) = prev_orig
+                    {
+                        self.saved_originals.insert(slot, orig);
+                    }
+                    // Clear `slot` from all retained runtimes and prune any that drop to 0 slots.
+                    let mut retired = 0usize;
+                    let mut i = 0usize;
+                    while i < self.retained_super_rts.len() {
+                        self.retained_super_rts[i].0.clear_slot(&mut store, slot);
+                        if self.retained_super_rts[i].0.active_slot_count() == 0 {
+                            self.retained_super_rts.remove(i);
+                            retired += 1;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    return Some((Arc::clone(pack), member_key, retired));
+                }
+                Ok(None) | Err(_) => {
+                    rt.clear_slot(&mut store, slot);
+                    return None;
+                }
+            }
+        }
+
+        // 2. Fall back to any retained `SuperJitRuntime` (newest first) that already has the block.
+        let hit_idx = self
+            .retained_super_rts
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, (_, pack))| {
+                pack.matching_member_key(wasm_hash, canonical_hash)
+                    .map(|key| (idx, key))
+            });
+        let (idx, member_key) = hit_idx?;
+        let had_orig = self.saved_originals.contains_key(&slot);
+        let prev_orig = if !had_orig {
+            table.get(&mut store, u64::from(slot))
+        } else {
+            None
+        };
+        let install_res = self.retained_super_rts[idx]
+            .0
+            .install_member_in_slot(&mut store, table, slot, &member_key);
+        match install_res {
+            Ok(Some(_)) => {
+                if !had_orig
+                    && let Some(orig) = prev_orig
+                {
+                    self.saved_originals.insert(slot, orig);
+                }
+                let pack = Arc::clone(&self.retained_super_rts[idx].1);
+                if let Some(rt) = self.super_rt.as_mut() {
+                    rt.clear_slot(&mut store, slot);
+                }
+                let mut retired = 0usize;
+                let mut cur = 0usize;
+                let mut target_idx = idx;
+                while cur < self.retained_super_rts.len() {
+                    if cur == target_idx {
+                        cur += 1;
+                        continue;
+                    }
+                    self.retained_super_rts[cur].0.clear_slot(&mut store, slot);
+                    if self.retained_super_rts[cur].0.active_slot_count() == 0 {
+                        self.retained_super_rts.remove(cur);
+                        retired += 1;
+                        if cur < target_idx {
+                            target_idx -= 1;
+                        }
+                    } else {
+                        cur += 1;
+                    }
+                }
+                Some((pack, member_key, retired))
+            }
+            Ok(None) | Err(_) => {
+                self.retained_super_rts[idx].0.clear_slot(&mut store, slot);
+                None
+            }
+        }
     }
 
     pub(crate) fn reset_for_reused_store(&mut self) {
@@ -2482,9 +2696,7 @@ impl SharedJitState {
                 continue;
             }
             if u.target.is_none() || u.delta.op == SlotDeltaOp::Clear {
-                if let Some(rt) = task_jit.super_rt.as_mut() {
-                    rt.clear_slot(&mut store, slot);
-                }
+                self.clear_super_slot(&mut store, task_jit, slot);
                 if let Some(orig) = task_jit.saved_originals.remove(&slot) {
                     let _ = table.set(&mut store, idx, orig);
                 }
@@ -2494,9 +2706,7 @@ impl SharedJitState {
                 });
                 cleared += 1;
             } else if let Some(JitSlotTarget::Wave18Aot(ref binding)) = u.target {
-                if let Some(rt) = task_jit.super_rt.as_mut() {
-                    rt.clear_slot(&mut store, slot);
-                }
+                self.clear_super_slot(&mut store, task_jit, slot);
                 if binding.is_invalidated() {
                     if let Some(orig) = task_jit.saved_originals.remove(&slot) {
                         let _ = table.set(&mut store, idx, orig);
@@ -2518,29 +2728,20 @@ impl SharedJitState {
                         installed_super += 1;
                     }
                 }
-            } else if let Some(rt) = task_jit.super_rt.as_mut() {
-                let had_orig = task_jit.saved_originals.contains_key(&slot);
-                let prev_orig = if !had_orig {
-                    table.get(&mut store, idx)
-                } else {
-                    None
-                };
-                match rt.install_member_in_slot(&mut store, &table, slot, &u.wasm_hash) {
-                    Ok(Some(_)) => {
-                        if !had_orig
-                            && let Some(orig) = prev_orig
-                        {
-                            task_jit.saved_originals.insert(slot, orig);
-                        }
-                        task_jit.cursor.apply_delta_slot(u.delta);
-                        installed_super += 1;
-                    }
-                    Ok(None) | Err(_) => {
-                        rt.clear_slot(&mut store, slot);
-                        if let Some(orig) = task_jit.saved_originals.remove(&slot) {
-                            let _ = table.set(&mut store, idx, orig);
-                        }
-                    }
+            } else if let Some((_, _, retired)) = task_jit.install_from_resident_super_rts(
+                &mut store,
+                &table,
+                slot,
+                &u.wasm_hash,
+                None,
+            ) {
+                self.release_retired_super_instances(task_jit, retired);
+                task_jit.cursor.apply_delta_slot(u.delta);
+                installed_super += 1;
+            } else {
+                self.clear_super_slot(&mut store, task_jit, slot);
+                if let Some(orig) = task_jit.saved_originals.remove(&slot) {
+                    let _ = table.set(&mut store, idx, orig);
                 }
             }
         }
@@ -2604,10 +2805,7 @@ impl SharedJitState {
         for u in &task_jit.update_scratch {
             if u.target.is_some() && u.delta.op == SlotDeltaOp::Install {
                 let is_wave18 = matches!(u.target, Some(JitSlotTarget::Wave18Aot(_)));
-                let already_in_super = task_jit
-                    .super_rt
-                    .as_ref()
-                    .is_some_and(|rt| rt.lookup(&u.wasm_hash).is_some());
+                let already_in_super = task_jit.has_super_member(&u.wasm_hash);
                 if !is_wave18 && !already_in_super {
                     pending_instances += 1;
                 }
@@ -2630,6 +2828,201 @@ impl SharedJitState {
         InlineSyncOutcome::NeedsAsyncInstantiation { pending_instances }
     }
 
+    fn release_retired_super_instances(&self, task_jit: &mut TaskJitState, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let release = count.min(task_jit.live_instances);
+        if release > 0 {
+            task_jit.live_instances -= release;
+            task_jit.retired_store_instances =
+                task_jit.retired_store_instances.saturating_add(release);
+            lock_or_recover(&self.core.budget).release_instances(release);
+        }
+    }
+
+    fn clear_super_slot<T>(
+        &self,
+        store: impl AsContextMut<Data = T>,
+        task_jit: &mut TaskJitState,
+        slot: u32,
+    ) {
+        let retired = task_jit.clear_super_slot_in_rts(store, slot);
+        self.release_retired_super_instances(task_jit, retired);
+    }
+
+    /// Migrate any active `(slot, member_hash)` bindings in `old_rt` that `new_rt` can serve
+    /// atomically into `new_rt` and `env.table`, clearing only migrated witness globals in
+    /// `old_rt`. Active slots NOT covered by `new_rt` remain untouched in `old_rt` so `env.table`
+    /// never points to a `SuperJitRuntime` whose `$slot` witness global has been zeroed.
+    fn migrate_super_slots<T>(
+        mut store: impl AsContextMut<Data = T>,
+        table: &Table,
+        old_rt: &mut SuperJitRuntime,
+        new_rt: &mut SuperJitRuntime,
+    ) {
+        let table_size = table.size(&store);
+        for (slot, member_hash) in old_rt.active_slot_hashes() {
+            if u64::from(slot) >= table_size || new_rt.lookup(&member_hash).is_none() {
+                continue;
+            }
+            if matches!(
+                new_rt.install_member_in_slot(&mut store, table, slot, &member_hash),
+                Ok(Some(_))
+            ) {
+                old_rt.clear_slot(&mut store, slot);
+            }
+        }
+    }
+
+    /// Activate `pack` as `task_jit.super_rt` without ever zeroing active `$slot` globals still
+    /// referenced by `env.table` and without leaking `JitBudget` instance permits:
+    ///
+    /// 1. Instantiates `pack` BEFORE touching the previous `super_rt` (rollback-safe on failure).
+    /// 2. Atomically migrates every active slot covered by `new_rt` into `new_rt` + `env.table`.
+    /// 3. Immediately retires `old_rt` and releases its `JitBudget` instance permit once all of
+    ///    its active slots have been migrated/cleared (`active_slot_count() == 0`).
+    /// 4. If `old_rt` still owns active `env.table` slots absent from `new_rt` (e.g. a warm
+    ///    disk-loaded pack alongside a newly built supplemental pack), retains `old_rt` intact
+    ///    in the bounded `retained_super_rts` ring until its remaining slots are overwritten or
+    ///    freed. If the ring cap is exceeded, restores `env.table` fallback stubs BEFORE clearing
+    ///    the evicted runtime's witness globals and releasing its budget permit.
+    #[allow(clippy::too_many_arguments)]
+    async fn activate_super_pack_async<T: Send + 'static>(
+        &self,
+        mut store: impl AsContextMut<Data = T> + Send,
+        memory: &SharedMemory,
+        guest_va: Option<&SharedMemory>,
+        table: Table,
+        task_jit: &mut TaskJitState,
+        pack: Arc<SuperJitPack>,
+        new_gen: Option<u64>,
+    ) -> bool {
+        if task_jit
+            .super_pack
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &pack) || cur.pack_key == pack.pack_key)
+        {
+            if let Some(g) = new_gen {
+                task_jit.super_gen = g;
+            }
+            return true;
+        }
+
+        // Fast path: if `pack` is already live in `retained_super_rts`, promote it back without
+        // creating another Wasmtime `Instance`!
+        if let Some(pos) = task_jit
+            .retained_super_rts
+            .iter()
+            .position(|(_, p)| Arc::ptr_eq(p, &pack) || p.pack_key == pack.pack_key)
+            && let Some((mut promoted_rt, promoted_pack)) = task_jit.retained_super_rts.remove(pos)
+        {
+            let mut retired = 0usize;
+            if let (Some(mut old_rt), Some(old_pack)) =
+                (task_jit.super_rt.take(), task_jit.super_pack.take())
+            {
+                Self::migrate_super_slots(&mut store, &table, &mut old_rt, &mut promoted_rt);
+                if old_rt.active_slot_count() == 0 {
+                    retired += 1;
+                } else {
+                    task_jit.retained_super_rts.push_back((old_rt, old_pack));
+                }
+            }
+            task_jit.super_rt = Some(promoted_rt);
+            task_jit.super_pack = Some(promoted_pack);
+            if let Some(g) = new_gen {
+                task_jit.super_gen = g;
+            }
+            self.release_retired_super_instances(task_jit, retired);
+            return true;
+        }
+
+        let store_engine = store.as_context().engine().clone();
+        if !super_pack_compatible(&pack, &store_engine, guest_va) {
+            return false;
+        }
+        if !lock_or_recover(&self.core.budget).take_instance() {
+            return false;
+        }
+
+        let mut new_rt = match SuperJitRuntime::instantiate_async(
+            &mut store,
+            &pack,
+            Some(memory.clone().into()),
+            guest_va.map(|g| g.clone().into()),
+            Some(table),
+        )
+        .await
+        {
+            Ok(rt) => rt,
+            Err(_) => {
+                lock_or_recover(&self.core.budget).release_instances(1);
+                if let Some(g) = new_gen {
+                    task_jit.super_gen = g;
+                }
+                return false;
+            }
+        };
+
+        task_jit.live_instances += 1;
+        let mut retired = 0usize;
+
+        // Migrate any matching active slots from the previous `super_rt` into `new_rt`.
+        if let (Some(mut old_rt), Some(old_pack)) =
+            (task_jit.super_rt.take(), task_jit.super_pack.take())
+        {
+            Self::migrate_super_slots(&mut store, &table, &mut old_rt, &mut new_rt);
+            if old_rt.active_slot_count() == 0 {
+                retired += 1;
+            } else {
+                task_jit.retained_super_rts.push_back((old_rt, old_pack));
+            }
+        }
+
+        // Also migrate any matching active slots from older retained runtimes into `new_rt`,
+        // immediately retiring any retained runtime whose active slots drop to zero.
+        let mut i = 0usize;
+        while i < task_jit.retained_super_rts.len() {
+            Self::migrate_super_slots(
+                &mut store,
+                &table,
+                &mut task_jit.retained_super_rts[i].0,
+                &mut new_rt,
+            );
+            if task_jit.retained_super_rts[i].0.active_slot_count() == 0 {
+                task_jit.retained_super_rts.remove(i);
+                retired += 1;
+            } else {
+                i += 1;
+            }
+        }
+
+        // Enforce bounded retained ring cap. If eviction is ever needed, restore `env.table`
+        // fallback stubs BEFORE clearing the evicted runtime's witness globals.
+        while task_jit.retained_super_rts.len() > MAX_RETAINED_SUPER_RTS {
+            if let Some((mut evicted_rt, _)) = task_jit.retained_super_rts.pop_front() {
+                let table_size = table.size(&store);
+                for active_slot in evicted_rt.active_slots() {
+                    if u64::from(active_slot) < table_size
+                        && let Some(orig) = task_jit.saved_originals.remove(&active_slot)
+                    {
+                        let _ = table.set(&mut store, u64::from(active_slot), orig);
+                    }
+                }
+                evicted_rt.clear_all_slots(&mut store);
+                retired += 1;
+            }
+        }
+
+        task_jit.super_rt = Some(new_rt);
+        task_jit.super_pack = Some(pack);
+        if let Some(g) = new_gen {
+            task_jit.super_gen = g;
+        }
+        self.release_retired_super_instances(task_jit, retired);
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn try_install_from_super_builder_async<T: Send + 'static>(
         &self,
@@ -2648,62 +3041,35 @@ impl SharedJitState {
         if builder_gen == 0 {
             return None;
         }
-        if task_jit.super_gen != builder_gen
-            && let Some(pack) = builder.latest_pack()
+
+        let needs_gen_check = task_jit.super_gen != builder_gen;
+        let already_resident = task_jit.has_any_super_member(wasm_hash, canonical_hash);
+        if (needs_gen_check || !already_resident)
+            && let Some(pack) = builder.find_pack_for_hash(wasm_hash, canonical_hash)
             && super_pack_compatible(&pack, engine, guest_va)
-            && pack.contains_any_hash(wasm_hash, canonical_hash)
         {
-            if let Some(mut old_rt) = task_jit.super_rt.take() {
-                old_rt.clear_all_slots(&mut store);
-            }
-            task_jit.super_pack = None;
-            if lock_or_recover(&self.core.budget).take_instance() {
-                match SuperJitRuntime::instantiate_async(
+            let _ = self
+                .activate_super_pack_async(
                     &mut store,
-                    &pack,
-                    Some(memory.clone().into()),
-                    guest_va.map(|g| g.clone().into()),
-                    Some(table),
+                    memory,
+                    guest_va,
+                    table,
+                    task_jit,
+                    pack,
+                    Some(builder_gen),
                 )
-                .await
-                {
-                    Ok(rt) => {
-                        task_jit.live_instances += 1;
-                        task_jit.super_rt = Some(rt);
-                        task_jit.super_pack = Some(pack);
-                        task_jit.super_gen = builder_gen;
-                    }
-                    Err(_) => {
-                        lock_or_recover(&self.core.budget).release_instances(1);
-                        task_jit.super_gen = builder_gen;
-                    }
-                }
-            }
+                .await;
         }
 
-        let pack = task_jit.super_pack.as_ref()?.clone();
-        let member_key = pack.matching_member_key(wasm_hash, canonical_hash)?;
-        let rt = task_jit.super_rt.as_mut()?;
-        let had_orig = task_jit.saved_originals.contains_key(&slot);
-        let prev_orig = if !had_orig {
-            table.get(&mut store, u64::from(slot))
-        } else {
-            None
-        };
-        match rt.install_member_in_slot(&mut store, &table, slot, &member_key) {
-            Ok(Some(_)) => {
-                if !had_orig
-                    && let Some(orig) = prev_orig
-                {
-                    task_jit.saved_originals.insert(slot, orig);
-                }
-                Some((pack, member_key))
-            }
-            Ok(None) | Err(_) => {
-                rt.clear_slot(&mut store, slot);
-                None
-            }
-        }
+        let (pack, member_key, retired) = task_jit.install_from_resident_super_rts(
+            &mut store,
+            &table,
+            slot,
+            wasm_hash,
+            canonical_hash,
+        )?;
+        self.release_retired_super_instances(task_jit, retired);
+        Some((pack, member_key))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2718,65 +3084,33 @@ impl SharedJitState {
         pack: &Arc<SuperJitPack>,
         wasm_hash: &[u8; 32],
     ) -> bool {
-        let already_has_member = task_jit
-            .super_rt
-            .as_ref()
-            .is_some_and(|rt| rt.lookup(wasm_hash).is_some());
-        if !already_has_member {
-            let store_engine = store.as_context().engine().clone();
-            if !super_pack_compatible(pack, &store_engine, guest_va) {
-                return false;
-            }
-            if let Some(mut old_rt) = task_jit.super_rt.take() {
-                old_rt.clear_all_slots(&mut store);
-            }
-            task_jit.super_pack = None;
-            if !lock_or_recover(&self.core.budget).take_instance() {
-                return false;
-            }
-            match SuperJitRuntime::instantiate_async(
+        if let Some((_, _, retired)) = task_jit.install_from_resident_super_rts(
+            &mut store, &table, slot, wasm_hash, None,
+        ) {
+            self.release_retired_super_instances(task_jit, retired);
+            return true;
+        }
+        if !self
+            .activate_super_pack_async(
                 &mut store,
-                pack,
-                Some(memory.clone().into()),
-                guest_va.map(|g| g.clone().into()),
-                Some(table),
+                memory,
+                guest_va,
+                table,
+                task_jit,
+                Arc::clone(pack),
+                None,
             )
             .await
-            {
-                Ok(rt) => {
-                    task_jit.live_instances += 1;
-                    task_jit.super_rt = Some(rt);
-                    task_jit.super_pack = Some(Arc::clone(pack));
-                }
-                Err(_) => {
-                    lock_or_recover(&self.core.budget).release_instances(1);
-                    return false;
-                }
-            }
-        }
-        let Some(rt) = task_jit.super_rt.as_mut() else {
+        {
             return false;
-        };
-        let had_orig = task_jit.saved_originals.contains_key(&slot);
-        let prev_orig = if !had_orig {
-            table.get(&mut store, u64::from(slot))
-        } else {
-            None
-        };
-        match rt.install_member_in_slot(&mut store, &table, slot, wasm_hash) {
-            Ok(Some(_)) => {
-                if !had_orig
-                    && let Some(orig) = prev_orig
-                {
-                    task_jit.saved_originals.insert(slot, orig);
-                }
-                true
-            }
-            Ok(None) | Err(_) => {
-                rt.clear_slot(&mut store, slot);
-                false
-            }
         }
+        if let Some((_, _, retired)) = task_jit.install_from_resident_super_rts(
+            &mut store, &table, slot, wasm_hash, None,
+        ) {
+            self.release_retired_super_instances(task_jit, retired);
+            return true;
+        }
+        false
     }
 
     #[cfg(test)]
@@ -2878,10 +3212,7 @@ impl SharedJitState {
             u.target.is_none()
                 || u.delta.op == SlotDeltaOp::Clear
                 || matches!(u.target, Some(JitSlotTarget::Wave18Aot(_)))
-                || task_jit
-                    .super_rt
-                    .as_ref()
-                    .is_some_and(|rt| rt.lookup(&u.wasm_hash).is_some())
+                || task_jit.has_super_member(&u.wasm_hash)
         });
         if all_inline {
             let _ = self.execute_inline_batch(&mut store, table, task_jit, target_epoch);
@@ -2897,7 +3228,8 @@ impl SharedJitState {
             .sync_async_executed
             .fetch_add(1, Ordering::Relaxed);
 
-        // Coalesce all Super-Module-covered slots into at most ONE `SuperJitRuntime` instance.
+        // Coalesce all Super-Module-covered slots into at most ONE `SuperJitRuntime` instance,
+        // migrating existing active slots cleanly without zeroing live `$slot` globals.
         let store_engine = store.as_context().engine().clone();
         if let Some(best_pack) = Self::select_best_super_pack(
             &task_jit.update_scratch,
@@ -2907,39 +3239,30 @@ impl SharedJitState {
         ) && task_jit
             .super_pack
             .as_ref()
-            .is_none_or(|cur| !Arc::ptr_eq(cur, &best_pack))
+            .is_none_or(|cur| !Arc::ptr_eq(cur, &best_pack) && cur.pack_key != best_pack.pack_key)
         {
+            let before_created = task_jit.store_instance_footprint();
             self.core
                 .sync_metrics
                 .budget_lock_acquisitions
                 .fetch_add(1, Ordering::Relaxed);
-            if lock_or_recover(&self.core.budget).take_instance() {
-                if let Some(mut old_rt) = task_jit.super_rt.take() {
-                    old_rt.clear_all_slots(&mut store);
-                }
-                task_jit.super_pack = None;
-                match SuperJitRuntime::instantiate_async(
+            if self
+                .activate_super_pack_async(
                     &mut store,
-                    &best_pack,
-                    Some(memory.clone().into()),
-                    guest_va.map(|g| g.clone().into()),
-                    Some(table),
+                    memory,
+                    guest_va,
+                    table,
+                    task_jit,
+                    best_pack,
+                    None,
                 )
                 .await
-                {
-                    Ok(rt) => {
-                        task_jit.live_instances += 1;
-                        task_jit.super_rt = Some(rt);
-                        task_jit.super_pack = Some(best_pack);
-                        self.core
-                            .sync_metrics
-                            .super_instances_created
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(_) => {
-                        lock_or_recover(&self.core.budget).release_instances(1);
-                    }
-                }
+                && task_jit.store_instance_footprint() > before_created
+            {
+                self.core
+                    .sync_metrics
+                    .super_instances_created
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
 
@@ -2952,10 +3275,7 @@ impl SharedJitState {
             .filter(|u| {
                 u64::from(u.delta.slot) < table_size
                     && matches!(u.target, Some(JitSlotTarget::Single(..)))
-                    && task_jit
-                        .super_rt
-                        .as_ref()
-                        .is_none_or(|rt| rt.lookup(&u.wasm_hash).is_none())
+                    && !task_jit.has_super_member(&u.wasm_hash)
             })
             .count();
         let mut reserved_permits = if uncovered_singles > 0 {
@@ -2979,9 +3299,7 @@ impl SharedJitState {
                 continue;
             }
             if u.target.is_none() || u.delta.op == SlotDeltaOp::Clear {
-                if let Some(rt) = task_jit.super_rt.as_mut() {
-                    rt.clear_slot(&mut store, slot);
-                }
+                self.clear_super_slot(&mut store, task_jit, slot);
                 if let Some(orig) = task_jit.saved_originals.remove(&slot) {
                     let _ = table.set(&mut store, idx, orig);
                 }
@@ -2993,41 +3311,22 @@ impl SharedJitState {
                 continue;
             }
 
-            let has_in_super = task_jit
-                .super_rt
-                .as_ref()
-                .is_some_and(|rt| rt.lookup(&u.wasm_hash).is_some());
-            if has_in_super {
-                let had_orig = task_jit.saved_originals.contains_key(&slot);
-                let prev_orig = if !had_orig {
-                    table.get(&mut store, idx)
-                } else {
-                    None
-                };
-                if let Some(rt) = task_jit.super_rt.as_mut() {
-                    match rt.install_member_in_slot(&mut store, &table, slot, &u.wasm_hash) {
-                        Ok(Some(_)) => {
-                            if !had_orig
-                                && let Some(orig) = prev_orig
-                            {
-                                task_jit.saved_originals.insert(slot, orig);
-                            }
-                            task_jit.cursor.apply_delta_slot(u.delta);
-                            super_coalesced += 1;
-                            continue;
-                        }
-                        Ok(None) | Err(_) => {
-                            rt.clear_slot(&mut store, slot);
-                        }
-                    }
-                }
+            if let Some((_, _, retired)) = task_jit.install_from_resident_super_rts(
+                &mut store,
+                &table,
+                slot,
+                &u.wasm_hash,
+                None,
+            ) {
+                self.release_retired_super_instances(task_jit, retired);
+                task_jit.cursor.apply_delta_slot(u.delta);
+                super_coalesced += 1;
+                continue;
             }
 
             match u.target {
                 Some(JitSlotTarget::Wave18Aot(binding)) => {
-                    if let Some(rt) = task_jit.super_rt.as_mut() {
-                        rt.clear_slot(&mut store, slot);
-                    }
+                    self.clear_super_slot(&mut store, task_jit, slot);
                     if binding.is_invalidated() {
                         if let Some(orig) = task_jit.saved_originals.remove(&slot) {
                             let _ = table.set(&mut store, idx, orig);
@@ -3064,9 +3363,7 @@ impl SharedJitState {
                     }
                 }
                 Some(JitSlotTarget::Single(module, import_layout)) => {
-                    if let Some(rt) = task_jit.super_rt.as_mut() {
-                        rt.clear_slot(&mut store, slot);
-                    }
+                    self.clear_super_slot(&mut store, task_jit, slot);
                     if reserved_permits > 0 {
                         reserved_permits -= 1;
                         match instantiate_jit_module_async(
@@ -3292,9 +3589,7 @@ impl SharedJitState {
                             import_layout,
                         )
                         .await?;
-                        if let Some(rt) = task_jit.super_rt.as_mut() {
-                            rt.clear_slot(&mut store, slot);
-                        }
+                        self.clear_super_slot(&mut store, task_jit, slot);
                         if !task_jit.saved_originals.contains_key(&slot)
                             && let Some(orig) = table.get(&mut store, idx)
                         {
@@ -3517,9 +3812,7 @@ impl SharedJitState {
             .await?;
 
             // SMC safety: clear any previous super-module witness bound to `slot`.
-            if let Some(rt) = task_jit.super_rt.as_mut() {
-                rt.clear_slot(&mut store, slot);
-            }
+            self.clear_super_slot(&mut store, task_jit, slot);
             if !task_jit.saved_originals.contains_key(&slot)
                 && let Some(orig) = table.get(&mut store, idx)
             {
@@ -3617,9 +3910,7 @@ impl SharedJitState {
             budget.live_slots += 1;
         }
         let func = wrap_wave18_slot_func(&mut store, &binding);
-        if let Some(rt) = task_jit.super_rt.as_mut() {
-            rt.clear_slot(&mut store, slot);
-        }
+        self.clear_super_slot(&mut store, task_jit, slot);
         if !task_jit.saved_originals.contains_key(&slot)
             && let Some(orig) = table.get(&mut store, idx)
         {
@@ -3721,9 +4012,7 @@ impl SharedJitState {
         if !self.core.enabled {
             return;
         }
-        if let Some(rt) = task_jit.super_rt.as_mut() {
-            rt.clear_slot(&mut store, slot);
-        }
+        self.clear_super_slot(&mut store, task_jit, slot);
         if let Some(table) = task_jit.table
             && let Some(orig) = task_jit.saved_originals.remove(&slot)
         {

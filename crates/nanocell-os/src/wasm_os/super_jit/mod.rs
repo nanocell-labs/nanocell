@@ -112,6 +112,12 @@ pub const DEFAULT_MIN_COALESCE_BLOCKS: usize = 16;
 pub const DEFAULT_MAX_COALESCE_BLOCKS: usize = 512;
 /// Default coalescing window after reaching `min_blocks` to absorb compilation bursts.
 pub const DEFAULT_COALESCE_WINDOW_MS: u64 = 250;
+/// Maximum total time the sliding debounce window will extend before launching a build.
+pub const DEFAULT_MAX_COALESCE_WAIT_MS: u64 = 1_000;
+/// Default minimum cooldown between consecutive automatic background `.super.cwasm` builds
+/// (bypassed on explicit `flush_and_wait` / `trigger_build`) so short execution bursts do not
+/// thrash through multiple monolithic rebuilds and generation swaps.
+pub const DEFAULT_MIN_REBUILD_INTERVAL_MS: u64 = 2_500;
 /// Default maximum persisted `.super.{cwasm,json}` packs retained per `(compat_tag, caps)`.
 pub const DEFAULT_MAX_PACKS_PER_KEY: usize = 4;
 
@@ -1354,6 +1360,9 @@ pub struct SuperJitRuntime {
     /// Tracks which active JIT table slot currently owns a Super-Module member's witness global
     /// so `clear_slot(slot)` or slot overwrite atomically resets `$g_tidx_j = 0`.
     pub slot_to_global: HashMap<u32, Global>,
+    /// Tracks which member hash is currently installed in each active JIT table slot owned by
+    /// this runtime so generation swaps can atomically migrate active slots into a newer pack.
+    pub slot_to_hash: HashMap<u32, [u8; 32]>,
     /// Named function exports preserved from any seeded offline Whole-ELF AOT modules merged
     /// into this unified Super-Module instance.
     pub aot_funcs: HashMap<String, Func>,
@@ -1460,6 +1469,7 @@ impl SuperJitRuntime {
             pack_key,
             entries,
             slot_to_global: HashMap::new(),
+            slot_to_hash: HashMap::new(),
             aot_funcs,
             aot_globals,
         })
@@ -1522,12 +1532,30 @@ impl SuperJitRuntime {
     /// Must be called on BOTH `kw_host_jit_free(slot)` AND before installing a non-Super-Module
     /// block into `slot` (SMC / eviction safety). Returns `true` if a witness global was reset.
     pub fn clear_slot<T>(&mut self, mut store: impl AsContextMut<Data = T>, slot: u32) -> bool {
+        self.slot_to_hash.remove(&slot);
         if let Some(old_global) = self.slot_to_global.remove(&slot)
             && matches!(old_global.get(&mut store), Val::I32(v) if v == slot as i32)
         {
             return old_global.set(&mut store, Val::I32(0)).is_ok();
         }
         false
+    }
+
+    /// Number of active JIT table slots currently backed by this `SuperJitRuntime`.
+    #[inline]
+    pub fn active_slot_count(&self) -> usize {
+        self.slot_to_global.len()
+    }
+
+    /// Snapshot all active table slot indices currently backed by this `SuperJitRuntime`.
+    pub fn active_slots(&self) -> Vec<u32> {
+        self.slot_to_global.keys().copied().collect()
+    }
+
+    /// Snapshot all active `(slot, member_hash)` pairs currently installed via
+    /// [`Self::install_member_in_slot`].
+    pub fn active_slot_hashes(&self) -> Vec<(u32, [u8; 32])> {
+        self.slot_to_hash.iter().map(|(&s, &h)| (s, h)).collect()
     }
 
     /// Bind a Super-Module member's witness global `$g_tidx_j` to `slot`.
@@ -1571,12 +1599,15 @@ impl SuperJitRuntime {
         }
         self.clear_slot(&mut store, slot);
         table.set(&mut store, u64::from(slot), Ref::Func(Some(entry.func)))?;
-        self.bind_slot(&mut store, slot, entry.witness_global);
+        if self.bind_slot(&mut store, slot, entry.witness_global) {
+            self.slot_to_hash.insert(slot, *wasm_hash);
+        }
         Ok(Some(entry.func))
     }
 
     /// Reset every active witness global back to `0` (e.g. on full JIT cache flush).
     pub fn clear_all_slots<T>(&mut self, mut store: impl AsContextMut<Data = T>) {
+        self.slot_to_hash.clear();
         let slots: Vec<(u32, Global)> = self.slot_to_global.drain().collect();
         for (slot, global) in slots {
             if matches!(global.get(&mut store), Val::I32(v) if v == slot as i32) {

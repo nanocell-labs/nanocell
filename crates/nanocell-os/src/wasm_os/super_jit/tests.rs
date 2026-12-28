@@ -2275,3 +2275,123 @@ fn test_super_pack_canonical_hash_hit_across_shifted_metadata_and_self_healing_c
         "corrupt super-jit pack pair must be removed during self-healing"
     );
 }
+
+#[test]
+fn test_super_jit_builder_rebuild_throttling_and_multi_pack_lookup() {
+    let engine = test_nanocell_engine(false);
+    let tmp = tempfile::tempdir().unwrap();
+    let caps = 0x7711u32;
+
+    let make_block = |idx: u64| -> Vec<u8> {
+        build_synthetic_module(SyntheticOpts {
+            own_pc: Some(0x90_0000 + idx * 0x100),
+            exit_targets: &[],
+            return_val: (9000 + idx) as i64,
+            shared_mem0: true,
+            with_guest_va: false,
+            with_table: true,
+            table_before_mem: false,
+            with_branch_hint: false,
+            with_atomic_ops: false,
+        })
+    };
+
+    // 1. Sliding debounce + rebuild cooldown prevent rapid back-to-back rebuild thrashing
+    //    during an active execution burst.
+    let mut cfg = SuperJitBuilderConfig::new(tmp.path().to_path_buf(), caps);
+    cfg.min_blocks = 4;
+    cfg.coalesce_window = Duration::from_millis(60);
+    cfg.max_coalesce_wait = Duration::from_millis(200);
+    cfg.min_rebuild_interval = Duration::from_millis(600);
+
+    let builder = SuperJitBuilder::spawn(engine.clone(), cfg.clone(), None).unwrap();
+
+    // Drip-feed 3 waves of 6 blocks (18 blocks total) separated by 35ms (< coalesce_window 60ms).
+    // Sliding debounce should absorb the burst into ONE build, and `min_rebuild_interval` (600ms)
+    // must prevent a second automatic rebuild immediately after Build 1 finishes.
+    let mut all_hashes = Vec::new();
+    for wave in 0..3u64 {
+        for j in 0..6u64 {
+            let b = make_block(wave * 10 + j);
+            let h = sha256_raw(&b);
+            all_hashes.push(h);
+            assert!(builder.record_block(h, &b));
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    }
+
+    // Wait for Build #1 to publish, then feed another 8 blocks during the 600ms cooldown window.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while builder.generation() < 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(builder.generation(), 1);
+    let builds_after_burst = builder.stats().builds_started;
+    assert_eq!(
+        builds_after_burst, 1,
+        "sliding debounce must coalesce active burst into a single build"
+    );
+
+    // Feed 8 more blocks right after Build #1 -> must stay throttled during `min_rebuild_interval`!
+    for j in 0..8u64 {
+        let b = make_block(100 + j);
+        let h = sha256_raw(&b);
+        all_hashes.push(h);
+        assert!(builder.record_block(h, &b));
+    }
+    std::thread::sleep(Duration::from_millis(180));
+    assert_eq!(
+        builder.stats().builds_started,
+        1,
+        "min_rebuild_interval cooldown must suppress immediate back-to-back rebuilds"
+    );
+
+    // Explicit `flush_and_wait` must bypass cooldown immediately and publish all 26 blocks.
+    let flushed = builder
+        .flush_and_wait(Duration::from_secs(10))
+        .expect("explicit flush_and_wait must bypass cooldown");
+    assert_eq!(flushed.member_count(), 26);
+    assert_eq!(builder.stats().builds_started, 2);
+    drop(builder);
+
+    // 2. Warm reload: proportional growth threshold (`26 / 4 = 6 > min_blocks=4`) + cooldown
+    //    suppresses unnecessary rebuilds when only a handful of new blocks arrive, AND
+    //    `find_pack_for_hash` still finds warm-pack blocks even after a supplemental pack builds!
+    let warm_builder = SuperJitBuilder::spawn(engine, cfg, None).unwrap();
+    assert_eq!(warm_builder.generation(), 1);
+    let warm_pack = warm_builder.latest_pack().expect("warm pack loaded");
+    assert_eq!(warm_pack.member_count(), 26);
+
+    // Record 4 new blocks (< 26/4 = 6): must NOT trigger an automatic rebuild even after wait.
+    let mut new_hashes = Vec::new();
+    for j in 0..4u64 {
+        let b = make_block(200 + j);
+        let h = sha256_raw(&b);
+        new_hashes.push(h);
+        assert!(warm_builder.record_block(h, &b));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        warm_builder.stats().builds_started,
+        0,
+        "proportional growth threshold must suppress tiny supplemental rebuilds over warm pack"
+    );
+
+    // Explicit flush publishes the 4-block supplemental pack as `latest_pack`, while
+    // `find_pack_for_hash` MUST still resolve BOTH new blocks AND all 26 warm-pack blocks!
+    let supp = warm_builder
+        .flush_and_wait(Duration::from_secs(10))
+        .expect("explicit flush builds supplemental pack");
+    assert_eq!(supp.member_count(), 4);
+    assert!(
+        warm_builder
+            .find_pack_for_hash(&new_hashes[0], None)
+            .is_some_and(|p| p.contains_hash(&new_hashes[0]))
+    );
+    assert!(
+        warm_builder
+            .find_pack_for_hash(&all_hashes[0], None)
+            .is_some_and(|p| p.contains_hash(&all_hashes[0])),
+        "find_pack_for_hash must still discover warm-loaded pack members in pack_lru"
+    );
+}

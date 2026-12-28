@@ -8,6 +8,10 @@
 
 ### Fixed
 
+- **Wasm-Linux OS Sandbox `SuperJitPack` 换代切换、构建节流与 16 KiB 宿主页 `DiskHit` 预算记账修复（`crates/nanocell-os`，修复 [#91](https://github.com/nanocell-labs/nanocell/issues/91)）**：
+  - **安全 `SuperJitPack` 换代切换，杜绝清零仍在使用的 `$slot` 全局变量**：重构 `try_install_from_super_builder_async`、`install_super_slot_for_sync_async` 与 `sync_task_async` 的换代逻辑为可回滚的 `activate_super_pack_async`：先实例化新包再原子迁移匹配的活跃槽位至新实例与 `env.table`；对新包未覆盖的旧包活跃槽位保留在有界 `retained_super_rts` 环（最多 3 个旧实例，淘汰前先恢复 `env.table` 回退桩再清零见证全局变量）；新增 `SuperJitBuilder::find_pack_for_hash` 跨驻留包检索，并在旧 `SuperJitRuntime` 活跃槽位归零退役时即时归还 `JitBudget` 实例配额。
+  - **`SuperJitBuilder` 突发构建节流**：引入滑动防抖合并窗口（`coalesce_window` / `max_coalesce_wait`）、自动重建冷却期（`min_rebuild_interval`，默认 2.5 秒，显式 `flush_and_wait`/`trigger_build` 可绕过）以及按已有最大包规模 25% 缩放的新块增长阈值，避免短时间突发执行连续触发多次整包 `.super.cwasm` 重建与换代抖动。
+  - **16 KiB 宿主页 `DiskHit` 预算记账修正与单次打开反序列化**：在 `GlobalJitModuleCache` 与 `JitBudget` 中以基于实际函数机器码体积的 `accounted_module_native_bytes` 替代受 16 KiB ELF 节对齐膨胀的 `Module::image_range()`（Apple Silicon 单块从约 50–100 KiB 降至 4 KiB），只读文件映射型 `.cwasm` `DiskHit` 不再扣减匿名 `JitBudget::native_bytes`（消除预算提前耗尽与缓存 LRU 抖动），并改用单次打开的 `Module::deserialize_open_file` 消除重复 `open`/`fstat` 与 TOCTOU 窗口。
 - **将 `brush.wasm` 直接随 Nanocell 包与 FFI SDK 打包分发（`@nanocell/native`、`nanocell-engine`、`nanocell-core`、`nanocell-napi`、`nanocell-ffi`、发布与 CI 工作流）**：
   - 在 `EngineOptions`（`crates/nanocell-engine`）、`RuntimeConfig`（`crates/nanocell-core` 及 C-ABI v4 JSON）与 `JsEngineOptions`（`crates/nanocell-napi` / `@nanocell/native`）中新增独立的 `brush_wasm_path` / `brushWasmPath` 配置项，使 `brush.wasm` 在外部 `@nanocell/toolbox`（`nanocell-labs/wasi-toolbox`）仅包含 13 个 CLI 组件的情况下也能独立解析加载。
   - 将 `wasm/brush.wasm` 直接打包至 `@nanocell/native`（`packages/native/package.json` 的 `"files"`，并导出 `BUNDLED_BRUSH_WASM_PATH` 与 `resolveBrushWasmPath()`）、各平台 `nanocell-ffi` SDK 归档包（`scripts/build-ffi.mjs`）以及带 SHA-256 校验和的独立 GitHub Release 产物（`release.yml`），同时继续在 `.gitignore` 中忽略编译产物以避免提交二进制 `.wasm` 到 Git。
