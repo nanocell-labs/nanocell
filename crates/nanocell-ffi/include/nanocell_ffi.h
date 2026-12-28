@@ -457,11 +457,11 @@ void nanocell_exec_output_free(NanocellExecOutput out);
 /**
  * @brief Creates a process-wide `NanocellRuntimeHandle`.
  *
- * @param config_json_ptr  Optional UTF-8 JSON `RuntimeConfig` (`wasmDir`, `aotCache`,
- *                         `aotCacheDir`, `epochTickMs`, `totalMemoryLimitBytes`,
- *                         `defaultMemoryLimitBytes`, `poolingAllocator`,
- *                         `disabledWasm`, `workerThreads`, `stagingRoot`,
- *                         `cleanStagingRootOnStart`). May be `NULL`
+ * @param config_json_ptr  Optional UTF-8 JSON `RuntimeConfig` (`wasmDir`, `brushWasmPath`,
+ *                         `aotCache`, `aotCacheDir`, `epochTickMs`,
+ *                         `totalMemoryLimitBytes`, `defaultMemoryLimitBytes`,
+ *                         `poolingAllocator`, `disabledWasm`, `workerThreads`,
+ *                         `stagingRoot`, `cleanStagingRootOnStart`). May be `NULL`
  *                         when `config_json_len == 0` to use defaults.
  * @param config_json_len  Byte length of `config_json_ptr`.
  * @param out_error        Optional error buffer populated with structured JSON on failure.

@@ -17,11 +17,16 @@ const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
 const MANIFEST_REL = 'crates/nanocell-brush/Cargo.toml';
 const BUILT_REL = 'crates/nanocell-brush/target/wasm32-wasip3/release/nanocell-brush-probe.wasm';
 
+const DEFAULT_OUT_DIR = path.join(repoRoot, 'dist/toolbox-wasm/base');
+const NATIVE_BUNDLED_BRUSH_PATH = path.join(repoRoot, 'packages/native/wasm/brush.wasm');
+
 const argv = process.argv.slice(2);
 let toolchain = 'nightly';
-let outDir = path.join(repoRoot, 'dist/toolbox-wasm/base');
+let outDir = DEFAULT_OUT_DIR;
+let explicitOutDir = false;
 let brushDir = null;
 let noOpt = false;
+let stageNative = null;
 
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
@@ -29,13 +34,18 @@ for (let i = 0; i < argv.length; i++) {
     toolchain = argv[++i];
   } else if (arg === '--out-dir' && i + 1 < argv.length) {
     outDir = path.resolve(repoRoot, argv[++i]);
+    explicitOutDir = true;
   } else if (arg === '--brush-dir' && i + 1 < argv.length) {
     brushDir = argv[++i];
   } else if (arg === '--no-opt') {
     noOpt = true;
+  } else if (arg === '--stage-native') {
+    stageNative = true;
+  } else if (arg === '--no-stage-native') {
+    stageNative = false;
   } else if (arg === '-h' || arg === '--help') {
     console.log(
-      'Usage: node scripts/build-brush-wasm.mjs [--brush-dir <dir>] [--toolchain <nightly>] [--out-dir <dir>] [--no-opt]'
+      'Usage: node scripts/build-brush-wasm.mjs [--brush-dir <dir>] [--toolchain <nightly>] [--out-dir <dir>] [--no-opt] [--stage-native|--no-stage-native]'
     );
     process.exit(0);
   } else {
@@ -131,3 +141,14 @@ if (!noOpt && commandExists('wasm-opt')) {
 
 const sizeMb = (fs.statSync(destAbs).size / (1024 * 1024)).toFixed(2);
 console.log(`[build-brush-wasm] staged brush.wasm (${sizeMb} MB) -> ${path.relative(repoRoot, destAbs)}`);
+
+const shouldStageNative = stageNative ?? !explicitOutDir;
+if (shouldStageNative && path.resolve(destAbs) !== path.resolve(NATIVE_BUNDLED_BRUSH_PATH)) {
+  fs.mkdirSync(path.dirname(NATIVE_BUNDLED_BRUSH_PATH), { recursive: true });
+  const tmpNative = `${NATIVE_BUNDLED_BRUSH_PATH}.${process.pid}.tmp`;
+  fs.copyFileSync(destAbs, tmpNative);
+  fs.renameSync(tmpNative, NATIVE_BUNDLED_BRUSH_PATH);
+  console.log(
+    `[build-brush-wasm] staged bundled brush.wasm (${sizeMb} MB) -> ${path.relative(repoRoot, NATIVE_BUNDLED_BRUSH_PATH)}`
+  );
+}

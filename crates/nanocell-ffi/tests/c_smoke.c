@@ -219,6 +219,7 @@ static void smoke_cli_cb(
 int main(int argc, char** argv) {
     const char* wasm_dir = (argc >= 2 && argv[1][0] != '\0') ? argv[1] : NULL;
     const char* aot_cache_dir = (argc >= 3 && argv[2][0] != '\0') ? argv[2] : NULL;
+    const char* brush_wasm_path = (argc >= 4 && argv[3][0] != '\0') ? argv[3] : NULL;
 
     uint32_t abi = nanocell_ffi_abi_version();
     if (abi != NANOCELL_FFI_ABI_VERSION || abi != 4u) {
@@ -266,6 +267,15 @@ int main(int argc, char** argv) {
         }
         off = append_literal(rt_cfg, sizeof(rt_cfg), off, "\"aotCacheDir\":\"");
         off = append_json_escaped(rt_cfg, sizeof(rt_cfg), off, aot_cache_dir);
+        off = append_literal(rt_cfg, sizeof(rt_cfg), off, "\"");
+        has_field = true;
+    }
+    if (brush_wasm_path != NULL) {
+        if (has_field) {
+            off = append_literal(rt_cfg, sizeof(rt_cfg), off, ",");
+        }
+        off = append_literal(rt_cfg, sizeof(rt_cfg), off, "\"brushWasmPath\":\"");
+        off = append_json_escaped(rt_cfg, sizeof(rt_cfg), off, brush_wasm_path);
         off = append_literal(rt_cfg, sizeof(rt_cfg), off, "\"");
     }
     off = append_literal(rt_cfg, sizeof(rt_cfg), off, "}");

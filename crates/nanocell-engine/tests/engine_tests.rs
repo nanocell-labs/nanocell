@@ -1902,3 +1902,47 @@ printf '<h1>Title</h1><p>Hello <b>World</b></p>' | html2md
         assert!(res.stdout.contains("**World**"), "stdout={}", res.stdout);
     }
 }
+
+#[tokio::test]
+async fn brush_wasm_path_works_independently_of_wasm_dir() {
+    let dir = wasm_dir();
+    let src_brush = dir.join("brush.wasm");
+    let src_coreutils = dir.join("coreutils.wasm");
+    if !src_brush.exists() || !src_coreutils.exists() {
+        return;
+    }
+
+    // Create a toolbox directory containing ONLY CLI components (no brush.wasm)
+    // and place brush.wasm in a completely separate directory, mirroring the
+    // `@nanocell/toolbox` + bundled `@nanocell/native/wasm/brush.wasm` layout.
+    let tmp = tempfile::tempdir().unwrap();
+    let tools_only_dir = tmp.path().join("toolbox-only");
+    let separate_brush_dir = tmp.path().join("native-wasm");
+    std::fs::create_dir_all(&tools_only_dir).unwrap();
+    std::fs::create_dir_all(&separate_brush_dir).unwrap();
+
+    std::fs::copy(&src_coreutils, tools_only_dir.join("coreutils.wasm")).unwrap();
+    let separate_brush = separate_brush_dir.join("brush.wasm");
+    std::fs::copy(&src_brush, &separate_brush).unwrap();
+
+    let engine = NanocellEngine::new(EngineOptions {
+        wasm_dir: Some(tools_only_dir),
+        brush_wasm_path: Some(separate_brush.clone()),
+        aot_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(engine.brush_wasm_path().as_deref(), Some(separate_brush.as_path()));
+
+    let vfs: SharedVfs = nanocell_engine::new_shared_vfs(Box::new(nanocell_vfs::MemoryVfs::new()));
+    let res = engine
+        .exec_bash(
+            Arc::clone(&vfs),
+            "printf 'split-brush-ok\\n' | tr a-z A-Z",
+            ExecOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+    assert_eq!(res.stdout, "SPLIT-BRUSH-OK\n");
+}

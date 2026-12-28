@@ -154,7 +154,7 @@ jobs:
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-        run: node scripts/build-ffi.mjs --target "$TARGET_TRIPLE" --version "$RELEASE_VERSION" --glibc-baseline 2.28 --stage-only --archive
+        run: node scripts/build-ffi.mjs --target "$TARGET_TRIPLE" --version "$RELEASE_VERSION" --glibc-baseline 2.28 --require-brush-wasm --stage-only --archive
 
       - name: Verify glibc <= 2.28 symbol baseline
         env:
@@ -276,7 +276,7 @@ jobs:
           TARGET_TRIPLE: ${{ matrix.target }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          node -e "const { execFileSync } = require('node:child_process'); execFileSync('node', ['scripts/build-ffi.mjs', '--target', process.env.TARGET_TRIPLE, '--version', process.env.RELEASE_VERSION, '--stage-only', '--archive'], { stdio: 'inherit' });"
+          node -e "const { execFileSync } = require('node:child_process'); execFileSync('node', ['scripts/build-ffi.mjs', '--target', process.env.TARGET_TRIPLE, '--version', process.env.RELEASE_VERSION, '--require-brush-wasm', '--stage-only', '--archive'], { stdio: 'inherit' });"
 
       - name: Run C11 FFI smoke test
         run: node scripts/test-ffi-smoke.mjs --from-dist
@@ -353,11 +353,27 @@ jobs:
           merge-multiple: true
           path: dist/release-assets
 
-      - name: Stage standalone header, verify FFI release matrix & compute SHA256SUMS.txt
+      - name: Fetch prebuilt WASI 0.3 toolboxes & stage bundled brush.wasm
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TOOLBOX_TAG: ${{ inputs.toolbox_tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          if [[ -n "$INPUT_TOOLBOX_TAG" ]]; then
+            node scripts/fetch-toolbox.mjs --suite all --tag "$INPUT_TOOLBOX_TAG"
+          else
+            MINOR_TRACK=$(node -p "const m = /^(\d+\.\d+)/.exec(process.env.RELEASE_VERSION); if (!m) process.exit(1); m[1]")
+            node scripts/fetch-toolbox.mjs --suite all --track "$MINOR_TRACK" --fallback-previous
+          fi
+          test -s packages/native/wasm/brush.wasm
+
+      - name: Stage standalone header & brush.wasm, verify release matrix & compute SHA256SUMS.txt
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           cp crates/nanocell-ffi/include/nanocell_ffi.h dist/release-assets/nanocell_ffi.h
+          cp packages/native/wasm/brush.wasm dist/release-assets/brush.wasm
           node scripts/generate-checksums.mjs \
             --out dist/release-assets/SHA256SUMS.txt \
             --dir dist/release-assets
@@ -366,6 +382,7 @@ jobs:
             const ver = process.env.RELEASE_VERSION;
             const expected = [
               "SHA256SUMS.txt",
+              "brush.wasm",
               `nanocell-ffi-${ver}-darwin-arm64.tar.gz`,
               `nanocell-ffi-${ver}-linux-arm64-gnu.tar.gz`,
               `nanocell-ffi-${ver}-linux-x64-gnu.tar.gz`,
@@ -420,19 +437,18 @@ jobs:
             cat dist/release-notes.md
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Fetch prebuilt WASI 0.3 toolboxes for release smoke tests
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_TOOLBOX_TAG: ${{ inputs.toolbox_tag }}
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      - name: Verify @nanocell/native package bundles wasm/brush.wasm
         run: |
-          if [[ -n "$INPUT_TOOLBOX_TAG" ]]; then
-            node scripts/fetch-toolbox.mjs --suite all --tag "$INPUT_TOOLBOX_TAG"
-          else
-            MINOR_TRACK=$(node -p "const m = /^(\d+\.\d+)/.exec(process.env.RELEASE_VERSION); if (!m) process.exit(1); m[1]")
-            node scripts/fetch-toolbox.mjs --suite all --track "$MINOR_TRACK" --fallback-previous
-          fi
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const out = execFileSync("pnpm", ["--filter", "@nanocell/native", "pack", "--dry-run"], {
+              encoding: "utf8",
+            });
+            if (!out.includes("wasm/brush.wasm")) {
+              throw new Error(`@nanocell/native tarball is missing wasm/brush.wasm:\n${out}`);
+            }
+            console.log("[pack-check] OK: @nanocell/native tarball includes wasm/brush.wasm");
+          '
 
       - name: Run full workspace test suite against release linux-x64-gnu binary
         run: |

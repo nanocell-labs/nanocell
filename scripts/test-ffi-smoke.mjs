@@ -120,6 +120,7 @@ try {
   }
 
   let resolvedWasmDir = '';
+  let bundledBrushWasmPath = '';
   if (!skipToolbox) {
     if (toolboxArchive) {
       const extractedToolbox = extractArchive(
@@ -130,7 +131,13 @@ try {
     } else {
       resolvedWasmDir = wasmDir ?? path.join(repoRoot, 'dist/toolbox-wasm/base');
     }
-    if (!fs.existsSync(path.join(resolvedWasmDir, 'brush.wasm'))) {
+    const ffiBundledBrush = path.join(resolvedFfiDir, 'wasm/brush.wasm');
+    if (fs.existsSync(ffiBundledBrush)) {
+      bundledBrushWasmPath = ffiBundledBrush;
+    } else if (fromDist) {
+      throw new Error(`Missing bundled wasm/brush.wasm in FFI SDK bundle ${resolvedFfiDir}`);
+    }
+    if (!bundledBrushWasmPath && !fs.existsSync(path.join(resolvedWasmDir, 'brush.wasm'))) {
       throw new Error(`Missing brush.wasm in ${resolvedWasmDir}`);
     }
   }
@@ -194,7 +201,11 @@ try {
   }
 
   const aotCacheDir = path.join(workDir, 'aot-cache');
-  const runArgs = resolvedWasmDir ? [resolvedWasmDir, aotCacheDir] : [];
+  const runArgs = resolvedWasmDir
+    ? bundledBrushWasmPath
+      ? [resolvedWasmDir, aotCacheDir, bundledBrushWasmPath]
+      : [resolvedWasmDir, aotCacheDir]
+    : [];
   console.log(`[test-ffi-smoke] running ${path.basename(exePath)}`);
   runCommand(exePath, runArgs, { cwd: buildDir });
 } catch (err) {

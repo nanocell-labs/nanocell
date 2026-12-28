@@ -12,3 +12,4 @@ crates/nanocell-brush/target/
 .cache/
 .pnpm-store/
 wasi/
+packages/native/wasm/

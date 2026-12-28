@@ -2,10 +2,14 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  BUNDLED_BRUSH_WASM_PATH,
   HostAbortedError,
   NativeVfsAdapter,
+  NativeWasmEngine,
   VfsError,
+  WASM_DIR,
   createNanocell,
+  resolveBrushWasmPath,
   resolveToolboxWasmPath,
 } from '../src/index.js';
 
@@ -157,5 +161,39 @@ describe('@nanocell/native Zero-Copy N-API v3 Integration & Benchmarks', () => {
     );
     const maxAvgMs = process.env.CI ? 50 : 20;
     expect(nativeAvg).toBeLessThan(maxAvgMs);
+  });
+
+  it('resolves bundled @nanocell/native/wasm/brush.wasm independently of @nanocell/toolbox WASM_DIR', async () => {
+    expect(fs.existsSync(BUNDLED_BRUSH_WASM_PATH)).toBe(true);
+    const header = fs.readFileSync(BUNDLED_BRUSH_WASM_PATH).subarray(0, 8);
+    expect(header.subarray(0, 4).equals(Buffer.from([0x00, 0x61, 0x73, 0x6d]))).toBe(true);
+    expect(header.readUInt16LE(6)).toBe(1);
+
+    // `@nanocell/toolbox/wasm` omits `brush.wasm`; resolution must fall back to bundled copy.
+    expect(fs.existsSync(path.join(WASM_DIR, 'brush.wasm'))).toBe(false);
+    expect(resolveBrushWasmPath(WASM_DIR)).toBe(BUNDLED_BRUSH_WASM_PATH);
+
+    // Explicit `brushWasmPath` override takes precedence.
+    expect(resolveBrushWasmPath(WASM_DIR, '/custom/override/brush.wasm')).toBe(
+      path.resolve('/custom/override/brush.wasm')
+    );
+
+    // Instantiating NativeWasmEngine directly against `@nanocell/toolbox` WASM_DIR works
+    // without `NANOCELL_WASM_DIR` or `brush.wasm` inside `WASM_DIR`.
+    const engine = new NativeWasmEngine({
+      wasmDir: WASM_DIR,
+      aotCache: true,
+    });
+    using vfs = NativeVfsAdapter.memory();
+    vfs.mkdir('/work', { recursive: true });
+    vfs.writeFile('/work/data.json', '{"ok":true,"n":21}\n');
+
+    const res = await engine.execBash(
+      vfs,
+      `jq -r '.n * 2' /work/data.json | tr -d '\\n'; echo " bundled-ok"`,
+      { cwd: '/work' }
+    );
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toBe('42 bundled-ok\n');
   });
 });

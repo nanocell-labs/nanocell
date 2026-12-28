@@ -160,6 +160,7 @@ impl NanocellRuntime {
 
         let mut engine_opts = EngineOptions {
             wasm_dir: config.wasm_dir,
+            brush_wasm_path: config.brush_wasm_path,
             aot_cache: config.aot_cache,
             aot_cache_dir: effective_aot_cache_dir,
             default_memory_limit_bytes: default_mem,

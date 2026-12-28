@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **将 `brush.wasm` 直接随 Nanocell 包与 FFI SDK 打包分发（`@nanocell/native`、`nanocell-engine`、`nanocell-core`、`nanocell-napi`、`nanocell-ffi`、发布与 CI 工作流）**：
+  - 在 `EngineOptions`（`crates/nanocell-engine`）、`RuntimeConfig`（`crates/nanocell-core` 及 C-ABI v4 JSON）与 `JsEngineOptions`（`crates/nanocell-napi` / `@nanocell/native`）中新增独立的 `brush_wasm_path` / `brushWasmPath` 配置项，使 `brush.wasm` 在外部 `@nanocell/toolbox`（`nanocell-labs/wasi-toolbox`）仅包含 13 个 CLI 组件的情况下也能独立解析加载。
+  - 将 `wasm/brush.wasm` 直接打包至 `@nanocell/native`（`packages/native/package.json` 的 `"files"`，并导出 `BUNDLED_BRUSH_WASM_PATH` 与 `resolveBrushWasmPath()`）、各平台 `nanocell-ffi` SDK 归档包（`scripts/build-ffi.mjs`）以及带 SHA-256 校验和的独立 GitHub Release 产物（`release.yml`），同时继续在 `.gitignore` 中忽略编译产物以避免提交二进制 `.wasm` 到 Git。
+  - 更新 `scripts/fetch-toolbox.mjs`、`scripts/build-brush-wasm.mjs`、`scripts/test-napi-smoke.mjs`、`scripts/test-ffi-smoke.mjs`、`ci.yml` 与 `release.yml`，在测试和发布前自动暂存并校验 `@nanocell/native`（`pnpm pack --dry-run`）与 FFI 归档中的 `wasm/brush.wasm`。
+  - 同步更新 `packages/core/test/toolbox-loader.test.ts` 中 `@nanocell/toolbox-office@0.3.14` 的组件数量断言（10 个组件，`diagram` 已合并至 `render`）。
+
 ## [0.4.0] - 2026-12-27
 
 ### BREAKINGCHANGE:

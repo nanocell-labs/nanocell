@@ -37,6 +37,7 @@ const STREAM_BATCH_FLUSH_MS: u64 = 2;
 #[derive(Clone, Default)]
 pub struct JsEngineOptions {
     pub wasm_dir: Option<String>,
+    pub brush_wasm_path: Option<String>,
     pub aot_cache: Option<bool>,
     pub aot_cache_dir: Option<String>,
     pub epoch_tick_ms: Option<u32>,
@@ -426,6 +427,12 @@ impl NativeEngine {
             .clamp(64 * 1024, total_mem);
         let executor = CoreExecutor::new(EngineOptions {
             wasm_dir: o.wasm_dir.map(PathBuf::from),
+            brush_wasm_path: o
+                .brush_wasm_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
             aot_cache: o.aot_cache.unwrap_or(true),
             aot_cache_dir: o
                 .aot_cache_dir

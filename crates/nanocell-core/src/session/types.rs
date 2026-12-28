@@ -168,8 +168,12 @@ pub struct RuntimeConfig {
     /// shared across L1 AOT cache and L2 OS Sandbox caches/disks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<NanocellStorageConfig>,
-    /// Directory containing `brush.wasm` and WASI 0.3 toolbox `.wasm` files.
+    /// Directory containing WASI 0.3 toolbox `.wasm` files (and optionally `brush.wasm`).
     pub wasm_dir: Option<PathBuf>,
+    /// Optional explicit path to `brush.wasm` (takes precedence over `<wasmDir>/brush.wasm`
+    /// when set, allowing `brush.wasm` to be packaged separately from `@nanocell/toolbox`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brush_wasm_path: Option<PathBuf>,
     /// Enable on-disk Cranelift AOT `.cwasm` cache. Default: `true`.
     #[serde(default = "default_true")]
     pub aot_cache: bool,
@@ -206,6 +210,7 @@ impl Default for RuntimeConfig {
         Self {
             storage: None,
             wasm_dir: None,
+            brush_wasm_path: None,
             aot_cache: true,
             aot_cache_dir: None,
             epoch_tick_ms: None,

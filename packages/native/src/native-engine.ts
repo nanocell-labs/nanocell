@@ -1,3 +1,6 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { WASM_DIR } from '@nanocell/toolbox';
 import { VfsError } from '@nanocell/vfs';
 import {
@@ -38,6 +41,53 @@ import {
 import type { NativeVfsAdapter } from './native-vfs.js';
 
 const textDecoder = new TextDecoder();
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+/** Absolute path to the WASI 0.3 `brush.wasm` shell component bundled with `@nanocell/native`. */
+export const BUNDLED_BRUSH_WASM_PATH = path.resolve(__dirname, '../wasm/brush.wasm');
+
+const MONOREPO_FALLBACK_BRUSH_WASM_PATH = path.resolve(
+  __dirname,
+  '../../../dist/toolbox-wasm/base/brush.wasm'
+);
+
+/**
+ * Resolve the effective path to `brush.wasm` for `NativeWasmEngine`.
+ *
+ * Resolution order:
+ *   1. Explicit `explicitBrushPath` argument (when non-empty).
+ *   2. `process.env.NANOCELL_BRUSH_WASM_PATH` (when non-empty).
+ *   3. `<wasmDir>/brush.wasm` when present (preserves overrides via `wasmDir` / `NANOCELL_WASM_DIR`).
+ *   4. Bundled `@nanocell/native/wasm/brush.wasm` (`BUNDLED_BRUSH_WASM_PATH`).
+ *   5. Monorepo dev fallback `dist/toolbox-wasm/base/brush.wasm` (if present).
+ */
+export function resolveBrushWasmPath(
+  wasmDir?: string,
+  explicitBrushPath?: string
+): string | undefined {
+  const direct = explicitBrushPath?.trim();
+  if (direct) {
+    return path.resolve(direct);
+  }
+  const envBrush = process.env.NANOCELL_BRUSH_WASM_PATH?.trim();
+  if (envBrush) {
+    return path.resolve(envBrush);
+  }
+  const trimmedWasmDir = wasmDir?.trim();
+  if (trimmedWasmDir) {
+    const inWasmDir = path.join(trimmedWasmDir, 'brush.wasm');
+    if (fs.existsSync(inWasmDir)) {
+      return inWasmDir;
+    }
+  }
+  if (fs.existsSync(BUNDLED_BRUSH_WASM_PATH)) {
+    return BUNDLED_BRUSH_WASM_PATH;
+  }
+  if (fs.existsSync(MONOREPO_FALLBACK_BRUSH_WASM_PATH)) {
+    return MONOREPO_FALLBACK_BRUSH_WASM_PATH;
+  }
+  return undefined;
+}
 
 export interface NativeBashExecOptions {
   /** Positional parameters (`$1`, `$2`, `$@`, `$#`) for the script. */
@@ -288,8 +338,11 @@ export class NativeWasmEngine {
   constructor(opts: JsEngineOptions = {}) {
     const binding = loadNativeBinding();
     const cleanAotCacheDir = opts.aotCacheDir?.trim() || undefined;
+    const resolvedWasmDir = opts.wasmDir ?? (process.env.NANOCELL_WASM_DIR?.trim() || WASM_DIR);
+    const resolvedBrushWasmPath = resolveBrushWasmPath(resolvedWasmDir, opts.brushWasmPath);
     this.native = new binding.NativeEngine({
-      wasmDir: opts.wasmDir ?? (process.env.NANOCELL_WASM_DIR?.trim() || WASM_DIR),
+      wasmDir: resolvedWasmDir,
+      brushWasmPath: resolvedBrushWasmPath,
       aotCache: opts.aotCache ?? true,
       aotCacheDir: cleanAotCacheDir,
       epochTickMs: opts.epochTickMs ?? 10,
