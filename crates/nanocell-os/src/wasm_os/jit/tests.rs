@@ -42,9 +42,10 @@ fn shared_budget_enforces_live_slot_and_instance_limits() {
     assert_ne!(first.caps(true, false, true) & CAP_RO_ZERO_SMC, 0);
     assert_eq!(first.caps(true, false, false) & CAP_HW_MMU, 0);
     assert_eq!(first.caps(true, false, false) & CAP_HW_MMU_EXACT, 0);
-    assert_eq!(first.caps(true, false, false) & CAP_RO_ZERO_SMC, 0);
+    assert_ne!(first.caps(true, false, false) & CAP_RO_ZERO_SMC, 0);
     assert_eq!(first.caps(true, true, true) & CAP_HW_MMU, 0);
     assert_eq!(first.caps(true, true, true) & CAP_HW_MMU_EXACT, 0);
+    assert_ne!(first.caps(true, true, true) & CAP_RO_ZERO_SMC, 0);
     assert_eq!(first.caps(true, false, true) & CAP_NO_BUDGET, 0);
     assert_eq!(first.caps(true, false, true) & CAP_FAST_FP, 0);
     budget.lock().unwrap().live_slots = MAX_LIVE_JIT_SLOTS;
@@ -1240,7 +1241,7 @@ fn probed_caps_enable_wasmtime52_features_and_v2_function_limit() {
     assert_eq!(caps & CAP_FAST_FP, 0);
     assert_eq!(shared.caps(true, false, false) & CAP_HW_MMU, 0);
     assert_eq!(shared.caps(true, false, false) & CAP_HW_MMU_EXACT, 0);
-    assert_eq!(shared.caps(true, false, false) & CAP_RO_ZERO_SMC, 0);
+    assert_ne!(shared.caps(true, false, false) & CAP_RO_ZERO_SMC, 0);
     #[cfg(target_arch = "aarch64")]
     {
         assert_ne!(caps & CAP_FMA, 0);
@@ -3983,8 +3984,12 @@ fn tier3_disk_cwasm_self_healing_bounded_lru_and_super_jit_caps_parity() {
             0,
             "super_jit_caps(true) must include CAP_RO_ZERO_SMC (1 << 18)"
         );
+        assert_ne!(
+            super_jit_caps(false) & (CAP_RO_ZERO_SMC as u32),
+            0,
+            "super_jit_caps(false) must include CAP_RO_ZERO_SMC (1 << 18) independent of CAP_HW_MMU"
+        );
     }
-    assert_eq!(super_jit_caps(false) & (CAP_RO_ZERO_SMC as u32), 0);
 
     // 2. Self-healing corruption recovery on BOTH `try_load_file_backed_cwasm` AND
     //    `persist_and_load_file_backed_cwasm`.
