@@ -804,18 +804,18 @@ pub(super) fn try_load_file_backed_cwasm(
     let candidates = [Some(wasm_hash), canonical_hash.filter(|ch| *ch != wasm_hash)];
     for cand in candidates.into_iter().flatten() {
         let path = cwasm_file_path_for(&root, &tag, cand);
-        // Verify private regular non-symlink ownership before `Module::deserialize_file`.
-        if open_private_read_file(&path).is_err() {
+        // Verify private regular non-symlink ownership and pass the opened `File` directly into
+        // `Module::deserialize_open_file` to avoid double open/fstat syscalls and TOCTOU races.
+        let Ok(file) = open_private_read_file(&path) else {
             continue;
-        }
-        // SAFETY: `path` was verified as a private `0600` owner-matched regular file inside our
+        };
+        // SAFETY: `file` was verified as a private `0600` owner-matched regular file inside our
         // engine-compatibility-tagged cache directory; Wasmtime validates its precompiled header
         // before mapping read-only file-backed executable pages.
-        if let Ok(module) = unsafe { Module::deserialize_file(engine, &path) }
+        if let Ok(module) = unsafe { Module::deserialize_open_file(engine, file) }
             && let Ok(import_layout) = inspect_jit_import_layout(&module)
         {
-            let image = module.image_range();
-            let native_bytes = (image.end as usize).saturating_sub(image.start as usize);
+            let native_bytes = accounted_module_native_bytes(&module, true);
             let used_canonical = cand != wasm_hash;
             FILE_BACKED_CWASM_HITS.fetch_add(1, Ordering::Relaxed);
             GLOBAL_DUAL_SPEED_TELEMETRY
@@ -840,8 +840,8 @@ pub(super) fn try_load_file_backed_cwasm(
 }
 
 /// Persist `precompiled` atomically to a `.cwasm` file when a disk cache directory is configured
-/// and reload via [`Module::deserialize_file`] so executable pages stay OS-reclaimable file cache
-/// instead of pinned anonymous RAM.
+/// and reload via [`Module::deserialize_open_file`] so executable pages stay OS-reclaimable file
+/// cache instead of pinned anonymous RAM.
 ///
 /// Self-heals if an existing corrupt file was skipped by the fast-path existence check, and
 /// periodically enforces the bounded LRU disk budget on `<cache_root>/jit-cwasm-<tag>/`.
@@ -856,22 +856,43 @@ pub(super) fn persist_and_load_file_backed_cwasm(
     };
     let tag = engine_compat_tag(engine);
     let path = cwasm_file_path_for(&root, &tag, cache_key);
-    let existed = open_private_read_file(&path).is_ok();
-    write_private_cwasm_atomic(&path, precompiled).ok()?;
+    let existing_file = open_private_read_file(&path).ok();
+    let existed = existing_file.is_some();
 
-    // SAFETY: `path` was verified or just atomically created with `0600` permissions from
-    // `precompiled` produced in-process by `engine.precompile_module`.
-    let module = match unsafe { Module::deserialize_file(engine, &path) } {
-        Ok(m) => m,
-        Err(_) => {
-            // Self-heal: remove corrupt pre-existing file and force atomic rewrite.
-            let _ = fs::remove_file(&path);
-            write_atomic_immutable_private(&path, precompiled, false).ok()?;
-            GLOBAL_DUAL_SPEED_TELEMETRY
-                .tier3_corrupt_healed
-                .fetch_add(1, Ordering::Relaxed);
-            // SAFETY: Just atomically rewritten with valid in-process `precompiled` bytes.
-            unsafe { Module::deserialize_file(engine, &path) }.ok()?
+    let module = if let Some(file) = existing_file {
+        // SAFETY: `file` was verified as a private `0600` regular file inside our compat-tagged
+        // cache directory; self-heal below if deserialization fails.
+        match unsafe { Module::deserialize_open_file(engine, file) } {
+            Ok(m) => m,
+            Err(_) => {
+                // Self-heal: remove corrupt pre-existing file and force atomic rewrite.
+                let _ = fs::remove_file(&path);
+                write_atomic_immutable_private(&path, precompiled, false).ok()?;
+                GLOBAL_DUAL_SPEED_TELEMETRY
+                    .tier3_corrupt_healed
+                    .fetch_add(1, Ordering::Relaxed);
+                let fresh = open_private_read_file(&path).ok()?;
+                // SAFETY: Just atomically rewritten with valid in-process `precompiled` bytes.
+                unsafe { Module::deserialize_open_file(engine, fresh) }.ok()?
+            }
+        }
+    } else {
+        write_private_cwasm_atomic(&path, precompiled).ok()?;
+        let fresh = open_private_read_file(&path).ok()?;
+        // SAFETY: `path` was just atomically created with `0600` permissions from `precompiled`
+        // produced in-process by `engine.precompile_module`.
+        match unsafe { Module::deserialize_open_file(engine, fresh) } {
+            Ok(m) => m,
+            Err(_) => {
+                let _ = fs::remove_file(&path);
+                write_atomic_immutable_private(&path, precompiled, false).ok()?;
+                GLOBAL_DUAL_SPEED_TELEMETRY
+                    .tier3_corrupt_healed
+                    .fetch_add(1, Ordering::Relaxed);
+                let healed = open_private_read_file(&path).ok()?;
+                // SAFETY: Just atomically rewritten with valid in-process `precompiled` bytes.
+                unsafe { Module::deserialize_open_file(engine, healed) }.ok()?
+            }
         }
     };
 

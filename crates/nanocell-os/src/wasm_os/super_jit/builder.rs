@@ -15,6 +15,11 @@ pub struct SuperJitBuilderConfig {
     pub max_blocks: usize,
     /// Brief coalescing delay after reaching `min_blocks` so bursts merge into 1 `.super.cwasm`.
     pub coalesce_window: Duration,
+    /// Maximum total time the sliding coalescing debounce may extend before starting a build.
+    pub max_coalesce_wait: Duration,
+    /// Minimum cooldown between consecutive automatic background `.super.cwasm` builds
+    /// (bypassed by explicit `flush_and_wait` / `trigger_build`).
+    pub min_rebuild_interval: Duration,
     /// Linking options forwarded to [`link_super_module`].
     pub link_options: SuperLinkOptions,
     /// Maximum persisted packs kept on disk for `(compat_tag, caps)`.
@@ -37,6 +42,8 @@ impl std::fmt::Debug for SuperJitBuilderConfig {
             .field("min_blocks", &self.min_blocks)
             .field("max_blocks", &self.max_blocks)
             .field("coalesce_window", &self.coalesce_window)
+            .field("max_coalesce_wait", &self.max_coalesce_wait)
+            .field("min_rebuild_interval", &self.min_rebuild_interval)
             .field("link_options", &self.link_options)
             .field("max_packs_on_disk", &self.max_packs_on_disk)
             .field("verify_sha256_on_load", &self.verify_sha256_on_load)
@@ -83,6 +90,8 @@ impl SuperJitBuilderConfig {
             min_blocks: DEFAULT_MIN_COALESCE_BLOCKS,
             max_blocks,
             coalesce_window: Duration::from_millis(DEFAULT_COALESCE_WINDOW_MS),
+            max_coalesce_wait: Duration::from_millis(DEFAULT_MAX_COALESCE_WAIT_MS),
+            min_rebuild_interval: Duration::from_millis(DEFAULT_MIN_REBUILD_INTERVAL_MS),
             link_options: SuperLinkOptions::default(),
             max_packs_on_disk,
             verify_sha256_on_load: false,
@@ -159,11 +168,66 @@ pub(super) struct BuilderSharedState {
     pub(super) flush_requested: bool,
     pub(super) building: bool,
     pub(super) shutdown: bool,
+    pub(super) last_record_at: Option<Instant>,
+    pub(super) last_build_finished: Option<Instant>,
     pub(super) latest_pack: Option<Arc<SuperJitPack>>,
     pub(super) stats: SuperJitBuilderStats,
 }
 
 impl BuilderSharedState {
+    #[inline]
+    pub(super) fn any_cached_pack_contains(
+        &self,
+        wasm_hash: &[u8; 32],
+        canonical_hash: Option<&[u8; 32]>,
+    ) -> bool {
+        if self
+            .latest_pack
+            .as_ref()
+            .is_some_and(|p| p.contains_any_hash(wasm_hash, canonical_hash))
+        {
+            return true;
+        }
+        self.pack_lru
+            .iter()
+            .any(|e| e.pack.contains_any_hash(wasm_hash, canonical_hash))
+    }
+
+    #[inline]
+    pub(super) fn effective_min_new_blocks(&self, min_blocks: usize, max_blocks: usize) -> usize {
+        if self.latest_pack.is_none() {
+            return min_blocks;
+        }
+        let largest_pack_members = self
+            .pack_lru
+            .iter()
+            .map(|e| e.pack.member_count())
+            .max()
+            .unwrap_or(0);
+        // Once a SuperJitPack is already active (either warm-loaded or previously built),
+        // require proportional working-set growth (`>= 25%` of the largest active pack, at
+        // least `min_blocks`) before triggering another full monolithic `.super.cwasm` rebuild.
+        min_blocks.max(largest_pack_members / 4).min(max_blocks)
+    }
+
+    #[inline]
+    pub(super) fn should_trigger_build(&self, min_blocks: usize, max_blocks: usize) -> bool {
+        if self.shutdown {
+            return true;
+        }
+        if self.flush_requested && (self.pending_new_blocks > 0 || self.fn_remerge_pending) {
+            return true;
+        }
+        if self.fn_remerge_pending {
+            return true;
+        }
+        let online_count = self.accumulated.len().saturating_sub(self.aot_seeded_count);
+        if self.pending_new_blocks > 0 && online_count >= max_blocks {
+            return true;
+        }
+        self.pending_new_blocks >= self.effective_min_new_blocks(min_blocks, max_blocks)
+    }
+
     #[inline]
     pub(super) fn next_lru_seq(&mut self) -> u64 {
         self.lru_clock = self.lru_clock.wrapping_add(1);
@@ -389,6 +453,8 @@ impl SuperJitBuilder {
             flush_requested: false,
             building: false,
             shutdown: false,
+            last_record_at: None,
+            last_build_finished: None,
             latest_pack: None,
             stats: SuperJitBuilderStats::default(),
         };
@@ -400,7 +466,14 @@ impl SuperJitBuilder {
             initial_stats.last_pack_cwasm_bytes = pack.manifest.cwasm_bytes;
             state.stats = initial_stats;
             state.insert_pack(pack);
-            if state.latest_pack.is_some() { 1 } else { 0 }
+            if state.latest_pack.is_some() {
+                // Start rebuild cooldown when a warm pack is already serving this workload so
+                // short warm commands do not immediately launch a mid-command monolithic rebuild.
+                state.last_build_finished = Some(Instant::now());
+                1
+            } else {
+                0
+            }
         } else {
             state.stats = initial_stats;
             0
@@ -492,6 +565,42 @@ impl SuperJitBuilder {
         pack
     }
 
+    /// Find the best resident [`SuperJitPack`] (checking `latest_pack` first, then any other
+    /// live packs in `pack_lru` such as a warm-loaded pack from disk) containing `wasm_hash`
+    /// or `canonical_hash`, refreshing its LRU recency.
+    pub fn find_pack_for_hash(
+        &self,
+        wasm_hash: &[u8; 32],
+        canonical_hash: Option<&[u8; 32]>,
+    ) -> Option<Arc<SuperJitPack>> {
+        let mut st = lock_or_recover(&self.shared.0);
+        if let Some(ref latest) = st.latest_pack
+            && latest.contains_any_hash(wasm_hash, canonical_hash)
+        {
+            let pack = Arc::clone(latest);
+            let seq = st.next_lru_seq();
+            if let Some(entry) = st
+                .pack_lru
+                .iter_mut()
+                .find(|entry| entry.pack.pack_key == pack.pack_key)
+            {
+                entry.last_used_seq = seq;
+            }
+            return Some(pack);
+        }
+        let best_idx = st
+            .pack_lru
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.pack.contains_any_hash(wasm_hash, canonical_hash))
+            .max_by_key(|(_, entry)| (entry.pack.member_count(), entry.last_used_seq))
+            .map(|(idx, _)| idx)?;
+        let seq = st.next_lru_seq();
+        let entry = st.pack_lru.get_mut(best_idx)?;
+        entry.last_used_seq = seq;
+        Some(Arc::clone(&entry.pack))
+    }
+
     /// Record a Tier-1 relocatable JIT block or `"kwemu.fn"` fragment without blocking the
     /// calling vCPU.
     ///
@@ -572,21 +681,16 @@ impl SuperJitBuilder {
             }
         }
 
-        // Only count as pending if not already covered by the active pack (raw or canonical hash).
-        let already_in_pack = st
-            .latest_pack
-            .as_ref()
-            .is_some_and(|p| p.contains_any_hash(&wasm_hash, canonical_hash.as_ref()));
+        // Only count as pending if not already covered by any resident pack (latest or warm LRU).
+        let already_in_pack = st.any_cached_pack_contains(&wasm_hash, canonical_hash.as_ref());
         if !already_in_pack {
             st.pending_new_blocks += 1;
             st.stats.pending_blocks = st.pending_new_blocks;
+            st.last_record_at = Some(Instant::now());
             if trigger_fn_remerge {
                 st.fn_remerge_pending = true;
             }
-            if st.pending_new_blocks >= self.min_blocks
-                || st.fn_remerge_pending
-                || online_count + 1 >= self.max_blocks
-            {
+            if st.should_trigger_build(self.min_blocks, self.max_blocks) {
                 self.shared.1.notify_all();
             }
         }
@@ -644,14 +748,12 @@ impl SuperJitBuilder {
         st.stats.aot_seeded_modules += 1;
         let _ = st.enforce_budget();
 
-        let already_in_pack = st
-            .latest_pack
-            .as_ref()
-            .is_some_and(|p| p.contains_hash(&wasm_hash));
+        let already_in_pack = st.any_cached_pack_contains(&wasm_hash, None);
         if !already_in_pack {
             st.pending_new_blocks += 1;
             st.stats.pending_blocks = st.pending_new_blocks;
-            if st.pending_new_blocks >= self.min_blocks {
+            st.last_record_at = Some(Instant::now());
+            if st.should_trigger_build(self.min_blocks, self.max_blocks) {
                 self.shared.1.notify_all();
             }
         }
@@ -752,40 +854,74 @@ pub(super) fn run_super_jit_worker(
 ) {
     let compat_tag = super_engine_compat_tag(&engine);
     loop {
-        // 1. Wait until shutdown, flush_requested, continuous fn re-merge, or `pending_new_blocks >= min_blocks`.
+        // 1. Wait until shutdown, flush_requested, continuous fn re-merge, or proportional
+        //    new-block threshold is reached.
         let snapshot: Vec<InputModule> = {
             let mut st = lock_or_recover(&shared.0);
-            while !st.shutdown
-                && !(st.flush_requested && (st.pending_new_blocks > 0 || st.fn_remerge_pending))
-                && !st.fn_remerge_pending
-                && st.pending_new_blocks < min_blocks
-            {
+            while !st.should_trigger_build(min_blocks, max_blocks) {
                 st = condvar_wait(&shared.1, st);
             }
             if st.shutdown {
                 break;
             }
 
-            // 2. Coalescing grace window so rapid bursts (e.g. awk loop compiling 139 blocks or
-            //    multiple sibling fragments arriving together) merge into a single Super-Module.
+            // 2a. Cooldown throttling between automatic background rebuilds so an active burst
+            //     does not trigger consecutive monolithic `.super.cwasm` rebuilds + swaps.
+            //     Explicit `flush_and_wait` / `trigger_build` bypasses this immediately.
+            if !st.flush_requested && !config.min_rebuild_interval.is_zero() {
+                while !st.shutdown && !st.flush_requested {
+                    let Some(last_done) = st.last_build_finished else {
+                        break;
+                    };
+                    let elapsed = last_done.elapsed();
+                    if elapsed >= config.min_rebuild_interval {
+                        break;
+                    }
+                    let rem = config.min_rebuild_interval - elapsed;
+                    let (guard, timed_out) = condvar_wait_timeout(&shared.1, st, rem);
+                    st = guard;
+                    if timed_out {
+                        break;
+                    }
+                }
+                if st.shutdown {
+                    break;
+                }
+            }
+
+            // 2b. Sliding debounce coalescing window so rapid bursts (e.g. awk loop compiling
+            //     139 blocks or multiple sibling fragments arriving together) merge into ONE
+            //     Super-Module, bounded by `max_coalesce_wait` so continuous streams still build.
             let online_count = st.accumulated.len().saturating_sub(st.aot_seeded_count);
             if !st.flush_requested
                 && !config.coalesce_window.is_zero()
                 && online_count < max_blocks
             {
-                let deadline = Instant::now() + config.coalesce_window;
+                let window_start = Instant::now();
+                let hard_cap = config.max_coalesce_wait.max(config.coalesce_window);
+                let hard_deadline = window_start + hard_cap;
                 while !st.shutdown
                     && !st.flush_requested
                     && st.accumulated.len().saturating_sub(st.aot_seeded_count) < max_blocks
                 {
                     let now = Instant::now();
-                    if now >= deadline {
+                    let quiet_anchor = st.last_record_at.unwrap_or(window_start).max(window_start);
+                    let quiet_deadline = (quiet_anchor + config.coalesce_window).min(hard_deadline);
+                    if now >= quiet_deadline {
                         break;
                     }
-                    let (guard, timed_out) = condvar_wait_timeout(&shared.1, st, deadline - now);
+                    let (guard, timed_out) =
+                        condvar_wait_timeout(&shared.1, st, quiet_deadline - now);
                     st = guard;
                     if timed_out {
-                        break;
+                        let now_after = Instant::now();
+                        let anchor_after =
+                            st.last_record_at.unwrap_or(window_start).max(window_start);
+                        if now_after
+                            >= (anchor_after + config.coalesce_window).min(hard_deadline)
+                        {
+                            break;
+                        }
                     }
                 }
                 if st.shutdown {
@@ -867,6 +1003,7 @@ pub(super) fn run_super_jit_worker(
 
         {
             let mut st = lock_or_recover(&shared.0);
+            st.last_build_finished = Some(Instant::now());
             st.building = false;
             shared.1.notify_all();
         }
