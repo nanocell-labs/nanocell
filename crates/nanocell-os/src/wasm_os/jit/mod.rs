@@ -69,9 +69,10 @@ const CAP_HW_MMU: i32 = 1 << 15; // 32768
 const CAP_NO_BUDGET: i32 = 1 << 16; // 65536
 /// Relaxed IEEE-754 fast-FP mode (opt-in via `NANOCELL_OS_FAST_FP=1`; default stays ARMv8 bit-exact).
 const CAP_FAST_FP: i32 = 1 << 17; // 131072
-/// Immutable RO `.text` zero-SMC sealing & 2-level RO leaf/mid callee inlining (default ON with
-/// `CAP_HW_MMU` now that `kwemu v0.1.1+` preserves single-page RO-sealed slots across Linux
-/// `switch_mm` and large `flushRange`; opt-out via `NANOCELL_OS_RO_ZERO_SMC=0`).
+/// Immutable RO `.text` zero-SMC sealing & 2-level RO leaf/mid callee inlining (default ON
+/// independent of `CAP_HW_MMU`, since `kwemu` tracks RO `.text` via guest PTE `pte_x && !pte_w`
+/// and software PFN bitmaps and preserves single-page RO-sealed slots across Linux `switch_mm`
+/// and large `flushRange`; opt-out via `NANOCELL_OS_RO_ZERO_SMC=0`).
 const CAP_RO_ZERO_SMC: i32 = 1 << 18; // 262144
 /// Exact hardware-MMU mode with wider dominator spans & R+W hoist merging (default ON with `CAP_HW_MMU`).
 const CAP_HW_MMU_EXACT: i32 = 1 << 19; // 524288
@@ -453,12 +454,12 @@ pub(super) fn compute_jit_caps(memory64: bool, has_hw_mmu: bool) -> i32 {
         | probed_shared_engine_caps();
     if !memory64 && has_hw_mmu {
         caps |= CAP_HW_MMU;
-        if ro_zero_smc_enabled() {
-            caps |= CAP_RO_ZERO_SMC;
-        }
         if hw_mmu_exact_enabled() {
             caps |= CAP_HW_MMU_EXACT;
         }
+    }
+    if ro_zero_smc_enabled() {
+        caps |= CAP_RO_ZERO_SMC;
     }
     if no_budget_enabled() {
         caps |= CAP_NO_BUDGET;
