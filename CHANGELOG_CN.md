@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-28
+
+### Changed
+
+- **升级默认 `@nanocell/unkernel` 内核至 `0.3.0-261228-487e74e`（`kwemu v0.3.2` + 纯 `-O2` 无 PGO 降级，`crates/nanocell-os`）**：
+  - 将默认绑定的 4 个 `@nanocell/unkernel` 内核产物（`unkernel-headless.wasm`、`unkernel-headless-cont.wasm`、`unkernel-micro.wasm`、`unkernel.wasm`）升级至 `0.3.0-261228-487e74e`，搭载 `kwemu v0.3.2`（模块化 `opexec` 调度、位精确 `FPSR.IXC == 0` 硬件 FMA 快路径、JIT 冗余清零清理）并切换为纯 Binaryen `-O2`（无 `-O3`/无 PGO 重排），提升 Guest JSON 解析（+20.8%）、JIT 编译延迟（-23.9%）与 9P/VFS `tar`/`ENOENT` 吞吐。
+
 ### Fixed
 
 - **Wasm-Linux OS Sandbox `SuperJitPack` 换代切换、构建节流与 16 KiB 宿主页 `DiskHit` 预算记账修复（`crates/nanocell-os`，修复 [#91](https://github.com/nanocell-labs/nanocell/issues/91)）**：

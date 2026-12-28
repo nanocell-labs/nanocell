@@ -6,6 +6,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-28
+
+### Changed
+
+- **Bump `@nanocell/unkernel` to `0.3.0-261228-487e74e` (`kwemu v0.3.2` + `-O2` kernel lowering without PGO, `crates/nanocell-os`)**:
+  - Updated pinned `@nanocell/unkernel` artifacts (`unkernel-headless.wasm`, `unkernel-headless-cont.wasm`, `unkernel-micro.wasm`, `unkernel.wasm`) to `0.3.0-261228-487e74e` built with `kwemu v0.3.2` (modular `opexec` interpreter dispatch, bit-exact `FPSR.IXC == 0` hardware FMA fast path, JIT zero-init memset cleanup) and plain Binaryen `-O2` lowering without PGO reordering, improving guest JSON parsing (+20.8%), JIT compile latency (-23.9%), and 9P/VFS `tar`/`ENOENT` throughput.
+
 ### Fixed
 
 - **Wasm-Linux OS Sandbox `SuperJitPack` generation swap, rebuild throttling & 16 KiB `DiskHit` accounting (`crates/nanocell-os`, fixes [#91](https://github.com/nanocell-labs/nanocell/issues/91))**:
