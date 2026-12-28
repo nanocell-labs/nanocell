@@ -7,10 +7,12 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    }
+    },
+    "./wasm/brush.wasm": "./wasm/brush.wasm"
   },
   "files": [
-    "dist"
+    "dist",
+    "wasm/brush.wasm"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",

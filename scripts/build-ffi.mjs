@@ -86,6 +86,8 @@ function collectFilesRecursive(baseDir, currentDir = baseDir) {
   return results;
 }
 
+const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
+
 const argv = process.argv.slice(2);
 let rustTarget = null;
 let explicitTargetFlag = false;
@@ -96,6 +98,9 @@ let versionOverride = null;
 let outDirArg = path.join(repoRoot, 'dist', 'ffi');
 let glibcVersion = null;
 let glibcBaselineLabel = null;
+let brushWasmArg = null;
+let includeBrushWasm = true;
+let requireBrushWasm = false;
 
 for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
@@ -110,6 +115,13 @@ for (let i = 0; i < argv.length; i++) {
     glibcVersion = argv[++i];
   } else if (arg === '--glibc-baseline' && i + 1 < argv.length) {
     glibcBaselineLabel = argv[++i];
+  } else if (arg === '--brush-wasm' && i + 1 < argv.length) {
+    brushWasmArg = path.resolve(repoRoot, argv[++i]);
+    requireBrushWasm = true;
+  } else if (arg === '--require-brush-wasm') {
+    requireBrushWasm = true;
+  } else if (arg === '--no-brush-wasm') {
+    includeBrushWasm = false;
   } else if (arg === '--debug') {
     isDebug = true;
   } else if (arg === '--stage-only') {
@@ -118,7 +130,7 @@ for (let i = 0; i < argv.length; i++) {
     shouldArchive = true;
   } else if (arg === '--help' || arg === '-h') {
     console.log(
-      'Usage: node scripts/build-ffi.mjs [--target <triple>] [--version <semver>] [--out-dir <dir>] [--glibc <ver>] [--glibc-baseline <ver>] [--debug] [--stage-only] [--archive]'
+      'Usage: node scripts/build-ffi.mjs [--target <triple>] [--version <semver>] [--out-dir <dir>] [--glibc <ver>] [--glibc-baseline <ver>] [--brush-wasm <path>] [--require-brush-wasm] [--no-brush-wasm] [--debug] [--stage-only] [--archive]'
     );
     process.exit(0);
   } else {
@@ -214,6 +226,37 @@ fs.writeFileSync(
   createPkgConfig({ version: releaseVersion, os: info.os }),
   'utf8'
 );
+
+if (includeBrushWasm) {
+  const brushCandidates = brushWasmArg
+    ? [brushWasmArg]
+    : [
+        path.join(repoRoot, 'packages/native/wasm/brush.wasm'),
+        path.join(repoRoot, 'dist/toolbox-wasm/base/brush.wasm'),
+      ];
+  const resolvedBrush = brushCandidates.find((p) => fs.existsSync(p));
+  if (resolvedBrush) {
+    const brushBytes = fs.readFileSync(resolvedBrush);
+    if (
+      brushBytes.byteLength < 8 ||
+      !brushBytes.subarray(0, 4).equals(WASM_MAGIC) ||
+      brushBytes.readUInt16LE(6) !== 1
+    ) {
+      throw new Error(`Invalid WASI 0.3 component binary in ${resolvedBrush}`);
+    }
+    const wasmDir = path.join(bundleDir, 'wasm');
+    fs.mkdirSync(wasmDir, { recursive: true });
+    fs.copyFileSync(resolvedBrush, path.join(wasmDir, 'brush.wasm'));
+  } else if (requireBrushWasm) {
+    throw new Error(
+      `Missing brush.wasm for FFI SDK bundle. Checked:\n${brushCandidates.map((p) => `  - ${p}`).join('\n')}\nRun 'pnpm toolbox:fetch' or 'pnpm build:brush:wasm' first.`
+    );
+  } else {
+    console.warn(
+      '[nanocell-ffi] warning: brush.wasm not found locally; run `pnpm toolbox:fetch` to bundle wasm/brush.wasm into the FFI SDK.'
+    );
+  }
+}
 
 const stagedFiles = collectFilesRecursive(bundleDir);
 const manifest = {

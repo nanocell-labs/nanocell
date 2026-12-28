@@ -12,10 +12,11 @@
  *     `toolbox-v0.3.1`, `toolbox-v0.3.2`, ...) without requiring a Nanocell bump.
  *
  * Suites:
- *   - `base`   -> `dist/toolbox-wasm/base/`   (16 WASI 0.3 CLI components + brush.wasm)
- *   - `office` -> `dist/toolbox-wasm/office/` (11 office/pdf/media components)
+ *   - `base`   -> `dist/toolbox-wasm/base/`   (13 WASI 0.3 CLI components + brush.wasm)
+ *   - `brush`  -> `dist/toolbox-wasm/base/brush.wasm` + `packages/native/wasm/brush.wasm`
+ *   - `office` -> `dist/toolbox-wasm/office/` (10 office/pdf/media components)
  *   - `typst`  -> `dist/toolbox-wasm/typst/`  (1 typst component)
- *   - `all`    -> all three suites (default)
+ *   - `all`    -> all three suites + bundled brush.wasm (default)
  *
  * Usage:
  *   node scripts/fetch-toolbox.mjs
@@ -41,6 +42,8 @@ const DEFAULT_REPO = process.env.NANOCELL_TOOLBOX_REPO || 'nanocell-labs/wasi-to
 const LEGACY_FALLBACK_REPO = 'nanocell-labs/nanocell';
 const DEFAULT_TRACK = resolveDefaultTrack();
 const STAMP_FILE = '.toolbox-sha256';
+const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
+const NATIVE_BUNDLED_BRUSH_PATH = path.join(repoRoot, 'packages/native/wasm/brush.wasm');
 
 const SUITES = {
   base: {
@@ -126,7 +129,7 @@ function parseArgs(argv) {
           'Usage: node scripts/fetch-toolbox.mjs [options]',
           '',
           'Options:',
-          '  --suite <base|office|typst|all>  Toolbox suites to fetch (default: all)',
+          '  --suite <base|brush|office|typst|all>  Toolbox suites to fetch (default: all)',
           '  --repo <owner/name>              GitHub repository (default: nanocell-labs/nanocell)',
           `  --track <x.y>                    Minor track to resolve latest toolbox-v<x>.<y>.<z> (default: ${DEFAULT_TRACK})`,
           '  --tag <release-tag>              Explicit GitHub Release tag (e.g. toolbox-v0.3.2); skips track resolution',
@@ -154,8 +157,8 @@ function parseArgs(argv) {
           .filter(Boolean);
 
   for (const s of suiteList) {
-    if (!SUITES[s]) {
-      throw new Error(`Unknown suite '${s}'. Expected one of: base, office, typst, all`);
+    if (s !== 'brush' && !SUITES[s]) {
+      throw new Error(`Unknown suite '${s}'. Expected one of: base, brush, office, typst, all`);
     }
   }
 
@@ -270,6 +273,92 @@ function findFileRecursive(dir, filename) {
   return null;
 }
 
+function validateWasiComponentFile(wasmPath) {
+  const bytes = fs.readFileSync(wasmPath);
+  if (bytes.byteLength < 8 || !bytes.subarray(0, 4).equals(WASM_MAGIC)) {
+    throw new Error(`Invalid WebAssembly binary header in ${wasmPath}`);
+  }
+  const layer = bytes.readUInt16LE(6);
+  if (layer !== 1) {
+    throw new Error(`Expected WASI 0.3 component (layer 1) in ${wasmPath}, got layer ${layer}`);
+  }
+}
+
+function stageNativeBundledBrush(sourceBrushPath) {
+  if (!fs.existsSync(sourceBrushPath)) {
+    return false;
+  }
+  validateWasiComponentFile(sourceBrushPath);
+  fs.mkdirSync(path.dirname(NATIVE_BUNDLED_BRUSH_PATH), { recursive: true });
+  const srcSha = sha256File(sourceBrushPath);
+  if (fs.existsSync(NATIVE_BUNDLED_BRUSH_PATH) && sha256File(NATIVE_BUNDLED_BRUSH_PATH) === srcSha) {
+    console.log(
+      `[fetch-toolbox] (brush) bundled copy up-to-date (${srcSha.slice(0, 12)}) -> ${path.relative(repoRoot, NATIVE_BUNDLED_BRUSH_PATH)}`
+    );
+    return true;
+  }
+  const tmpPath = `${NATIVE_BUNDLED_BRUSH_PATH}.${process.pid}.tmp`;
+  fs.copyFileSync(sourceBrushPath, tmpPath);
+  fs.renameSync(tmpPath, NATIVE_BUNDLED_BRUSH_PATH);
+  console.log(
+    `[fetch-toolbox] (brush) staged bundled brush.wasm (${srcSha.slice(0, 12)}) -> ${path.relative(repoRoot, NATIVE_BUNDLED_BRUSH_PATH)}`
+  );
+  return true;
+}
+
+async function resolveDirectBrushAsset(repo, track) {
+  const res = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=50`, {
+    headers: {
+      ...buildAuthHeaders(),
+      Accept: 'application/vnd.github+json',
+    },
+  });
+  if (!res.ok) {
+    return null;
+  }
+  const releases = await res.json();
+  if (!Array.isArray(releases)) {
+    return null;
+  }
+  const withBrush = releases.filter(
+    (r) =>
+      !r.draft &&
+      typeof r?.tag_name === 'string' &&
+      Array.isArray(r.assets) &&
+      r.assets.some((a) => a?.name === 'brush.wasm' && typeof a?.browser_download_url === 'string')
+  );
+  if (withBrush.length === 0) {
+    return null;
+  }
+  const parseReleaseTag = (tagName) => {
+    const m = /^(?:toolbox-|brush-)?v(\d+)\.(\d+)\.(\d+)/.exec(tagName);
+    if (!m) return null;
+    return {
+      major: Number(m[1]),
+      minor: Number(m[2]),
+      patch: Number(m[3]),
+      track: `${m[1]}.${m[2]}`,
+    };
+  };
+  withBrush.sort((a, b) => {
+    const pa = parseReleaseTag(a.tag_name);
+    const pb = parseReleaseTag(b.tag_name);
+    if (pa && pb) return compareParsedSemverDesc(pa, pb);
+    if (pa) return -1;
+    if (pb) return 1;
+    return String(b.published_at || '').localeCompare(String(a.published_at || ''));
+  });
+  const matched =
+    withBrush.find((r) => parseReleaseTag(r.tag_name)?.track === track) ?? withBrush[0];
+  const brushAsset = matched.assets.find((a) => a.name === 'brush.wasm');
+  const sumsAsset = matched.assets.find((a) => a.name === 'SHA256SUMS.txt');
+  return {
+    tag: matched.tag_name,
+    url: brushAsset.browser_download_url,
+    sumsUrl: sumsAsset?.browser_download_url ?? null,
+  };
+}
+
 function findLocalAsset(dirPath, assetPattern) {
   if (!fs.existsSync(dirPath)) return null;
   const matches = fs
@@ -369,9 +458,12 @@ async function main() {
     syncManifests,
   } = parseArgs(process.argv.slice(2));
 
+  const fetchableSuites = suiteList.filter((s) => s !== 'brush');
+  const needsBrush = suiteList.includes('base') || suiteList.includes('brush');
+
   let resolvedRepo = repo;
   let tag = explicitTag;
-  if (!fromDir && !tag) {
+  if (!fromDir && !tag && fetchableSuites.length > 0) {
     tag = await resolveTagForTrack(resolvedRepo, track, allowFallback, {
       ignoreNotFound: resolvedRepo !== LEGACY_FALLBACK_REPO,
     });
@@ -405,12 +497,12 @@ async function main() {
       ? `https://github.com/${resolvedRepo}/releases/download/${encodeURIComponent(tag)}`
       : null;
 
-    if (fromDir) {
+    if (fetchableSuites.length > 0 && fromDir) {
       const localSumsPath = path.join(fromDir, 'SHA256SUMS.txt');
       if (verifyChecksums && fs.existsSync(localSumsPath)) {
         checksums = parseChecksums(fs.readFileSync(localSumsPath, 'utf8'));
       }
-    } else if (verifyChecksums) {
+    } else if (fetchableSuites.length > 0 && verifyChecksums) {
       const sumsPath = path.join(tmpDir, 'SHA256SUMS.txt');
       const ok = await downloadFile(`${baseUrl}/SHA256SUMS.txt`, sumsPath, {
         allowMissing: true,
@@ -430,7 +522,7 @@ async function main() {
       }
     }
 
-    for (const suiteName of suiteList) {
+    for (const suiteName of fetchableSuites) {
       const spec = SUITES[suiteName];
       const versionLabel = tag ? tag.replace(/^toolbox-v?/, '').replace(/^v/, '') : '0.0.0';
       const defaultAssetName = `${spec.assetPrefix}${versionLabel}.tar.gz`;
@@ -499,33 +591,94 @@ async function main() {
       );
     }
 
-    // Ensure `brush.wasm` (owned by `nanocell-labs/nanocell`) is present alongside base CLI tools
-    // when the base suite was fetched from `nanocell-labs/wasi-toolbox` (which omits `brush.wasm`).
-    if (!fromDir && suiteList.includes('base')) {
+    // Ensure `brush.wasm` (owned by `nanocell-labs/nanocell`) is present in BOTH
+    // `dist/toolbox-wasm/base/brush.wasm` (for Rust/FFI/smoke tests) AND
+    // `packages/native/wasm/brush.wasm` (bundled into `@nanocell/native` on npm).
+    if (needsBrush) {
       const brushPath = path.join(SUITES.base.destDir, 'brush.wasm');
-      if (!fs.existsSync(brushPath)) {
-        const brushTag = await resolveTagForTrack(LEGACY_FALLBACK_REPO, track, true);
-        if (brushTag) {
-          const brushVer = brushTag.replace(/^toolbox-v?/, '').replace(/^v/, '');
-          const legacyArchive = path.join(tmpDir, `legacy-base-${brushVer}.tar.gz`);
-          const legacyUrl = `https://github.com/${LEGACY_FALLBACK_REPO}/releases/download/${encodeURIComponent(brushTag)}/nanocell-toolbox-${brushVer}.tar.gz`;
-          console.log(`[fetch-toolbox] (brush) fetching brush.wasm from ${LEGACY_FALLBACK_REPO}@${brushTag}`);
-          const ok = await downloadFile(legacyUrl, legacyArchive, { allowMissing: true });
+      fs.mkdirSync(SUITES.base.destDir, { recursive: true });
+      if (fromDir && !fs.existsSync(brushPath)) {
+        const directLocal = path.join(fromDir, 'brush.wasm');
+        if (fs.existsSync(directLocal)) {
+          fs.copyFileSync(directLocal, brushPath);
+        }
+      }
+      if (!fromDir && (force || !fs.existsSync(brushPath))) {
+        let fetchedBrush = false;
+        const directAsset = await resolveDirectBrushAsset(LEGACY_FALLBACK_REPO, track);
+        if (directAsset) {
+          console.log(
+            `[fetch-toolbox] (brush) downloading brush.wasm from ${LEGACY_FALLBACK_REPO}@${directAsset.tag}`
+          );
+          const tmpBrush = path.join(tmpDir, 'brush.wasm');
+          const ok = await downloadFile(directAsset.url, tmpBrush, { allowMissing: true });
           if (ok) {
-            const extractDir = path.join(tmpDir, 'brush-extract');
-            extractArchive(legacyArchive, extractDir);
-            const foundBrush = findFileRecursive(extractDir, 'brush.wasm');
-            if (foundBrush) {
-              fs.copyFileSync(foundBrush, brushPath);
-              console.log(`[fetch-toolbox] (brush) installed brush.wasm -> ${path.relative(repoRoot, brushPath)}`);
+            if (verifyChecksums && directAsset.sumsUrl) {
+              const brushSumsPath = path.join(tmpDir, 'brush-SHA256SUMS.txt');
+              if (await downloadFile(directAsset.sumsUrl, brushSumsPath, { allowMissing: true })) {
+                const brushSums = parseChecksums(fs.readFileSync(brushSumsPath, 'utf8'));
+                const expectedBrushSha = brushSums.get('brush.wasm');
+                if (expectedBrushSha) {
+                  const actualBrushSha = sha256File(tmpBrush);
+                  if (actualBrushSha !== expectedBrushSha) {
+                    throw new Error(
+                      `SHA256 mismatch for brush.wasm: expected ${expectedBrushSha}, got ${actualBrushSha}`
+                    );
+                  }
+                }
+              }
+            }
+            validateWasiComponentFile(tmpBrush);
+            fs.copyFileSync(tmpBrush, brushPath);
+            console.log(
+              `[fetch-toolbox] (brush) installed brush.wasm -> ${path.relative(repoRoot, brushPath)}`
+            );
+            fetchedBrush = true;
+          }
+        }
+        if (!fetchedBrush) {
+          const brushTag = await resolveTagForTrack(LEGACY_FALLBACK_REPO, track, true);
+          if (brushTag) {
+            const brushVer = brushTag.replace(/^toolbox-v?/, '').replace(/^v/, '');
+            const legacyArchive = path.join(tmpDir, `legacy-base-${brushVer}.tar.gz`);
+            const legacyUrl = `https://github.com/${LEGACY_FALLBACK_REPO}/releases/download/${encodeURIComponent(brushTag)}/nanocell-toolbox-${brushVer}.tar.gz`;
+            console.log(
+              `[fetch-toolbox] (brush) fetching brush.wasm from ${LEGACY_FALLBACK_REPO}@${brushTag}`
+            );
+            const ok = await downloadFile(legacyUrl, legacyArchive, { allowMissing: true });
+            if (ok) {
+              const extractDir = path.join(tmpDir, 'brush-extract');
+              extractArchive(legacyArchive, extractDir);
+              const foundBrush = findFileRecursive(extractDir, 'brush.wasm');
+              if (foundBrush) {
+                validateWasiComponentFile(foundBrush);
+                fs.copyFileSync(foundBrush, brushPath);
+                console.log(
+                  `[fetch-toolbox] (brush) installed brush.wasm -> ${path.relative(repoRoot, brushPath)}`
+                );
+                fetchedBrush = true;
+              }
             }
           }
         }
       }
+      if (fs.existsSync(brushPath)) {
+        stageNativeBundledBrush(brushPath);
+      } else if (fs.existsSync(NATIVE_BUNDLED_BRUSH_PATH)) {
+        validateWasiComponentFile(NATIVE_BUNDLED_BRUSH_PATH);
+        fs.copyFileSync(NATIVE_BUNDLED_BRUSH_PATH, brushPath);
+        console.log(
+          `[fetch-toolbox] (brush) synced bundled brush.wasm -> ${path.relative(repoRoot, brushPath)}`
+        );
+      } else if (!allowMissing) {
+        throw new Error(
+          `Failed to obtain brush.wasm for ${path.relative(repoRoot, brushPath)} and ${path.relative(repoRoot, NATIVE_BUNDLED_BRUSH_PATH)}`
+        );
+      }
     }
 
     if (syncManifests) {
-      for (const suiteName of suiteList) {
+      for (const suiteName of fetchableSuites) {
         const spec = SUITES[suiteName];
         if (spec.manifestPath && fs.existsSync(spec.destDir)) {
           stampManifestChecksums(spec.manifestPath);

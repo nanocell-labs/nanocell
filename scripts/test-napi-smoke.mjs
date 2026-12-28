@@ -25,6 +25,7 @@ import { TARGET_MAP, detectHostTarget, repoRoot } from './_lib.mjs';
 const argv = process.argv.slice(2);
 let nativePathArg = process.env.NANOCELL_NATIVE_PATH?.trim() || null;
 let wasmDir = path.join(repoRoot, 'dist/toolbox-wasm/base');
+let brushWasmArg = process.env.NANOCELL_BRUSH_WASM_PATH?.trim() || null;
 let rounds = 1;
 
 for (let i = 0; i < argv.length; i++) {
@@ -33,6 +34,8 @@ for (let i = 0; i < argv.length; i++) {
     nativePathArg = argv[++i];
   } else if (arg === '--wasm-dir' && i + 1 < argv.length) {
     wasmDir = path.resolve(repoRoot, argv[++i]);
+  } else if (arg === '--brush-wasm' && i + 1 < argv.length) {
+    brushWasmArg = path.resolve(repoRoot, argv[++i]);
   } else if (arg === '--rounds' && i + 1 < argv.length) {
     rounds = Number.parseInt(argv[++i], 10);
     if (!Number.isInteger(rounds) || rounds < 1) {
@@ -40,7 +43,7 @@ for (let i = 0; i < argv.length; i++) {
     }
   } else if (arg === '--help' || arg === '-h') {
     console.log(
-      'Usage: node scripts/test-napi-smoke.mjs [--rounds <n>] [--native-path <path/to/nanocell.node>] [--wasm-dir <dir>]'
+      'Usage: node scripts/test-napi-smoke.mjs [--rounds <n>] [--native-path <path/to/nanocell.node>] [--wasm-dir <dir>] [--brush-wasm <path/to/brush.wasm>]'
     );
     process.exit(0);
   } else {
@@ -65,8 +68,17 @@ if (!binaryPath) {
   );
 }
 
-if (!fs.existsSync(path.join(wasmDir, 'brush.wasm'))) {
-  throw new Error(`Missing brush.wasm in ${wasmDir}`);
+const brushCandidates = brushWasmArg
+  ? [path.resolve(repoRoot, brushWasmArg)]
+  : [
+      path.join(repoRoot, 'packages/native/wasm/brush.wasm'),
+      path.join(wasmDir, 'brush.wasm'),
+    ];
+const brushWasmPath = brushCandidates.find((p) => fs.existsSync(p));
+if (!brushWasmPath) {
+  throw new Error(
+    `Missing brush.wasm. Checked:\n${brushCandidates.map((p) => `  - ${p}`).join('\n')}`
+  );
 }
 
 const req = createRequire(import.meta.url);
@@ -85,10 +97,12 @@ async function main() {
     `expected non-empty toolbox wasmFiles list, got ${JSON.stringify(meta?.wasmFiles)}`
   );
   assert(
-    meta.wasmFiles.includes('brush.wasm') && meta.wasmFiles.includes('coreutils.wasm'),
-    'missing core components (brush.wasm / coreutils.wasm) in toolbox metadata'
+    meta.wasmFiles.includes('coreutils.wasm'),
+    'missing coreutils.wasm in toolbox metadata'
   );
-  const missingWasm = meta.wasmFiles.filter((f) => !fs.existsSync(path.join(wasmDir, f)));
+  const missingWasm = meta.wasmFiles.filter(
+    (f) => f !== 'brush.wasm' && !fs.existsSync(path.join(wasmDir, f))
+  );
   assert(
     missingWasm.length === 0,
     `missing toolbox wasm files in ${wasmDir}: ${missingWasm.join(', ')}`
@@ -102,6 +116,7 @@ async function main() {
 
   const engine = new binding.NativeEngine({
     wasmDir,
+    brushWasmPath,
     aotCache: false,
   });
 

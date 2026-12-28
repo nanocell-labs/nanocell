@@ -173,7 +173,7 @@ typedef void (*NanocellCliCallback)(
 
 | 函数 | 签名概要 | 说明 |
 | :--- | :--- | :--- |
-| `nanocell_runtime_create` | `(config_json, out_error) -> NanocellRuntimeHandle*` | 详见 §4.1 `RuntimeConfig`（`wasmDir`、`aotCache`、`aotCacheDir`、`epochTickMs`、`totalMemoryLimitBytes`、`defaultMemoryLimitBytes`、`poolingAllocator`、`disabledWasm`、`workerThreads`、`stagingRoot`、`cleanStagingRootOnStart`） |
+| `nanocell_runtime_create` | `(config_json, out_error) -> NanocellRuntimeHandle*` | 详见 §4.1 `RuntimeConfig`（`wasmDir`、`brushWasmPath`、`aotCache`、`aotCacheDir`、`epochTickMs`、`totalMemoryLimitBytes`、`defaultMemoryLimitBytes`、`poolingAllocator`、`disabledWasm`、`workerThreads`、`stagingRoot`、`cleanStagingRootOnStart`） |
 | `nanocell_runtime_destroy` | `(runtime) -> void` | 销毁前调用方必须先销毁所有关联 Session |
 | `nanocell_runtime_stats` | `(runtime, out_error) -> NanocellBuffer` | 返回 **Elastic Memory Pool** 运行时统计 JSON（`{ totalMemoryLimitBytes, defaultMemoryLimitBytes, memoryUsedBytes }`） |
 | `nanocell_runtime_register_wasip3_file` | `(runtime, cmd_name, wasm_path, opts_json, out_error) -> NanocellBuffer` | 动态注册 WASI 0.3 CLI 组件文件（`wasi:cli/run` + `wasi:http/client`）；空 `wasm_path` 返回 `NANOCELL_ERR_INVALID_ARG`；`opts_json` 支持 `argvPrefix`、`componentName`、`aliases`；返回 `AotLoadStats` JSON |
@@ -289,6 +289,7 @@ typedef void (*NanocellCliCallback)(
 ```json
 {
   "wasmDir": "/path/to/toolbox/wasm",
+  "brushWasmPath": "/path/to/nanocell-ffi/wasm/brush.wasm",
   "aotCache": true,
   "aotCacheDir": null,
   "epochTickMs": 10,

@@ -292,7 +292,7 @@ jobs:
             wasmtime-aot-base-${{ runner.os }}-
 
       - name: Build and package nanocell-ffi SDK
-        run: node scripts/build-ffi.mjs --archive
+        run: node scripts/build-ffi.mjs --archive --require-brush-wasm
 
       - name: Run Rust common & FFI unit tests
         run: |
@@ -457,6 +457,19 @@ jobs:
       - name: Build packages
         run: pnpm build
 
+      - name: Verify @nanocell/native package bundles wasm/brush.wasm
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const out = execFileSync("pnpm", ["--filter", "@nanocell/native", "pack", "--dry-run"], {
+              encoding: "utf8",
+            });
+            if (!out.includes("wasm/brush.wasm")) {
+              throw new Error(`@nanocell/native tarball is missing wasm/brush.wasm:\n${out}`);
+            }
+            console.log("[pack-check] OK: @nanocell/native tarball includes wasm/brush.wasm");
+          '
+
       - name: Typecheck
         run: pnpm typecheck
 
@@ -509,6 +522,19 @@ jobs:
 
       - name: Build packages
         run: pnpm build
+
+      - name: Verify @nanocell/native package bundles wasm/brush.wasm
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const out = execFileSync("pnpm", ["--filter", "@nanocell/native", "pack", "--dry-run"], {
+              encoding: "utf8",
+            });
+            if (!out.includes("wasm/brush.wasm")) {
+              throw new Error(`@nanocell/native tarball is missing wasm/brush.wasm:\n${out}`);
+            }
+            console.log("[pack-check] OK: @nanocell/native tarball includes wasm/brush.wasm");
+          '
 
       - name: Run test suite
         env:

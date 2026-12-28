@@ -93,6 +93,7 @@ export {
   type BrushIsolatedExecOptions,
 } from './runtimes/index.js';
 export {
+  BUNDLED_BRUSH_WASM_PATH,
   NativeDeviceRegistryAdapter,
   NativeVfsAdapter,
   NativeWasmEngine,
@@ -102,6 +103,7 @@ export {
   getToolboxMetadata,
   isNativeVfsAdapter,
   resetSharedNativeEngine,
+  resolveBrushWasmPath,
   type HostMountInfo,
   type HostMountMode,
   type MountHostDirOptions,

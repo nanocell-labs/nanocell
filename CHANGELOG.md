@@ -6,6 +6,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Bundle `brush.wasm` Directly with Nanocell Packages & FFI SDKs (`@nanocell/native`, `nanocell-engine`, `nanocell-core`, `nanocell-napi`, `nanocell-ffi`, release/CI workflows)**:
+  - Added independent `brush_wasm_path` / `brushWasmPath` configuration across `EngineOptions` (`crates/nanocell-engine`), `RuntimeConfig` (`crates/nanocell-core` & C-ABI v4 JSON), and `JsEngineOptions` (`crates/nanocell-napi` / `@nanocell/native`) so `brush.wasm` resolves cleanly even when `@nanocell/toolbox` (`nanocell-labs/wasi-toolbox`) ships only the 13 CLI components.
+  - Bundled `wasm/brush.wasm` directly into `@nanocell/native` (`packages/native/package.json` `"files"`, exported via `BUNDLED_BRUSH_WASM_PATH` and `resolveBrushWasmPath()`), into every platform `nanocell-ffi` SDK archive (`scripts/build-ffi.mjs`), and as a standalone GitHub Release asset with SHA-256 checksums (`release.yml`), while keeping compiled `.wasm` binaries untracked in Git (`.gitignore`).
+  - Updated `scripts/fetch-toolbox.mjs`, `scripts/build-brush-wasm.mjs`, `scripts/test-napi-smoke.mjs`, `scripts/test-ffi-smoke.mjs`, `ci.yml`, and `release.yml` to stage and verify `wasm/brush.wasm` inside `@nanocell/native` (`pnpm pack --dry-run`) and FFI bundles before testing and publishing.
+  - Updated `packages/core/test/toolbox-loader.test.ts` to match `@nanocell/toolbox-office@0.3.14`'s 10-component manifest (`diagram` merged into `render`).
+
 ## [0.4.0] - 2026-12-27
 
 ### BREAKINGCHANGE:

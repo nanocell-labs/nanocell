@@ -49,8 +49,12 @@ pub type EngineAuditSink = Arc<dyn Fn(EngineAuditEvent) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
-    /// Directory containing `brush.wasm` and toolbox `.wasm` files.
+    /// Directory containing toolbox `.wasm` files (and optionally `brush.wasm`).
     pub wasm_dir: Option<PathBuf>,
+    /// Optional explicit path to `brush.wasm`. When set, takes precedence over
+    /// `<wasm_dir>/brush.wasm` so `brush.wasm` can be bundled independently of
+    /// `@nanocell/toolbox`.
+    pub brush_wasm_path: Option<PathBuf>,
     /// Enable on-disk AOT `.cwasm` cache. Default: `true`.
     pub aot_cache: bool,
     /// Custom AOT cache directory (defaults to `$NANOCELL_CACHE_DIR/aot`, `$XDG_CACHE_HOME/nanocell/aot`, `~/.cache/nanocell/aot` on Unix, or `%LOCALAPPDATA%\nanocell\cache\aot` on Windows).
@@ -73,6 +77,7 @@ impl Default for EngineOptions {
     fn default() -> Self {
         Self {
             wasm_dir: None,
+            brush_wasm_path: None,
             aot_cache: true,
             aot_cache_dir: None,
             epoch_tick_ms: 10,
@@ -390,6 +395,13 @@ impl NanocellEngine {
         if let Some(wasm_dir) = &opts.wasm_dir {
             instance.load_from_wasm_dir_filtered(wasm_dir, &opts.disabled_wasm)?;
         }
+        if let Some(brush_path) = opts
+            .brush_wasm_path
+            .as_ref()
+            .filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty())
+        {
+            instance.set_brush_wasm_path(brush_path.clone());
+        }
 
         Ok(instance)
     }
@@ -437,6 +449,17 @@ impl NanocellEngine {
             *crate::write_or_recover(&self.brush_pre) = None;
         }
         self.registry.register_default_toolbox_filtered(wasm_dir, disabled)
+    }
+
+    /// Configure the path to `brush.wasm` lazily without compiling it until first Bash execution.
+    pub fn set_brush_wasm_path(&self, brush_wasm_path: PathBuf) {
+        *crate::write_or_recover(&self.brush_wasm_path) = Some(brush_wasm_path);
+        *crate::write_or_recover(&self.brush_pre) = None;
+    }
+
+    /// Return the currently configured `brush.wasm` path, if any.
+    pub fn brush_wasm_path(&self) -> Option<PathBuf> {
+        crate::read_or_recover(&self.brush_wasm_path).clone()
     }
 
     pub fn load_brush_file(&self, brush_wasm_path: &Path) -> Result<AotLoadStats> {

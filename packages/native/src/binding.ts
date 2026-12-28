@@ -121,6 +121,8 @@ export interface JsDeviceCallResponse {
 
 export interface JsEngineOptions {
   wasmDir?: string;
+  /** Optional explicit path to `brush.wasm` (defaults to `<wasmDir>/brush.wasm` or bundled `@nanocell/native/wasm/brush.wasm`). */
+  brushWasmPath?: string;
   aotCache?: boolean;
   aotCacheDir?: string;
   epochTickMs?: number;
