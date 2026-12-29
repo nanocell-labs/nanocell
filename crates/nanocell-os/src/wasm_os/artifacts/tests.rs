@@ -1076,10 +1076,10 @@ fn prebuilt_cwasm_discovery_validates_and_self_heals_on_corruption_or_mismatch()
     assert_eq!(run_test_adder(&shared, &m5, 2, 40), 42);
     let _ = fs::remove_file(sidecar_path_with_suffix(&prebuilt_path, ".bundle.sha256"));
 
-    // 6. Valid Wasmtime ELF compiled with INCOMPATIBLE tunables (`epoch_interruption(false)`):
+    // 6. Valid Wasmtime ELF compiled with INCOMPATIBLE tunables (flipped `epoch_interruption`):
     // passes `detect_precompiled_file`, rejected by `Module::deserialize_file`, self-heals!
     let mut incompat_cfg = crate::wasm_os::vm::base_vm_config();
-    incompat_cfg.epoch_interruption(false);
+    incompat_cfg.epoch_interruption(!shared.get_epoch_interruption());
     let incompat_engine = Engine::new(&incompat_cfg).unwrap();
     let incompat_cwasm = incompat_engine.precompile_module(&wasm).unwrap();
     fs::write(&prebuilt_path, &incompat_cwasm).unwrap();
@@ -2058,7 +2058,13 @@ fn guest_jit_aot_engine_elides_epoch_checks_inlines_for_aot_and_executes() {
     let mut base_cfg = crate::wasm_os::vm::base_vm_config();
     base_cfg.parallel_compilation(false);
     base_cfg.cranelift_opt_level(OptLevel::Speed);
-    let base_eng = Engine::new(&base_cfg).expect("base_vm_config engine");
+    assert!(
+        !crate::wasm_os::vm::vm_epoch_interruption_enabled(),
+        "shared VM engine should default to zero-epoch interruption"
+    );
+    // Explicitly enable epoch interruption on the reference engine to contrast prologue size.
+    base_cfg.epoch_interruption(true);
+    let base_eng = Engine::new(&base_cfg).expect("epoch-enabled reference engine");
     assert!(base_eng.get_epoch_interruption());
 
     let wasm = build_zero_epoch_loop_and_callee_wasm();

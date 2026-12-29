@@ -1216,6 +1216,119 @@ fn native_atomic_waiter_irq_wakeup_and_exit_unblock_up_vcpu() {
 }
 
 #[test]
+fn zero_epoch_trigger_exit_interrupts_spinning_irqp_loop_and_traps_hostcall() {
+    use wasm_encoder::{
+        BlockType, CodeSection, ConstExpr, EntityType, ExportKind, ExportSection, Function,
+        FunctionSection, GlobalSection, GlobalType, ImportSection, Instruction, MemArg,
+        MemArgTarget, MemoryType, Module as EncModule, TypeSection, ValType,
+    };
+
+    let engine = shared_engine().unwrap();
+    assert!(
+        !engine.get_epoch_interruption(),
+        "shared_engine() should default to zero-epoch interruption"
+    );
+
+    // Build a tiny Wasm module that mirrors a `kwemu` JIT tight loop:
+    //   loop: if i32.atomic.load(64) == 0 { br 0 }
+    //   call wasi_snapshot_preview1.clock_time_get(1, 0, 128)
+    let mut types = TypeSection::new();
+    types.ty().function(
+        [ValType::I32, ValType::I64, ValType::I32],
+        [ValType::I32],
+    );
+    types.ty().function([], [ValType::I32]);
+    let mut imports = ImportSection::new();
+    imports.import(
+        "env",
+        "memory",
+        MemoryType {
+            minimum: 1,
+            maximum: Some(64),
+            memory64: false,
+            shared: true,
+            page_size_log2: None,
+        },
+    );
+    imports.import("wasi_snapshot_preview1", "clock_time_get", EntityType::Function(0));
+    let mut funcs = FunctionSection::new();
+    funcs.function(1);
+    let mut globals = GlobalSection::new();
+    globals.global(
+        GlobalType {
+            val_type: ValType::I32,
+            mutable: true,
+            shared: false,
+        },
+        &ConstExpr::i32_const(0),
+    );
+    let mut exports = ExportSection::new();
+    exports.export("spin", ExportKind::Func, 1);
+    exports.export("__stack_pointer", ExportKind::Global, 0);
+    let mut f = Function::new([]);
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+    f.instruction(&Instruction::I32Const(64));
+    f.instruction(&Instruction::I32AtomicLoad(MemArg {
+        offset: 0,
+        align: 2,
+        target: MemArgTarget::Memory(0),
+        ordering: None,
+    }));
+    f.instruction(&Instruction::I32Eqz);
+    f.instruction(&Instruction::BrIf(0));
+    f.instruction(&Instruction::End);
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I64Const(0));
+    f.instruction(&Instruction::I32Const(128));
+    f.instruction(&Instruction::Call(0));
+    f.instruction(&Instruction::End);
+    let mut codes = CodeSection::new();
+    codes.function(&f);
+    let mut enc = EncModule::new();
+    enc.section(&types);
+    enc.section(&imports);
+    enc.section(&funcs);
+    enc.section(&globals);
+    enc.section(&exports);
+    enc.section(&codes);
+
+    let module = Module::new(&engine, enc.finish()).unwrap();
+    let vm = mk_test_vm(&engine, module);
+    vm.irq_addr.store(64, Ordering::Release);
+    vm.mem_write_u32(64, 0);
+
+    let (mut store, instance) = instantiate_for_task(&vm, 0).expect("instantiate spin module");
+    let spin = instance
+        .get_typed_func::<(), i32>(&mut store, "spin")
+        .expect("spin export");
+
+    let vm_bg = Arc::clone(&vm);
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        vm_bg.trigger_exit();
+    });
+
+    let t0 = Instant::now();
+    let res = block_on_ready(spin.call_async(&mut store, ()));
+    killer.join().unwrap();
+
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "zero-epoch spinning loop must exit promptly on trigger_exit"
+    );
+    assert_ne!(
+        vm.mem_read_u32(64) & IRQ_VSOCK_BIT,
+        0,
+        "trigger_exit must raise IRQ_VSOCK_BIT for *irqp polling loops"
+    );
+    let err = res.expect_err("clock_time_get must trap with vm_exited after trigger_exit");
+    assert!(
+        err.to_string().contains("vm_exited"),
+        "expected vm_exited trap, got: {err:#}"
+    );
+}
+
+#[test]
 fn build_vm_engine_pooling_auto_fallback_and_compat_tag_parity() {
     // Ultra-tight 256 MiB container (< 384 MiB) falls back cleanly to OnDemand.
     let (eng_256, pooled_256) = build_vm_engine_for_memory(Some(256 << 20), 4).unwrap();

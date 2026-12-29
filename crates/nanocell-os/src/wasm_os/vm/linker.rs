@@ -517,42 +517,47 @@ pub(super) fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
     linker.func_wrap(
         "unkernel",
         "wasm_driver_vsock_rx_len",
-        |caller: Caller<'_, TaskStore>| -> i32 {
-            caller
-                .data()
-                .vm
+        |caller: Caller<'_, TaskStore>| -> Result<i32> {
+            let vm = &caller.data().vm;
+            if vm.exited.load(Ordering::Acquire) {
+                return Err(format_err!("vm_exited"));
+            }
+            Ok(vm
                 .vsock
                 .get()
                 .map(|v| v.driver_rx_len())
-                .unwrap_or(0)
+                .unwrap_or(0))
         },
     )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_vsock_recv",
-        |caller: Caller<'_, TaskStore>, buf_ptr: i64, max: i32| -> i32 {
+        |caller: Caller<'_, TaskStore>, buf_ptr: i64, max: i32| -> Result<i32> {
             let vm = &caller.data().vm;
+            if vm.exited.load(Ordering::Acquire) {
+                return Err(format_err!("vm_exited"));
+            }
             let limit = MAX_PACKET_BYTES + VSOCK_HEADER_SIZE;
             let Ok(max_usize) = usize::try_from(max) else {
-                return -EIO;
+                return Ok(-EIO);
             };
             let (dst_addr, cap) = if buf_ptr != 0 {
                 let cap = max_usize.min(limit);
                 let Some(range) = vm.buffer(buf_ptr as u64, cap as u64, limit) else {
-                    return -EIO;
+                    return Ok(-EIO);
                 };
                 (range.start, cap)
             } else {
                 (0, 0)
             };
             let Some(vsock) = vm.vsock.get() else {
-                return 0;
+                return Ok(0);
             };
-            vsock.driver_recv_into(cap, |slice| {
+            Ok(vsock.driver_recv_into(cap, |slice| {
                 if !slice.is_empty() {
                     vm.mem_write(dst_addr, slice);
                 }
-            })
+            }))
         },
     )?;
     linker.func_wrap("unkernel", "wasm_driver_vsock_keep", |_: i32, _: i32| -> i32 {
@@ -981,19 +986,22 @@ pub(super) fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
     linker.func_wrap(
         "wasi_snapshot_preview1",
         "clock_time_get",
-        |caller: Caller<'_, TaskStore>, id: i32, _prec: i64, time_ptr: u32| -> i32 {
+        |caller: Caller<'_, TaskStore>, id: i32, _prec: i64, time_ptr: u32| -> Result<i32> {
             let data = caller.data();
             let vm = &data.vm;
+            if vm.exited.load(Ordering::Acquire) {
+                return Err(format_err!("vm_exited"));
+            }
             if vm.buffer(u64::from(time_ptr), 8, 8).is_none() {
-                return EFAULT;
+                return Ok(EFAULT);
             }
             let ns = match id {
                 0 => vm.realtime_ns(),
                 1..=3 => vm.monotonic_ns_for_cpu(data.cpu_id),
-                _ => return EINVAL,
+                _ => return Ok(EINVAL),
             };
             vm.mem_write_u64(time_ptr as usize, ns);
-            ESUCCESS
+            Ok(ESUCCESS)
         },
     )?;
     linker.func_wrap(

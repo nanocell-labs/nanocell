@@ -64,7 +64,14 @@ mod wasm_os_main {
         cfg.wasm_wide_arithmetic(true);
         cfg.wasm_function_references(true);
         cfg.wasm_branch_hinting(true);
-        cfg.epoch_interruption(true);
+        let epoch_enabled = match std::env::var("NANOCELL_OS_EPOCH_INTERRUPTION") {
+            Ok(raw) => matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            ),
+            Err(_) => false,
+        };
+        cfg.epoch_interruption(epoch_enabled);
         cfg.table_lazy_init(false);
         #[cfg(not(windows))]
         cfg.native_unwind_info(false);
