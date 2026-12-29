@@ -2998,6 +2998,18 @@ fn tier3_disk_cwasm_self_healing_bounded_lru_and_caps() {
             "compute_jit_caps(false) must include CAP_NO_WARM (1 << 20)"
         );
     }
+    if no_grow_enabled() {
+        assert_ne!(
+            caps_hw & (CAP_NO_GROW as u32),
+            0,
+            "compute_jit_caps(true) must include CAP_NO_GROW (1 << 21)"
+        );
+        assert_ne!(
+            caps_sw & (CAP_NO_GROW as u32),
+            0,
+            "compute_jit_caps(false) must include CAP_NO_GROW (1 << 21)"
+        );
+    }
 
     // 2. Self-healing corruption recovery on BOTH `try_load_file_backed_cwasm` AND
     //    `persist_and_load_file_backed_cwasm`.

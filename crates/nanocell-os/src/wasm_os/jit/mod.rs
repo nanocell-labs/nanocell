@@ -58,6 +58,8 @@ const CAP_V2: i32 = 1 << 8; // 256
 const CAP_CHAIN: i32 = 1 << 9; // 512
 const CAP_WIDE_MUL: i32 = 1 << 10; // 1024
 const CAP_RELOCATABLE: i32 = 1 << 11; // 2048
+/// Omit `metadata.code.branch_hint` custom section when Wasmtime JIT `branch_hinting` is disabled.
+const CAP_NO_BRANCH_HINT: i32 = 1 << 13; // 8192
 const CAP_SDOT: i32 = 1 << 14; // 16384
 const CAP_HW_MMU: i32 = 1 << 15; // 32768
 /// Drop software `l_jl` instruction countdown in compiled loops (opt-in via `NANOCELL_OS_NO_BUDGET=1`;
@@ -76,6 +78,12 @@ const CAP_HW_MMU_EXACT: i32 = 1 << 19; // 524288
 /// up a lazy compiler: omit the dead `if (cpu == 0) return 0;` warmup shim from `func 0`
 /// and private v2 cluster functions (`kwemu v0.3.2+`; opt-out via `NANOCELL_OS_NO_WARM=0`).
 const CAP_NO_WARM: i32 = 1 << 20; // 1048576
+/// Disable incremental region growth (`findRegion` page-merge & `noteHot` hot-exit
+/// growth) in `kwemu`: compile each hot region once upfront, mark `page_closed`, and
+/// omit per-exit `hits++` / `grow_threshold` growth checks from `chainOut`/`$xfer_exit`
+/// (`kwemu` cap `1 << 21`; opt-in via `NANOCELL_OS_NO_GROW=1`, default OFF so long
+/// loops keep one-shot delayed batched growth).
+const CAP_NO_GROW: i32 = 1 << 21; // 2097152
 #[cfg(test)]
 const WARM_FLAG: i32 = 1;
 
@@ -111,6 +119,10 @@ fn no_budget_enabled() -> bool {
 
 fn no_warm_enabled() -> bool {
     parse_env_bool(std::env::var("NANOCELL_OS_NO_WARM").ok().as_deref(), true)
+}
+
+fn no_grow_enabled() -> bool {
+    parse_env_bool(std::env::var("NANOCELL_OS_NO_GROW").ok().as_deref(), false)
 }
 
 /// Opt-in / tuning env var for Dual-Speed Cranelift Dynamic JIT Compilation (`0|1`, default OFF).
@@ -471,11 +483,17 @@ pub(super) fn compute_jit_caps(memory64: bool, has_hw_mmu: bool) -> i32 {
     if no_warm_enabled() {
         caps |= CAP_NO_WARM;
     }
+    if no_grow_enabled() {
+        caps |= CAP_NO_GROW;
+    }
     if no_budget_enabled() {
         caps |= CAP_NO_BUDGET;
     }
     if fast_fp_enabled() {
         caps |= CAP_FAST_FP;
+    }
+    if !jit_branch_hinting_enabled() {
+        caps |= CAP_NO_BRANCH_HINT;
     }
     caps
 }
