@@ -1,0 +1,6 @@
+{
+  "imports": "python3 -I -B -c 'import json,hashlib,sqlite3,asyncio,urllib.request,logging,email,decimal'",
+  "json": "python3 -I -B - <<'PY'\nimport json,hashlib\nrecords=[{\"id\":index,\"name\":\"item-%d\"%index,\"active\":index%3==0} for index in range(10000)]\npayload=json.dumps(records).encode()\ndecoded=json.loads(payload)\nassert decoded==records and hashlib.sha256(json.dumps(decoded).encode()).digest()==hashlib.sha256(payload).digest()\nPY",
+  "regex": "python3 -I -B - <<'PY'\nimport re\npattern=re.compile(r\"GET /api/items/(\\d+) status=(\\d{3})\")\nerrors=0\nfor index in range(100000):\n    match=pattern.fullmatch(\"GET /api/items/%d status=%d\"%(index,500 if index%10==0 else 200))\n    errors+=match[2]==\"500\"\nassert errors==10000\nPY",
+  "sqlite": "result=$(sqlite3 -batch -bail bench.db <<'SQL'\nBEGIN;\nCREATE TABLE events(id INTEGER PRIMARY KEY, category INTEGER);\nWITH RECURSIVE ids(num) AS (VALUES(1) UNION ALL SELECT num+1 FROM ids WHERE num<100000)\nINSERT INTO events SELECT num,num%100 FROM ids;\nCREATE INDEX categories ON events(category);\nCOMMIT;\nSELECT count(*) FROM events AS first JOIN events AS second ON first.id=second.id+1 WHERE first.category=0;\nSQL\n)\ntest \"$result\" = 1000"
+}

@@ -575,7 +575,9 @@ pub(super) fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
             let has_table = data.jit.table.is_some();
             let cpu = &data.vm.cpus[data.cpu_id];
             let has_hw_mmu = cpu.hw_mmu.as_ref().is_some_and(|m| m.is_ready());
-            cpu.jit.caps(has_table, false, has_hw_mmu)
+            let single_vcpu = data.vm.cpus.len() == 1;
+            cpu.jit
+                .caps_with_vcpu_mode(has_table, false, has_hw_mmu, single_vcpu)
         },
     )?;
     linker.func_wrap_async(

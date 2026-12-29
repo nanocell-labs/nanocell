@@ -1405,6 +1405,10 @@ pub(crate) fn guest_jit_aot_config(for_whole_elf_aot: bool) -> Config {
     } else {
         Inlining::No
     });
+    #[cfg(unix)]
+    if std::env::var("NANOCELL_OS_PERFMAP").ok().as_deref() == Some("1") {
+        cfg.profiler(wasmtime::ProfilingStrategy::PerfMap);
+    }
 
     // Strip `.eh_frame` registration locks (non-Windows), address maps, and Wasm backtraces.
     #[cfg(not(windows))]

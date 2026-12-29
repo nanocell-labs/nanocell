@@ -281,6 +281,10 @@ pub(crate) fn base_vm_config() -> Config {
     // smaller `.cwasm` output).
     cfg.memory_may_move(false);
     cfg.compiler_inlining(Inlining::No);
+    #[cfg(unix)]
+    if std::env::var("NANOCELL_OS_PERFMAP").ok().as_deref() == Some("1") {
+        cfg.profiler(wasmtime::ProfilingStrategy::PerfMap);
+    }
     // SAFETY: Valid Cranelift throughput flags (no Spectre speculation barriers on bounds
     // checks; skip PACIASP/AUTIASP on aarch64 hot JIT leaves).
     unsafe {

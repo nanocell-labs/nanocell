@@ -296,7 +296,25 @@ export const METRIC_SECTIONS = [
     ],
   },
   {
-    title: "5. Host Memory Footprint",
+    title: "5. Applications (first run and warm median)",
+    metrics: [
+      ["imports", "Python 3 module imports"],
+      ["json", "Python 3 JSON + SHA-256 (10k records)"],
+      ["regex", "Python 3 regex (100k log lines)"],
+      ["sqlite", "SQLite insert, index and join (100k rows)"],
+    ].flatMap(([key, label]) =>
+      ["first", "warm"].map((phase) => ({
+        id: `app_${key}_${phase}_ms`,
+        label: `${label} (${phase})`,
+        unit: "ms",
+        higherIsBetter: false,
+        get: (report) => report?.apps?.[key]?.[phase],
+        getNative: (report) => report?.apps?.[key]?.[phase],
+      })),
+    ),
+  },
+  {
+    title: "6. Host Memory Footprint",
     metrics: [
       {
         id: "post_aot_rss_mib",
@@ -1257,9 +1275,15 @@ async function main() {
     return;
   }
 
-  const base = readJsonIfExists(args.base);
-  const head = readJsonIfExists(args.head);
-  const native = readJsonIfExists(args.native);
+  function readBenchmark(file) {
+    if (!file) return null;
+    const report = readJsonIfExists(file);
+    const apps = readJsonIfExists(`${file.slice(0, file.length - path.extname(file).length)}.apps.json`);
+    return apps ? { ...report, apps } : report;
+  }
+  const base = readBenchmark(args.base);
+  const head = readBenchmark(args.head);
+  const native = readBenchmark(args.native);
 
   const md = generateReport({
     base,

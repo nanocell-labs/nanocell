@@ -58,6 +58,8 @@ const CAP_V2: i32 = 1 << 8; // 256
 const CAP_CHAIN: i32 = 1 << 9; // 512
 const CAP_WIDE_MUL: i32 = 1 << 10; // 1024
 const CAP_RELOCATABLE: i32 = 1 << 11; // 2048
+/// Omit `metadata.code.branch_hint` custom section when Wasmtime JIT `branch_hinting` is disabled.
+const CAP_NO_BRANCH_HINT: i32 = 1 << 13; // 8192
 const CAP_SDOT: i32 = 1 << 14; // 16384
 const CAP_HW_MMU: i32 = 1 << 15; // 32768
 /// Drop software `l_jl` instruction countdown in compiled loops (opt-in via `NANOCELL_OS_NO_BUDGET=1`;
@@ -76,6 +78,17 @@ const CAP_HW_MMU_EXACT: i32 = 1 << 19; // 524288
 /// up a lazy compiler: omit the dead `if (cpu == 0) return 0;` warmup shim from `func 0`
 /// and private v2 cluster functions (`kwemu v0.3.2+`; opt-out via `NANOCELL_OS_NO_WARM=0`).
 const CAP_NO_WARM: i32 = 1 << 20; // 1048576
+/// Disable incremental region growth (`findRegion` page-merge & `noteHot` hot-exit
+/// growth) in `kwemu`: compile each hot region once upfront, mark `page_closed`, and
+/// omit per-exit `hits++` / `grow_threshold` growth checks from `chainOut`/`$xfer_exit`
+/// (`kwemu` cap `1 << 21`; opt-in via `NANOCELL_OS_NO_GROW=1`, default OFF so long
+/// loops keep one-shot delayed batched growth).
+const CAP_NO_GROW: i32 = 1 << 21; // 2097152
+/// Single guest vCPU (`cpus == 1`) runtime guarantee (`kwemu` cap `1 << 22`):
+/// even when booting the shared-memory SMP kernel (`vmlinux32-smp.wasm`) for host
+/// I/O, only 1 guest vCPU runs A64 code, so `kwemu` safely elides guest SMP `0xfe`
+/// atomics/fences, enables `memoSymLoad` CSE, and skips cross-CPU `epoch_ptr` polling.
+const CAP_UP: i32 = 1 << 22; // 4194304
 #[cfg(test)]
 const WARM_FLAG: i32 = 1;
 
@@ -111,6 +124,10 @@ fn no_budget_enabled() -> bool {
 
 fn no_warm_enabled() -> bool {
     parse_env_bool(std::env::var("NANOCELL_OS_NO_WARM").ok().as_deref(), true)
+}
+
+fn no_grow_enabled() -> bool {
+    parse_env_bool(std::env::var("NANOCELL_OS_NO_GROW").ok().as_deref(), false)
 }
 
 /// Opt-in / tuning env var for Dual-Speed Cranelift Dynamic JIT Compilation (`0|1`, default OFF).
@@ -453,7 +470,16 @@ fn fast_fp_enabled() -> bool {
     parse_env_bool(std::env::var("NANOCELL_OS_FAST_FP").ok().as_deref(), false)
 }
 
+#[cfg(test)]
 pub(super) fn compute_jit_caps(memory64: bool, has_hw_mmu: bool) -> i32 {
+    compute_jit_caps_for_vcpu_mode(memory64, has_hw_mmu, false)
+}
+
+pub(super) fn compute_jit_caps_for_vcpu_mode(
+    memory64: bool,
+    has_hw_mmu: bool,
+    single_vcpu: bool,
+) -> i32 {
     let mut caps = CAP_AVAILABLE
         | if memory64 { 0 } else { CAP_MEM32 }
         | CAP_SHARED
@@ -471,11 +497,20 @@ pub(super) fn compute_jit_caps(memory64: bool, has_hw_mmu: bool) -> i32 {
     if no_warm_enabled() {
         caps |= CAP_NO_WARM;
     }
+    if no_grow_enabled() {
+        caps |= CAP_NO_GROW;
+    }
+    if single_vcpu {
+        caps |= CAP_UP;
+    }
     if no_budget_enabled() {
         caps |= CAP_NO_BUDGET;
     }
     if fast_fp_enabled() {
         caps |= CAP_FAST_FP;
+    }
+    if !jit_branch_hinting_enabled() {
+        caps |= CAP_NO_BRANCH_HINT;
     }
     caps
 }
@@ -1028,6 +1063,75 @@ fn tier0_jit_engine() -> Result<Engine> {
     cached.clone().map_err(|e| format_err!("{e}"))
 }
 
+fn fast_inline_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_env_bool(
+            std::env::var("NANOCELL_OS_FAST_INLINE").ok().as_deref(),
+            true,
+        )
+    })
+}
+
+fn global_fast_inline_registry() -> &'static Mutex<fast_inline::FastInlineRegistry> {
+    static REG: OnceLock<Mutex<fast_inline::FastInlineRegistry>> = OnceLock::new();
+    static SHEDDER: OnceLock<ShedderId> = OnceLock::new();
+    let reg = REG.get_or_init(|| {
+        let min_hits = std::env::var("NANOCELL_OS_FAST_INLINE_HITS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(fast_inline::FastInlineRegistry::DEFAULT_MIN_EDGE_HITS);
+        Mutex::new(fast_inline::FastInlineRegistry::new(
+            fast_inline::FastInlineRegistry::DEFAULT_MAX_RAW_BYTES,
+            min_hits,
+        ))
+    });
+    let _ = SHEDDER.get_or_init(|| {
+        let shedder = Arc::new(FnShedder::new(
+            STAGE_HOST_CACHES,
+            "fast_inline_ro_wasm_cache",
+            |_target_bytes| lock_or_recover(reg).clear(),
+        ));
+        global_memory_coordinator().register_shedder(shedder)
+    });
+    reg
+}
+
+/// Fast byte-substring prefilter before invoking `wasmparser` for `"kwemu.abi"`.
+#[inline]
+fn may_contain_kwemu_abi(wasm_bytes: &[u8]) -> bool {
+    wasm_bytes
+        .windows(kwemu_meta::KWEMU_ABI_SECTION_NAME.len())
+        .any(|w| w == kwemu_meta::KWEMU_ABI_SECTION_NAME.as_bytes())
+}
+
+/// Attempt to fast-inline a hot cross-module edge `(caller_pc -> callee_pc)` using registered
+/// RO-sealed `"kwemu.abi"` modules, compiling and caching the merged module through the
+/// standard Tier-2 + file-backed `.cwasm` pipeline.
+#[allow(dead_code)]
+pub(crate) fn try_fast_inline_hot_edge(
+    engine: &Engine,
+    caller_pc: u64,
+    callee_pc: u64,
+) -> Option<(Module, JitImportLayout, fast_inline::FastInlineOutput)> {
+    if !fast_inline_enabled() {
+        return None;
+    }
+    let merged = lock_or_recover(global_fast_inline_registry()).note_hot_edge(caller_pc, callee_pc)?;
+    let wasm_hash: [u8; 32] = Sha256::digest(&merged.merged_wasm).into();
+    let canonical_hash = canonical_codegen_wasm_hash(&merged.merged_wasm);
+    let resolved = resolve_or_compile_jit_module(
+        engine,
+        wasm_hash,
+        canonical_hash,
+        canonical_hash.unwrap_or(wasm_hash),
+        &merged.merged_wasm,
+    )
+    .ok()?;
+    Some((resolved.module, resolved.import_layout, merged))
+}
+
 fn parallel_jit_compile_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1259,8 +1363,10 @@ fn compile_first_tier(engine: &Engine, wasm_bytes: &[u8]) -> Result<(FirstTierCo
 
 mod cross_vcpu;
 mod disk_cache;
+pub(crate) mod fast_inline;
 pub(crate) mod kwemu_meta;
 mod probes;
+mod sidecar;
 
 #[allow(unused_imports)]
 pub(crate) use cross_vcpu::{
@@ -2049,6 +2155,7 @@ fn wrap_wave18_slot_func<T: 'static>(
 enum JitSlotTarget {
     Single(Module, JitImportLayout),
     Wave18Aot(Arc<Wave18AotSlot>),
+    Sidecar(Arc<sidecar::SidecarSlot>),
 }
 
 struct PlannedSlotUpdate {
@@ -2127,10 +2234,16 @@ pub(crate) struct JitBudget {
     instances: usize,
     global_instance_cap: usize,
     cross_vcpu_index: Arc<SharedCrossVcpuJitIndex>,
+    sidecar: Option<Arc<sidecar::SidecarEngine>>,
 }
 
 impl Default for JitBudget {
     fn default() -> Self {
+        let sidecar = if sidecar::sidecar_jit_enabled() {
+            sidecar::SidecarEngine::new().ok()
+        } else {
+            None
+        };
         Self {
             live_slots: 0,
             input_bytes: 0,
@@ -2138,6 +2251,7 @@ impl Default for JitBudget {
             instances: 0,
             global_instance_cap: crate::wasm_os::vm::shared_engine_jit_instance_cap(),
             cross_vcpu_index: Arc::new(SharedCrossVcpuJitIndex::new()),
+            sidecar,
         }
     }
 }
@@ -2209,6 +2323,7 @@ struct SharedJitCore {
     tier2_min_bytes: usize,
     budget: Arc<Mutex<JitBudget>>,
     cross_vcpu_index: Arc<SharedCrossVcpuJitIndex>,
+    sidecar: Option<Arc<sidecar::SidecarEngine>>,
     tracker: TaskJitSyncTracker,
     sync_metrics: SyncMetrics,
     dual_speed_metrics: DualSpeedTelemetryCounters,
@@ -2418,7 +2533,10 @@ impl SharedJitState {
         dual_speed_enabled: bool,
         tier2_min_bytes: usize,
     ) -> Self {
-        let cross_vcpu_index = Arc::clone(&lock_or_recover(&budget).cross_vcpu_index);
+        let (cross_vcpu_index, sidecar) = {
+            let b = lock_or_recover(&budget);
+            (Arc::clone(&b.cross_vcpu_index), b.sidecar.clone())
+        };
         Self {
             core: Arc::new(SharedJitCore {
                 vcpu_id,
@@ -2427,6 +2545,7 @@ impl SharedJitState {
                 tier2_min_bytes,
                 budget,
                 cross_vcpu_index,
+                sidecar,
                 tracker: TaskJitSyncTracker::default(),
                 sync_metrics: SyncMetrics::default(),
                 dual_speed_metrics: DualSpeedTelemetryCounters::default(),
@@ -2537,11 +2656,23 @@ impl SharedJitState {
     }
 
     /// Return the `kw_host_jit_caps()` capability bitmask.
+    #[cfg(test)]
     pub(crate) fn caps(&self, has_table: bool, memory64: bool, has_hw_mmu: bool) -> i32 {
+        self.caps_with_vcpu_mode(has_table, memory64, has_hw_mmu, false)
+    }
+
+    /// Return the `kw_host_jit_caps()` capability bitmask with explicit UP (`single_vcpu`) mode.
+    pub(crate) fn caps_with_vcpu_mode(
+        &self,
+        has_table: bool,
+        memory64: bool,
+        has_hw_mmu: bool,
+        single_vcpu: bool,
+    ) -> i32 {
         if !self.core.enabled || !has_table {
             return 0;
         }
-        compute_jit_caps(memory64, has_hw_mmu)
+        compute_jit_caps_for_vcpu_mode(memory64, has_hw_mmu, single_vcpu)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2667,7 +2798,7 @@ impl SharedJitState {
 
     /// Execute a batch of `updates` synchronously when every pending update is either a `Clear`
     /// or a Wave-18 AOT binding (requiring zero Wasm `Instance` allocations).
-    fn execute_inline_batch<T: 'static>(
+    fn execute_inline_batch<T: Send + 'static>(
         &self,
         mut store: impl AsContextMut<Data = T>,
         table: Table,
@@ -2716,6 +2847,22 @@ impl SharedJitState {
                         installed_inline += 1;
                     }
                 }
+            } else if let Some(JitSlotTarget::Sidecar(ref slot_ref)) = u.target {
+                let func = slot_ref.engine.wrap_slot_func(
+                    &mut store,
+                    slot_ref.memory.clone(),
+                    table,
+                    slot_ref.entry_ptr,
+                );
+                if !task_jit.saved_originals.contains_key(&slot)
+                    && let Some(orig) = table.get(&mut store, idx)
+                {
+                    task_jit.saved_originals.insert(slot, orig);
+                }
+                if table.set(&mut store, idx, Ref::Func(Some(func))).is_ok() {
+                    task_jit.cursor.apply_delta_slot(u.delta);
+                    installed_inline += 1;
+                }
             } else if let Some(orig) = task_jit.saved_originals.remove(&slot) {
                 let _ = table.set(&mut store, idx, orig);
             }
@@ -2746,7 +2893,7 @@ impl SharedJitState {
     /// - Returns [`InlineSyncOutcome::NeedsAsyncInstantiation`] only when a new Wasm `Instance`
     ///   must actually be created via [`Self::sync_task_async`].
     #[allow(dead_code)]
-    pub(crate) fn try_sync_task_inline<T: 'static>(
+    pub(crate) fn try_sync_task_inline<T: Send + 'static>(
         &self,
         mut store: impl AsContextMut<Data = T>,
         task_jit: &mut TaskJitState,
@@ -2779,7 +2926,10 @@ impl SharedJitState {
         for u in &task_jit.update_scratch {
             if u.target.is_some()
                 && u.delta.op == SlotDeltaOp::Install
-                && !matches!(u.target, Some(JitSlotTarget::Wave18Aot(_)))
+                && !matches!(
+                    u.target,
+                    Some(JitSlotTarget::Wave18Aot(_) | JitSlotTarget::Sidecar(_))
+                )
             {
                 pending_instances += 1;
             }
@@ -2899,7 +3049,10 @@ impl SharedJitState {
         let all_inline = task_jit.update_scratch.iter().all(|u| {
             u.target.is_none()
                 || u.delta.op == SlotDeltaOp::Clear
-                || matches!(u.target, Some(JitSlotTarget::Wave18Aot(_)))
+                || matches!(
+                    u.target,
+                    Some(JitSlotTarget::Wave18Aot(_) | JitSlotTarget::Sidecar(_))
+                )
         });
         if all_inline {
             let _ = self.execute_inline_batch(&mut store, table, task_jit, target_epoch);
@@ -2980,6 +3133,23 @@ impl SharedJitState {
                             task_jit.cursor.apply_delta_slot(u.delta);
                             inline_installed += 1;
                         }
+                    }
+                }
+                Some(JitSlotTarget::Sidecar(slot_ref)) => {
+                    let func = slot_ref.engine.wrap_slot_func(
+                        &mut store,
+                        slot_ref.memory.clone(),
+                        table,
+                        slot_ref.entry_ptr,
+                    );
+                    if !task_jit.saved_originals.contains_key(&slot)
+                        && let Some(orig) = table.get(&mut store, idx)
+                    {
+                        task_jit.saved_originals.insert(slot, orig);
+                    }
+                    if table.set(&mut store, idx, Ref::Func(Some(func))).is_ok() {
+                        task_jit.cursor.apply_delta_slot(u.delta);
+                        inline_installed += 1;
                     }
                 }
                 Some(JitSlotTarget::Single(module, import_layout)) => {
@@ -3225,6 +3395,84 @@ impl SharedJitState {
             }
 
             let wasm_hash: [u8; 32] = Sha256::digest(wasm_bytes).into();
+
+            // Stock-Cranelift Sidecar JIT fast path (`NANOCELL_OS_SIDECAR_JIT=1`):
+            // bypasses Wasmtime `Module::new`, `wasmparser::Validator`, ELF `.cwasm`
+            // serialization, and `Instance::new`, compiling directly into a native
+            // `CallConv::Tail` W^X code slab with direct `fn_table` tail-chaining.
+            // Falls through cleanly to stock Wasmtime on `guest_va` or unsupported ops.
+            if guest_va.is_none()
+                && let Some(ref sidecar) = self.core.sidecar
+            {
+                match sidecar.compile_or_get(wasm_hash, wasm_bytes) {
+                    Ok((compiled, hit_kind)) => {
+                        let charge_native = if hit_kind == sidecar::SidecarHitKind::MemoryHit {
+                            0
+                        } else {
+                            compiled.native_bytes
+                        };
+                        if charge_native > 0 {
+                            let mut budget = lock_or_recover(&self.core.budget);
+                            if charge_native
+                                > MAX_JIT_NATIVE_BYTES.saturating_sub(budget.native_bytes)
+                            {
+                                return Err(format_err!("guest JIT budget exhausted"));
+                            }
+                            budget.native_bytes += charge_native;
+                            reserved_native_bytes = charge_native;
+                        }
+                        sidecar.set_slot(slot, compiled.entry_ptr);
+                        let func = sidecar.wrap_slot_func(
+                            &mut store,
+                            memory.clone(),
+                            table,
+                            compiled.entry_ptr,
+                        );
+                        if !task_jit.saved_originals.contains_key(&slot)
+                            && let Some(orig) = table.get(&mut store, idx)
+                        {
+                            task_jit.saved_originals.insert(slot, orig);
+                        }
+                        table.set(&mut store, idx, Ref::Func(Some(func)))?;
+                        reserved_native_bytes = 0;
+                        reserved_input_bytes = 0;
+                        reserved_slot = false;
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        let slot_binding = Arc::new(sidecar::SidecarSlot {
+                            engine: Arc::clone(sidecar),
+                            memory: memory.clone(),
+                            entry_ptr: compiled.entry_ptr,
+                        });
+                        let source = match hit_kind {
+                            sidecar::SidecarHitKind::MemoryHit => CompileSource::MemoryHit {
+                                tier: JitTier::Tier1,
+                                semantic_dedup: false,
+                            },
+                            sidecar::SidecarHitKind::DiskHit => CompileSource::DiskHit {
+                                semantic_dedup: false,
+                            },
+                            sidecar::SidecarHitKind::Fresh => CompileSource::Tier1Fallback,
+                        };
+                        self.record_installed_slot(
+                            task_jit,
+                            slot,
+                            wasm_hash,
+                            wasm_hash,
+                            JitTier::Tier1,
+                            JitSlotTarget::Sidecar(slot_binding),
+                            wasm_bytes.len(),
+                            charge_native,
+                            ms,
+                            source,
+                        );
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        sidecar.clear_slot(slot);
+                    }
+                }
+            }
+
             let canonical_hash = canonical_codegen_wasm_hash(wasm_bytes);
 
             let compile_t0 = Instant::now();
@@ -3355,6 +3603,12 @@ impl SharedJitState {
                 ms,
                 source,
             );
+
+            if fast_inline_enabled() && may_contain_kwemu_abi(wasm_bytes) {
+                let norm_bytes = tier1_wasm.as_deref().unwrap_or(wasm_bytes);
+                lock_or_recover(global_fast_inline_registry())
+                    .register_ro_module(wasm_hash, norm_bytes);
+            }
 
             if tier == JitTier::Tier0 {
                 let t1_bytes = tier1_wasm.as_deref().unwrap_or(wasm_bytes);
@@ -3525,6 +3779,9 @@ impl SharedJitState {
     ) {
         if !self.core.enabled {
             return;
+        }
+        if let Some(ref sidecar) = self.core.sidecar {
+            sidecar.clear_slot(slot);
         }
         if let Some(table) = task_jit.table
             && let Some(orig) = task_jit.saved_originals.remove(&slot)

@@ -6,6 +6,7 @@ on:
       - "crates/nanocell-os/**"
       - ".github/workflows/os-bench.yml"
       - "scripts/os-bench-report.mjs"
+      - "scripts/os-apps.json"
       - "scripts/os-bench-report.test.mjs"
   workflow_dispatch:
     inputs:
@@ -37,7 +38,7 @@ jobs:
   os-e2e-bench:
     name: OS E2E Benchmark (Base vs PR vs Native)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 65
     steps:
       - name: Checkout PR head (with history for base worktree)
         uses: actions/checkout@v4
@@ -224,6 +225,48 @@ jobs:
           node scripts/os-bench-report.mjs \
             --run-native /tmp/bench/results/native.json \
             --rounds "${{ steps.refs.outputs.rounds }}"
+
+      - name: Enable ARM64 Debian image provisioning
+        uses: docker/setup-qemu-action@v3
+        continue-on-error: true
+        with:
+          platforms: arm64
+
+      - name: Benchmark applications on native Linux and both guest revisions
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          ROUNDS: ${{ steps.refs.outputs.rounds }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          EROFS: /tmp/bench/apps.erofs
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y erofs-utils sqlite3
+          cargo build --release -p nanocell-os --example os_app_bench
+          cp "$CARGO_TARGET_DIR/release/examples/os_app_bench" /tmp/bench/apps-head
+          APP_OUT=/tmp/bench/results/native.apps.json /tmp/bench/apps-head || echo "::warning::Native app results incomplete"
+          container=$(docker create --platform linux/arm64 debian:bookworm-slim sh -ec '
+            apt-get update
+            apt-get install -y --no-install-recommends python3 sqlite3
+            apt-get clean
+            rm -rf /var/lib/apt/lists/*')
+          trap 'docker rm -f "$container"' EXIT
+          docker start -a "$container"
+          mkdir /tmp/bench/rootfs
+          docker export "$container" | sudo tar -xf - -C /tmp/bench/rootfs
+          sudo mkdir -p /tmp/bench/rootfs/usr/lib
+          printf 'debian\n' | sudo tee /tmp/bench/rootfs/usr/lib/kw-distro >/dev/null
+          sudo mkfs.erofs -L kwroot "$EROFS" /tmp/bench/rootfs
+          cp crates/nanocell-os/examples/os_app_bench.rs /tmp/bench/base-wt/crates/nanocell-os/examples/
+          if (cd /tmp/bench/base-wt && cargo build --release -p nanocell-os --example os_app_bench); then
+            cp "$CARGO_TARGET_DIR/release/examples/os_app_bench" /tmp/bench/apps-base
+          fi
+          run_apps() {
+            APP_OUT="/tmp/bench/results/$1.apps.json" BUNDLE="/tmp/bench/bundles/unkernel-headless-$2.wasm" \
+              timeout 360 "/tmp/bench/apps-$1" || echo "::warning::$1 app results incomplete"
+          }
+          run_apps head "${{ steps.bundles.outputs.head_ver }}"
+          run_apps base "${{ steps.bundles.outputs.base_ver }}"
 
       - name: Generate 3-column Markdown report & Job Summary
         shell: bash
