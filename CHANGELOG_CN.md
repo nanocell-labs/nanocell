@@ -6,6 +6,23 @@
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-30
+
+### Added
+
+- **Stock-Cranelift Sidecar JIT 后端与扁平 `.scbin` 磁盘缓存（`NANOCELL_OS_SIDECAR_JIT=1`，一期，`crates/nanocell-os`）**：
+  - 基于 `Cargo.lock` 中现成的标准 `cranelift-* 0.139.1`（**零修改 `wasmtime`**）新增可选单遍 Wasm → CLIF Sidecar JIT（`wasm_os/jit/sidecar.rs`），绕过 `wasmparser::Validator`、ELF `.cwasm` 序列化与 Wasmtime `Instance::new` 开销。
+  - 使用无 `vmctx` 的原生 Cranelift `CallConv::Tail`（`(ctx, mem_base, ...params) -> i64`）、W^X 可执行代码页（macOS ARM64 `MAP_JIT` / Linux 分页 `mprotect(RW→RX)`）、模块内 PC 相对 `bl`/`b` 直跳、跨模块 `fn_table[slot]` 1 周期原生尾调，以及扁平二进制 `.scbin` 持久化磁盘缓存（磁盘体积较 `.cwasm` 缩小约 4.3–4.6×）。
+- **`os-bench` CI 接入重型 Python 3 与 SQLite E2E 应用基准（`.github/workflows/os-bench.yml`、`crates/nanocell-os/examples/os_app_bench.rs`、`scripts/os-apps.json`、`scripts/os-bench-report.mjs`）**：
+  - 自动构建带 `-L kwroot` 与 `/usr/local/sbin/kw-init` 的 ARM64 Debian EROFS 镜像（预装 `python3` 与 `sqlite3`），在 PR 基准报表中输出 Python 3 模块导入、10k JSON+SHA-256、100k 正则及 100k 行 SQLite 写入/索引/自连接的首次与热态中位数对比。
+
+### Changed
+
+- **升级默认 `@nanocell/unkernel` 内核至 `0.4.0-261229-b3da8be`（`kwemu v0.4.0`，`crates/nanocell-os`）**：
+  - 将 4 个默认内核产物（`unkernel-headless.wasm`、`unkernel-headless-cont.wasm`、`unkernel-micro.wasm`、`unkernel.wasm`）升级至 `0.4.0-261229-b3da8be`，搭载 `kwemu v0.4.0`（PIE 零堆偏移重定位 Wasm、按体积预算的小函数 V2 合批、运行时 `CAP_UP` 单核原子与 epoch 省略、位精确 `FPSR.IXC == 0` 浮点快路径使 `dgemm` 提速 6.4–6.7×、JIT 数据结构与算法优化、大区闭环及 `KV > 0` `optimizeFnBody`）。
+- **Wasmtime JIT 调优、内存回收与 `kwemu.abi` v1 快速内联器（`crates/nanocell-os`）**：
+  - 启用 `parallel_compilation` 与异步 `.cwasm` 落盘、默认关闭 `epoch_interruption`（由 IRQ 兜底）、关闭 Tier-2 branch hinting、接入 `CAP_UP` / `CAP_NO_GROW` / `CAP_NO_BRANCH_HINT` / `CAP_NO_WARM` 与解耦后的 `CAP_RO_ZERO_SMC`、释放 CoW 快照分块并裁剪宿主机 arena、移除废弃 `super_jit` 并新增轻量 `kwemu.abi` v1 跨模块 GPR-local 快速内联器。
+
 ## [0.4.1] - 2026-12-28
 
 ### Changed
