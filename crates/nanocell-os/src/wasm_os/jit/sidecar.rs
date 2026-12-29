@@ -694,7 +694,7 @@ fn build_host_isa() -> Result<Arc<dyn TargetIsa>, SidecarError> {
         .set("regalloc_algorithm", "backtracking")
         .map_err(|e| SidecarError::Codegen(e.to_string()))?;
     flag_builder
-        .set("preserve_frame_pointers", "false")
+        .set("preserve_frame_pointers", "true")
         .map_err(|e| SidecarError::Codegen(e.to_string()))?;
     flag_builder
         .set("enable_probestack", "false")
@@ -3234,6 +3234,7 @@ mod tests {
 
     #[test]
     fn sidecar_scbin_roundtrip_and_libcall_reloc() {
+        let ceil_id = libcall_to_id(LibCall::CeilF64).expect("CeilF64 id");
         let sample = vec![
             CompiledFuncArtifact {
                 code: vec![0x90, 0x90, 0xc3, 0x00],
@@ -3248,9 +3249,7 @@ mod tests {
                         offset: 4,
                         kind: Reloc::Abs8,
                         addend: 0,
-                        target: RelocTarget::LibCall(
-                            libcall_to_id(LibCall::CeilF64).expect("CeilF64 id"),
-                        ),
+                        target: RelocTarget::LibCall(ceil_id),
                     },
                 ],
             },
@@ -3269,11 +3268,13 @@ mod tests {
         assert_eq!(decoded[0].relocs[0].offset, 0);
         assert_eq!(decoded[0].relocs[0].addend, 8);
         assert!(matches!(decoded[0].relocs[0].target, RelocTarget::LocalFunc(1)));
-        assert!(matches!(
-            decoded[0].relocs[1].target,
-            RelocTarget::LibCall(id)
-                if resolve_libcall_id(id).ok() == Some(lib_ceil_f64 as *const () as usize)
-        ));
+        let RelocTarget::LibCall(decoded_id) = decoded[0].relocs[1].target else {
+            panic!("expected LibCall target");
+        };
+        assert_eq!(decoded_id, ceil_id);
+        let addr = resolve_libcall_id(decoded_id).expect("resolve CeilF64");
+        let ceil_fn: unsafe extern "C" fn(f64) -> f64 = unsafe { std::mem::transmute(addr) };
+        assert_eq!(unsafe { ceil_fn(1.25) }, 2.0);
         // Corrupt magic must be rejected cleanly.
         let mut bad = encoded;
         bad[0] ^= 0xff;

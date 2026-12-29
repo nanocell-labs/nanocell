@@ -6,6 +6,7 @@ on:
       - "crates/nanocell-os/**"
       - ".github/workflows/os-bench.yml"
       - "scripts/os-bench-report.mjs"
+      - "scripts/os-apps.json"
       - "scripts/os-bench-report.test.mjs"
   workflow_dispatch:
     inputs:
@@ -37,7 +38,7 @@ jobs:
   os-e2e-bench:
     name: OS E2E Benchmark (Base vs PR vs Native)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 65
     steps:
       - name: Checkout PR head (with history for base worktree)
         uses: actions/checkout@v4
@@ -62,8 +63,8 @@ jobs:
           echo "rounds=${ROUNDS}" >> "$GITHUB_OUTPUT"
           echo "Comparing base ${BASE_REF} (${BASE_SHA}) vs head (${HEAD_SHA}) with rounds=${ROUNDS}"
 
-      - name: Install build tools (lld, gcc, sqlite3)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq lld gcc sqlite3
+      - name: Install build tools (lld, gcc)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lld gcc
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -122,16 +123,15 @@ jobs:
           echo "base_sha256=${BASE_SHA256}" >> "$GITHUB_OUTPUT"
           echo "Bundles: base=${BASE_VER} head=${HEAD_VER}"
 
-      - name: Cache unkernel-headless.wasm and debian.erofs bundles
+      - name: Cache unkernel-headless.wasm bundles
         uses: actions/cache@v4
         with:
           path: /tmp/bench/bundles
-          key: os-bench-unkernel-debian-v1-${{ steps.bundles.outputs.base_ver }}-${{ steps.bundles.outputs.head_ver }}
+          key: os-bench-unkernel-${{ steps.bundles.outputs.base_ver }}-${{ steps.bundles.outputs.head_ver }}
           restore-keys: |
-            os-bench-unkernel-debian-v1-
             os-bench-unkernel-
 
-      - name: Download pinned unkernel-headless.wasm and debian.erofs bundle(s)
+      - name: Download pinned unkernel-headless.wasm bundle(s)
         shell: bash
         run: |
           set -euo pipefail
@@ -163,26 +163,7 @@ jobs:
             echo "ERROR: Failed to download verified unkernel-headless.wasm (${ver})" >&2
             return 1
           }
-          fetch_debian() {
-            local ver="$1"
-            local out="/tmp/bench/bundles/debian-${ver}.erofs"
-            if [ -s "$out" ]; then
-              echo "Cached debian.erofs present: $out"
-              return 0
-            fi
-            local url="https://github.com/nanocell-labs/unkernel/releases/download/v${ver}/debian.erofs"
-            echo "Downloading ${url}..."
-            if curl -fsSL --retry 3 --retry-delay 2 -o "${out}.tmp" "$url"; then
-              mv "${out}.tmp" "$out"
-              ls -lh "$out"
-              return 0
-            fi
-            rm -f "${out}.tmp"
-            echo "::warning::Failed to download debian.erofs (${ver}); Debian E2E workloads will be skipped."
-            return 0
-          }
           fetch_bundle "${{ steps.bundles.outputs.head_ver }}" "${{ steps.bundles.outputs.head_sha256 }}"
-          fetch_debian "${{ steps.bundles.outputs.head_ver }}"
           if [ "${{ steps.bundles.outputs.base_ver }}" != "${{ steps.bundles.outputs.head_ver }}" ]; then
             fetch_bundle "${{ steps.bundles.outputs.base_ver }}" "${{ steps.bundles.outputs.base_sha256 }}"
           fi
@@ -213,14 +194,10 @@ jobs:
           fi
           rm -rf /tmp/bench/cache-base
           mkdir -p /tmp/bench/cache-base
-          DEBIAN_ARGS=(--skip-debian)
-          if [ -s "/tmp/bench/bundles/debian-${{ steps.bundles.outputs.head_ver }}.erofs" ]; then
-            DEBIAN_ARGS=(--distro-path "/tmp/bench/bundles/debian-${{ steps.bundles.outputs.head_ver }}.erofs")
-          fi
           /tmp/bench/os_e2e_bench-base \
             --bundle "/tmp/bench/bundles/unkernel-headless-${{ steps.bundles.outputs.base_ver }}.wasm" \
             --cache-dir /tmp/bench/cache-base \
-            "${DEBIAN_ARGS[@]}" \
+            --skip-debian \
             --rounds "${{ steps.refs.outputs.rounds }}" \
             --json-out /tmp/bench/results/base.json \
             --json-only > /dev/null
@@ -232,14 +209,10 @@ jobs:
           set -euo pipefail
           rm -rf /tmp/bench/cache-head
           mkdir -p /tmp/bench/cache-head
-          DEBIAN_ARGS=(--skip-debian)
-          if [ -s "/tmp/bench/bundles/debian-${{ steps.bundles.outputs.head_ver }}.erofs" ]; then
-            DEBIAN_ARGS=(--distro-path "/tmp/bench/bundles/debian-${{ steps.bundles.outputs.head_ver }}.erofs")
-          fi
           /tmp/bench/os_e2e_bench-head \
             --bundle "/tmp/bench/bundles/unkernel-headless-${{ steps.bundles.outputs.head_ver }}.wasm" \
             --cache-dir /tmp/bench/cache-head \
-            "${DEBIAN_ARGS[@]}" \
+            --skip-debian \
             --rounds "${{ steps.refs.outputs.rounds }}" \
             --json-out /tmp/bench/results/head.json \
             --json-only > /dev/null
@@ -252,6 +225,46 @@ jobs:
           node scripts/os-bench-report.mjs \
             --run-native /tmp/bench/results/native.json \
             --rounds "${{ steps.refs.outputs.rounds }}"
+
+      - name: Enable ARM64 Debian image provisioning
+        uses: docker/setup-qemu-action@v3
+        continue-on-error: true
+        with:
+          platforms: arm64
+
+      - name: Benchmark applications on native Linux and both guest revisions
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          ROUNDS: ${{ steps.refs.outputs.rounds }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          EROFS: /tmp/bench/apps.erofs
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y erofs-utils sqlite3
+          cargo build --release -p nanocell-os --example os_app_bench
+          cp "$CARGO_TARGET_DIR/release/examples/os_app_bench" /tmp/bench/apps-head
+          APP_OUT=/tmp/bench/results/native.apps.json /tmp/bench/apps-head || echo "::warning::Native app results incomplete"
+          container=$(docker create --platform linux/arm64 debian:bookworm-slim sh -ec '
+            apt-get update
+            apt-get install -y --no-install-recommends python3 sqlite3
+            apt-get clean
+            rm -rf /var/lib/apt/lists/*')
+          trap 'docker rm -f "$container"' EXIT
+          docker start -a "$container"
+          mkdir /tmp/bench/rootfs
+          docker export "$container" | sudo tar -xf - -C /tmp/bench/rootfs
+          sudo mkfs.erofs "$EROFS" /tmp/bench/rootfs
+          cp crates/nanocell-os/examples/os_app_bench.rs /tmp/bench/base-wt/crates/nanocell-os/examples/
+          if (cd /tmp/bench/base-wt && cargo build --release -p nanocell-os --example os_app_bench); then
+            cp "$CARGO_TARGET_DIR/release/examples/os_app_bench" /tmp/bench/apps-base
+          fi
+          run_apps() {
+            APP_OUT="/tmp/bench/results/$1.apps.json" BUNDLE="/tmp/bench/bundles/unkernel-headless-$2.wasm" \
+              timeout 360 "/tmp/bench/apps-$1" || echo "::warning::$1 app results incomplete"
+          }
+          run_apps head "${{ steps.bundles.outputs.head_ver }}"
+          run_apps base "${{ steps.bundles.outputs.base_ver }}"
 
       - name: Generate 3-column Markdown report & Job Summary
         shell: bash

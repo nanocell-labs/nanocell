@@ -42,19 +42,6 @@ function findSampleRss(report, needle) {
   return isFinitePositiveOrZero(hit?.resident_mib) ? hit.resident_mib : null;
 }
 
-function findDebianToolMs(report, tools) {
-  const list = report?.real_world_workloads?.debian_dev_tools;
-  if (!Array.isArray(list)) return null;
-  const hit = list.find(
-    (item) =>
-      item &&
-      item.status === "ok" &&
-      tools.includes(item.tool) &&
-      isFinitePositiveOrZero(item.wall_ms),
-  );
-  return hit ? hit.wall_ms : null;
-}
-
 function isFiniteNumber(v) {
   return typeof v === "number" && Number.isFinite(v);
 }
@@ -309,7 +296,25 @@ export const METRIC_SECTIONS = [
     ],
   },
   {
-    title: "5. Host Memory Footprint",
+    title: "5. Applications (first run and warm median)",
+    metrics: [
+      ["imports", "Python 3 module imports"],
+      ["json", "Python 3 JSON + SHA-256 (10k records)"],
+      ["regex", "Python 3 regex (100k log lines)"],
+      ["sqlite", "SQLite insert, index and join (100k rows)"],
+    ].flatMap(([key, label]) =>
+      ["first", "warm"].map((phase) => ({
+        id: `app_${key}_${phase}_ms`,
+        label: `${label} (${phase})`,
+        unit: "ms",
+        higherIsBetter: false,
+        get: (report) => report?.apps?.[key]?.[phase],
+        getNative: (report) => report?.apps?.[key]?.[phase],
+      })),
+    ),
+  },
+  {
+    title: "6. Host Memory Footprint",
     metrics: [
       {
         id: "post_aot_rss_mib",
@@ -342,43 +347,6 @@ export const METRIC_SECTIONS = [
         higherIsBetter: false,
         get: (r) => r?.memory_footprint?.peak_rss_mib,
         getNative: () => null,
-      },
-    ],
-  },
-  {
-    title: "6. Heavy Debian E2E Workloads (`python3`, `sqlite3`, `git` & CoW Disk)",
-    metrics: [
-      {
-        id: "debian_boot_ms",
-        label: "Debian cold boot (`SqliteCowDisk`)",
-        unit: "ms",
-        higherIsBetter: false,
-        get: (r) => r?.sqlite_cow_disk?.debian_boot_ms,
-        getNative: () => null,
-      },
-      {
-        id: "debian_python3_ms",
-        label: "Debian `python3` (2k JSON + SHA-256)",
-        unit: "ms",
-        higherIsBetter: false,
-        get: (r) => findDebianToolMs(r, ["python3"]),
-        getNative: (n) => n?.debian_python3_ms,
-      },
-      {
-        id: "debian_sqlite3_ms",
-        label: "Debian `sqlite3` (2k insert + index + query)",
-        unit: "ms",
-        higherIsBetter: false,
-        get: (r) => findDebianToolMs(r, ["sqlite3", "sqlite3(py)"]),
-        getNative: (n) => n?.debian_sqlite3_ms,
-      },
-      {
-        id: "debian_git_ms",
-        label: "Debian `git` (100-file repo + diff + commit)",
-        unit: "ms",
-        higherIsBetter: false,
-        get: (r) => findDebianToolMs(r, ["git"]),
-        getNative: (n) => n?.debian_git_ms,
       },
     ],
   },
@@ -1222,97 +1190,6 @@ export async function runNativeReference(rounds = 3) {
     const syscallMicro = runNativeSyscallMicrobench(tmpDir, rounds);
     const httpBench = await benchNativeHttp16m(rounds);
 
-    // Heavy dev-tool native references matching `bench_debian_dev_tools` in `os_e2e_bench.rs`
-    let debian_python3_ms = null;
-    try {
-      const pyScript = `python3 -c '
-import hashlib, json
-records = [{"id": i, "tag": f"item_{i%16}", "val": (i * 37) % 997} for i in range(2000)]
-blob = json.dumps(records).encode()
-parsed = json.loads(blob)
-digest = hashlib.sha256(blob).hexdigest()[:12]
-print(len(parsed), digest)
-'`;
-      debian_python3_ms = timeShellMedianMs(pyScript, rounds);
-    } catch {
-      debian_python3_ms = null;
-    }
-
-    let debian_sqlite3_ms = null;
-    try {
-      const dbPath = path.join(tmpDir, "native_bench.db");
-      const hasSqliteCli = (() => {
-        try {
-          execFileSync("sqlite3", ["--version"], { stdio: "ignore" });
-          return true;
-        } catch {
-          return false;
-        }
-      })();
-      if (hasSqliteCli) {
-        const sqlScript = `rm -f '${dbPath}' && sqlite3 '${dbPath}' "
-PRAGMA synchronous = NORMAL;
-CREATE TABLE items(id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, note TEXT);
-WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 2000)
-INSERT INTO items SELECT x, x % 25, (x * 31) % 1000, 'row_' || x FROM cnt;
-CREATE INDEX idx_grp ON items(grp);
-SELECT COUNT(*), SUM(val) FROM items WHERE grp < 10;
-"`;
-        debian_sqlite3_ms = timeShellMedianMs(sqlScript, rounds);
-      } else {
-        const pySqlScript = `rm -f '${dbPath}' && python3 -c '
-import sqlite3
-con = sqlite3.connect("${dbPath}")
-cur = con.cursor()
-cur.execute("PRAGMA synchronous = NORMAL")
-cur.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, note TEXT)")
-cur.executemany(
-    "INSERT INTO items VALUES(?, ?, ?, ?)",
-    ((i, i % 25, (i * 31) % 1000, f"row_{i}") for i in range(1, 2001)),
-)
-cur.execute("CREATE INDEX idx_grp ON items(grp)")
-con.commit()
-cnt, total = cur.execute("SELECT COUNT(*), SUM(val) FROM items WHERE grp < 10").fetchone()
-con.close()
-print(f"{cnt}|{total}")
-'`;
-        debian_sqlite3_ms = timeShellMedianMs(pySqlScript, rounds);
-      }
-    } catch {
-      debian_sqlite3_ms = null;
-    }
-
-    let debian_git_ms = null;
-    try {
-      const gitDir = path.join(tmpDir, "native_git_repo");
-      const gitScript = `
-set -e
-rm -rf '${gitDir}' && mkdir -p '${gitDir}' && cd '${gitDir}'
-git init -q
-git config user.name "Bench"
-git config user.email "bench@nanocell.local"
-i=0
-while [ $i -lt 100 ]; do
-  printf 'module_%03d: line 1\\nvalue=%d\\n' "$i" "$i" > "mod_$i.txt"
-  i=$((i + 1))
-done
-git add .
-git commit -q -m "initial 100 files"
-i=0
-while [ $i -lt 10 ]; do
-  echo "updated=$i" >> "mod_$i.txt"
-  i=$((i + 1))
-done
-git status --short >/dev/null
-git diff --stat >/dev/null
-git commit -q -am "update 10 files"
-git log --oneline | wc -l
-`;
-      debian_git_ms = timeShellMedianMs(gitScript, rounds);
-    } catch {
-      debian_git_ms = null;
-    }
-
     return {
       schema_version: 1,
       host_os: process.platform === "darwin" ? "macos" : process.platform,
@@ -1332,9 +1209,6 @@ git log --oneline | wc -l
       small_read_200_ms,
       tar_workspace_500_ms,
       ...httpBench,
-      debian_python3_ms,
-      debian_sqlite3_ms,
-      debian_git_ms,
     };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1401,9 +1275,15 @@ async function main() {
     return;
   }
 
-  const base = readJsonIfExists(args.base);
-  const head = readJsonIfExists(args.head);
-  const native = readJsonIfExists(args.native);
+  function readBenchmark(file) {
+    if (!file) return null;
+    const report = readJsonIfExists(file);
+    const apps = readJsonIfExists(`${file.slice(0, file.length - path.extname(file).length)}.apps.json`);
+    return apps ? { ...report, apps } : report;
+  }
+  const base = readBenchmark(args.base);
+  const head = readBenchmark(args.head);
+  const native = readBenchmark(args.native);
 
   const md = generateReport({
     base,
