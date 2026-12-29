@@ -3733,8 +3733,24 @@ fn dual_speed_jit_fast_tier0_vs_tier2_hot_engine_compat_and_telemetry() {
     let tier0 = tier0_jit_engine().expect("tier0 engine");
     let (tier2, _inlining_enabled) = tier2_hot_jit_engine_with_info().expect("tier2 engine");
 
-    // Tier-2 hot engine MUST share exact compat tag with `shared_engine()`.
-    assert_eq!(engine_compat_tag(&tier2), engine_compat_tag(&engine));
+    // Tier-2 hot engine (`wasm_branch_hinting(false)` by default) must still be binary
+    // ABI-compatible with `shared_engine()`: verify direct `tier2.precompile_module` output
+    // deserializes cleanly into `shared_engine()` even when its `engine_compat_tag` differs
+    // on non-ABI compiler flags like `branch_hinting`.
+    assert!(
+        !jit_branch_hinting_enabled(),
+        "tier2 branch hinting should default to false"
+    );
+    let probe_pre = tier2
+        .precompile_module(&[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+            0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00, 0x0a, 0x04, 0x01,
+            0x02, 0x00, 0x0b,
+        ])
+        .expect("tier2 probe precompile");
+    // SAFETY: produced in-process by `tier2_hot_jit_engine_with_info()`.
+    unsafe { Module::deserialize(&engine, &probe_pre) }
+        .expect("tier2 probe must deserialize into shared_engine");
 
     // Verify a nontrivial block WITH `metadata.code.branch_hint` compiles cleanly on BOTH
     // Tier-0 (`branch_hinting(false)`) and Tier-2 (`OptLevel::Speed` + `Backtracking`) and

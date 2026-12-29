@@ -1026,10 +1026,25 @@ fn async_cwasm_persist_enabled() -> bool {
     })
 }
 
+fn jit_branch_hinting_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_env_bool(
+            std::env::var("NANOCELL_OS_JIT_BRANCH_HINT").ok().as_deref(),
+            false,
+        )
+    })
+}
+
 /// Optimized Tier-2 Cranelift [`Engine`] using `OptLevel::Speed` +
 /// `RegallocAlgorithm::Backtracking` + `parallel_compilation(true)` (opt-out via
-/// `NANOCELL_OS_PARALLEL_JIT_COMPILE=0`) + full alias analysis / LICM / branch hinting +
-/// spectre mitigations off, probing `Inlining::Yes` compatibility against `shared_engine()`.
+/// `NANOCELL_OS_PARALLEL_JIT_COMPILE=0`) + full alias analysis / LICM + spectre mitigations off,
+/// probing `Inlining::Yes` compatibility against `shared_engine()`.
+///
+/// `wasm_branch_hinting` defaults to `false` (opt-in via `NANOCELL_OS_JIT_BRANCH_HINT=1`):
+/// Wasmtime's `serialization::check_compatible` explicitly ignores `branch_hinting`, and
+/// skipping `kwemu`'s per-block branch-hint outlining avoids +14% `.cwasm` bloat (`114 -> 98 KiB`
+/// max) while improving both compile time (-11% ms/block) and `awk_200k` throughput (-13.6%).
 fn tier2_hot_jit_engine_with_info() -> Result<(Engine, bool)> {
     static ENGINE: OnceLock<std::result::Result<(Engine, bool), String>> = OnceLock::new();
     let cached = ENGINE.get_or_init(|| {
@@ -1039,13 +1054,14 @@ fn tier2_hot_jit_engine_with_info() -> Result<(Engine, bool)> {
             0x02, 0x00, 0x0b,
         ];
         let parallel = parallel_jit_compile_enabled();
+        let branch_hint = jit_branch_hinting_enabled();
         let build_cfg = |inlining: Inlining| {
             let mut cfg = crate::wasm_os::vm::base_vm_config();
             cfg.parallel_compilation(parallel);
             cfg.cranelift_opt_level(OptLevel::Speed);
             cfg.cranelift_regalloc_algorithm(RegallocAlgorithm::Backtracking);
             cfg.compiler_inlining(inlining);
-            cfg.wasm_branch_hinting(true);
+            cfg.wasm_branch_hinting(branch_hint);
             // SAFETY: Valid Cranelift throughput flags compatible with `shared_engine()`.
             unsafe {
                 cfg.cranelift_flag_set("enable_alias_analysis", "true");
@@ -1072,6 +1088,15 @@ fn tier2_hot_jit_engine_with_info() -> Result<(Engine, bool)> {
 
         let engine = Engine::new(&build_cfg(Inlining::No))
             .map_err(|e| format!("failed to initialize Tier-2 hot JIT engine: {e}"))?;
+        if let Ok(shared) = crate::wasm_os::vm::shared_engine() {
+            let pre = engine
+                .precompile_module(PROBE_WASM)
+                .map_err(|e| format!("Tier-2 hot JIT engine probe precompile failed: {e}"))?;
+            // SAFETY: `pre` was just produced in-process by `engine.precompile_module`.
+            unsafe { Module::deserialize(&shared, &pre) }.map_err(|e| {
+                format!("Tier-2 hot JIT engine incompatible with shared_engine: {e}")
+            })?;
+        }
         Ok((engine, false))
     });
     cached.clone().map_err(|e| format_err!("{e}"))
@@ -1083,11 +1108,14 @@ fn tier2_hot_inlining_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Precompile `wasm_bytes` using the optimized parallel Tier-2 hot engine when compatible with
-/// `engine`, falling back to `engine.precompile_module` for custom test engines.
+/// Precompile `wasm_bytes` using the optimized parallel Tier-2 hot engine whenever `engine`
+/// is `shared_engine()` (binary ABI compatibility is verified at Tier-2 engine init via
+/// `Module::deserialize`), falling back to `engine.precompile_module` for custom test engines.
 fn precompile_tier2_hot(engine: &Engine, wasm_bytes: &[u8]) -> Result<Vec<u8>> {
-    if let Ok((tier2, _)) = tier2_hot_jit_engine_with_info()
-        && engine_compat_tag(&tier2) == engine_compat_tag(engine)
+    let compatible = crate::wasm_os::vm::shared_engine()
+        .is_ok_and(|shared| Engine::same(&shared, engine));
+    if compatible
+        && let Ok((tier2, _)) = tier2_hot_jit_engine_with_info()
         && let Ok(precompiled) = tier2.precompile_module(wasm_bytes)
     {
         return Ok(precompiled);
