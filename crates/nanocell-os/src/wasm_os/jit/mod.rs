@@ -926,6 +926,43 @@ impl GlobalJitModuleCache {
             }
         }
     }
+
+    /// Replace an existing Tier-1 anonymous `Module` in-place with an OS-reclaimable
+    /// file-backed `Module` after async `.cwasm` disk persistence completes.
+    fn upgrade_to_file_backed(
+        &mut self,
+        engine: &Engine,
+        semantic_hash: [u8; 32],
+        fb_module: Module,
+    ) -> bool {
+        let key = GlobalJitCacheKey {
+            engine_id: engine_id_for(engine),
+            tier: JitTier::Tier1,
+            semantic_hash,
+        };
+        let Some(entry) = self.map.get_mut(&key) else {
+            return false;
+        };
+        if !Engine::same(entry.cached.module.engine(), engine) {
+            return false;
+        }
+        let new_bytes = accounted_module_native_bytes(&fb_module, true);
+        self.total_native_bytes = self
+            .total_native_bytes
+            .saturating_sub(entry.cached.native_bytes)
+            .saturating_add(new_bytes);
+        entry.cached.module = fb_module;
+        entry.cached.native_bytes = new_bytes;
+        true
+    }
+}
+
+pub(super) fn upgrade_global_jit_entry_to_file_backed(
+    engine: &Engine,
+    semantic_hash: [u8; 32],
+    fb_module: Module,
+) -> bool {
+    lock_or_recover(global_jit_cache()).upgrade_to_file_backed(engine, semantic_hash, fb_module)
 }
 
 static GLOBAL_JIT_CACHE: OnceLock<Mutex<GlobalJitModuleCache>> = OnceLock::new();
@@ -1014,6 +1051,66 @@ fn parallel_jit_compile_enabled() -> bool {
     })
 }
 
+/// Select the bounded Rayon thread count for parallel Tier-2 guest JIT compilation.
+///
+/// Defaults to `2` on multi-core hosts (override via `NANOCELL_OS_JIT_COMPILE_THREADS`, or
+/// fallback to `RAYON_NUM_THREADS`) so multi-function `kwemu` modules compile in parallel
+/// without spawning Wasmtime's default 10-16 thread global Rayon pool and its per-thread
+/// Cranelift allocator arenas.
+fn select_jit_compile_rayon_threads(
+    jit_threads_env: Option<&str>,
+    rayon_env: Option<&str>,
+    host_cpus: usize,
+) -> usize {
+    let cap = host_cpus.clamp(1, 16);
+    for raw in [jit_threads_env, rayon_env].into_iter().flatten() {
+        if let Ok(n) = raw.trim().parse::<usize>()
+            && n >= 1
+        {
+            return n.clamp(1, cap);
+        }
+    }
+    host_cpus.clamp(1, 2)
+}
+
+fn jit_compile_rayon_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let host_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let jit_env = std::env::var("NANOCELL_OS_JIT_COMPILE_THREADS").ok();
+        let rayon_env = std::env::var("RAYON_NUM_THREADS").ok();
+        select_jit_compile_rayon_threads(jit_env.as_deref(), rayon_env.as_deref(), host_cpus)
+    })
+}
+
+/// Dedicated bounded Rayon pool for parallel guest JIT compilation so Wasmtime never
+/// initializes the unbounded process-wide global Rayon thread pool.
+fn jit_compile_rayon_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = jit_compile_rayon_threads();
+        if !parallel_jit_compile_enabled() || threads <= 1 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("nanocell-jit-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+fn run_in_jit_compile_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    if let Some(pool) = jit_compile_rayon_pool() {
+        pool.install(f)
+    } else {
+        f()
+    }
+}
+
 fn async_cwasm_persist_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1053,7 +1150,7 @@ fn tier2_hot_jit_engine_with_info() -> Result<(Engine, bool)> {
             0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00, 0x0a, 0x04, 0x01,
             0x02, 0x00, 0x0b,
         ];
-        let parallel = parallel_jit_compile_enabled();
+        let parallel = parallel_jit_compile_enabled() && jit_compile_rayon_pool().is_some();
         let branch_hint = jit_branch_hinting_enabled();
         let build_cfg = |inlining: Inlining| {
             let mut cfg = crate::wasm_os::vm::base_vm_config();
@@ -1079,7 +1176,7 @@ fn tier2_hot_jit_engine_with_info() -> Result<(Engine, bool)> {
         // `shared_engine()`'s `Inlining::No` so zero-copy `Module::deserialize_file` always works.
         if let Ok(shared) = crate::wasm_os::vm::shared_engine()
             && let Ok(cand) = Engine::new(&build_cfg(Inlining::Yes))
-            && let Ok(pre) = cand.precompile_module(PROBE_WASM)
+            && let Ok(pre) = run_in_jit_compile_pool(|| cand.precompile_module(PROBE_WASM))
             // SAFETY: `pre` was just produced in-process by `cand.precompile_module`.
             && unsafe { Module::deserialize(&shared, &pre) }.is_ok()
         {
@@ -1089,8 +1186,7 @@ fn tier2_hot_jit_engine_with_info() -> Result<(Engine, bool)> {
         let engine = Engine::new(&build_cfg(Inlining::No))
             .map_err(|e| format!("failed to initialize Tier-2 hot JIT engine: {e}"))?;
         if let Ok(shared) = crate::wasm_os::vm::shared_engine() {
-            let pre = engine
-                .precompile_module(PROBE_WASM)
+            let pre = run_in_jit_compile_pool(|| engine.precompile_module(PROBE_WASM))
                 .map_err(|e| format!("Tier-2 hot JIT engine probe precompile failed: {e}"))?;
             // SAFETY: `pre` was just produced in-process by `engine.precompile_module`.
             unsafe { Module::deserialize(&shared, &pre) }.map_err(|e| {
@@ -1116,7 +1212,7 @@ fn precompile_tier2_hot(engine: &Engine, wasm_bytes: &[u8]) -> Result<Vec<u8>> {
         .is_ok_and(|shared| Engine::same(&shared, engine));
     if compatible
         && let Ok((tier2, _)) = tier2_hot_jit_engine_with_info()
-        && let Ok(precompiled) = tier2.precompile_module(wasm_bytes)
+        && let Ok(precompiled) = run_in_jit_compile_pool(|| tier2.precompile_module(wasm_bytes))
     {
         return Ok(precompiled);
     }
@@ -1840,12 +1936,13 @@ fn resolve_or_compile_jit_module(
             return Err(err);
         }
     };
-    let (module, tier, file_backed) = match first_tier {
+    let (module, tier, file_backed, pending_async_precompiled) = match first_tier {
         FirstTierCompile::PrecompiledTier2 { precompiled } => {
             if async_cwasm_persist_enabled() {
                 // Fast foreground path: deserialize directly in-memory with zero disk syscalls
-                // on the vCPU thread, and hand the precompiled bytes to the background disk
-                // writer so warm restarts get zero-compile file-backed `.cwasm` hits.
+                // on the vCPU thread, then hand the precompiled bytes to the background disk
+                // writer right after inserting into `GLOBAL_JIT_CACHE` so it can persist and
+                // upgrade the cache entry in-place to an OS-reclaimable file-backed mapping.
                 // SAFETY: `precompiled` was just produced in-process by `precompile_tier2_hot`.
                 let module = match unsafe { Module::deserialize(engine, &precompiled) } {
                     Ok(m) => m,
@@ -1854,16 +1951,15 @@ fn resolve_or_compile_jit_module(
                         return Err(err);
                     }
                 };
-                enqueue_async_cwasm_persist(engine, semantic_hash, precompiled);
-                (module, JitTier::Tier1, false)
+                (module, JitTier::Tier1, false, Some(precompiled))
             } else if let Some(fb) =
                 persist_and_load_file_backed_cwasm(engine, &semantic_hash, &precompiled)
             {
-                (fb, JitTier::Tier1, true)
+                (fb, JitTier::Tier1, true, None)
             } else {
                 // SAFETY: `precompiled` was just produced in-process by `precompile_tier2_hot`.
                 match unsafe { Module::deserialize(engine, &precompiled) } {
-                    Ok(m) => (m, JitTier::Tier1, false),
+                    Ok(m) => (m, JitTier::Tier1, false, None),
                     Err(err) => {
                         lock_or_recover(global_jit_cache()).record_failure(wasm_hash);
                         return Err(err);
@@ -1879,15 +1975,15 @@ fn resolve_or_compile_jit_module(
                 && let Some(fb) =
                     persist_and_load_file_backed_cwasm(engine, &semantic_hash, &precompiled)
             {
-                (fb, JitTier::Tier1, true)
+                (fb, JitTier::Tier1, true, None)
             } else {
-                (module, JitTier::Tier1, false)
+                (module, JitTier::Tier1, false, None)
             }
         }
         FirstTierCompile::Loaded {
             module,
             tier: JitTier::Tier0,
-        } => (module, JitTier::Tier0, false),
+        } => (module, JitTier::Tier0, false, None),
     };
     let import_layout = match inspect_jit_import_layout(&module) {
         Ok(layout) => layout,
@@ -1907,6 +2003,9 @@ fn resolve_or_compile_jit_module(
             raw_wasm_hash: wasm_hash,
         };
         gcache.insert(semantic_hash, entry);
+    }
+    if let Some(precompiled) = pending_async_precompiled {
+        enqueue_async_cwasm_persist(engine, semantic_hash, precompiled);
     }
     let source = match tier {
         JitTier::Tier0 => CompileSource::Tier0Compiled,

@@ -1126,8 +1126,10 @@ pub(super) fn build_pooling_allocation_config_with_env(
             // return to the free list without stalling on PoolConcurrencyLimitError flushes.
             .decommit_batch_size((total_memories as usize / 2).clamp(1, 2));
     } else if is_large {
-        // 4+ GiB host profile: generous core-instance, table, and async-fiber pools for
-        // high-concurrency micro-VM fleets and heavy guest JIT module instantiation.
+        // 4+ GiB host profile: generous core-instance, table, and async-fiber slot limits for
+        // high-concurrency micro-VM fleets, while bounding idle resident retention to ~2–3 MiB
+        // total (32 KiB stack / 64 KiB 1-Wasm-page memory / 32 KiB table × 32 warm slots) so
+        // hot slot reuse still resets via fast memset without pinning 20+ MiB after VM stop.
         let capped_vms = vms.min(64);
         let total_memories = (capped_vms.saturating_mul(2)).clamp(8, 32);
         cfg.total_core_instances((capped_vms.saturating_mul(256)).clamp(256, 4096))
@@ -1140,13 +1142,14 @@ pub(super) fn build_pooling_allocation_config_with_env(
             .max_tables_per_module(2)
             .table_elements(65_536)
             .total_stacks((capped_vms.saturating_mul(96)).clamp(128, 2048))
-            .async_stack_keep_resident(64 * 1024)
-            .linear_memory_keep_resident(256 * 1024)
-            .table_keep_resident(128 * 1024)
-            .max_unused_warm_slots(128)
+            .async_stack_keep_resident(32 * 1024)
+            .linear_memory_keep_resident(64 * 1024)
+            .table_keep_resident(32 * 1024)
+            .max_unused_warm_slots(32)
             .decommit_batch_size((total_memories as usize / 2).clamp(1, 4));
     } else {
-        // Medium host profile (1..4 GiB or unknown host RAM): balanced pool headroom.
+        // Medium host profile (1..4 GiB or unknown host RAM): balanced pool headroom with tight
+        // idle resident page retention (~1–2 MiB ceiling).
         let capped_vms = vms.min(16);
         let total_memories = (capped_vms.saturating_mul(2)).clamp(4, 16);
         cfg.total_core_instances((capped_vms.saturating_mul(128)).clamp(128, 1024))
@@ -1160,9 +1163,9 @@ pub(super) fn build_pooling_allocation_config_with_env(
             .table_elements(65_536)
             .total_stacks((capped_vms.saturating_mul(64)).clamp(64, 512))
             .async_stack_keep_resident(32 * 1024)
-            .linear_memory_keep_resident(64 * 1024)
-            .table_keep_resident(64 * 1024)
-            .max_unused_warm_slots(64)
+            .linear_memory_keep_resident(32 * 1024)
+            .table_keep_resident(16 * 1024)
+            .max_unused_warm_slots(16)
             .decommit_batch_size((total_memories as usize / 2).clamp(1, 2));
     }
 

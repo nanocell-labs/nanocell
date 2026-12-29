@@ -1349,8 +1349,8 @@ fn pooling_allocation_config_auto_tunes_across_ram_tiers_and_env_override() {
     assert_eq!(large.get_total_tables(), 192);
     assert_eq!(large.get_table_elements(), 65_536);
     assert_eq!(large.get_total_stacks(), 384);
-    assert!(large.get_async_stack_keep_resident() >= 64 * 1024);
-    assert!(large.get_max_unused_warm_slots() >= 64);
+    assert_eq!(large.get_async_stack_keep_resident(), 32 * 1024);
+    assert_eq!(large.get_max_unused_warm_slots(), 32);
 }
 
 fn build_pooling_shared_async_probe_wasm() -> Vec<u8> {

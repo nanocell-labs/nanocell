@@ -39,13 +39,91 @@ pub(crate) struct VmSnapshot {
     pub net_mac: Option<[u8; 6]>,
     pub shell_path: String,
     /// Non-zero 64 KiB guest memory chunks `(chunk_index, bytes)`.
+    /// Cleared after the sparse `.raw` CoW sidecar is materialized on Unix so process-wide
+    /// snapshot caches and [`SharedVmTemplate`] do not retain ~25–30 MiB of dead heap buffers
+    /// per warm profile.
     pub chunks: Vec<(u32, Box<[u8; SNAPSHOT_CHUNK_SIZE]>)>,
+    /// Ascending indices of non-zero 64 KiB chunks. Retained even when `chunks` is cleared so
+    /// hole reclamation (`advise_reclaim_unused_holes`), DAX overlap checks, and `.raw`
+    /// fallback restores know the exact sparse layout without holding chunk payloads in RAM.
+    pub populated_chunk_indices: Vec<u32>,
 }
 
 impl VmSnapshot {
+    /// Number of non-zero 64 KiB chunks in this snapshot (preserved after `.raw` offload).
+    #[cfg(test)]
+    pub(crate) fn populated_chunk_count(&self) -> usize {
+        if !self.chunks.is_empty() {
+            self.chunks.len()
+        } else {
+            self.populated_chunk_indices.len()
+        }
+    }
+
+    /// True when chunk payloads have been released because a `.raw` CoW backing image holds
+    /// the guest memory bytes on disk.
+    pub(crate) fn is_metadata_only(&self) -> bool {
+        self.chunks.is_empty() && !self.populated_chunk_indices.is_empty()
+    }
+
+    /// Iterate over all non-zero 64 KiB chunk indices in ascending order whether chunk
+    /// payloads are still in RAM or offloaded to the `.raw` CoW sidecar.
+    pub(crate) fn populated_indices(&self) -> impl Iterator<Item = u32> + '_ {
+        let from_chunks = !self.chunks.is_empty();
+        let chunks_slice = if from_chunks {
+            self.chunks.as_slice()
+        } else {
+            &[]
+        };
+        let indices_slice = if from_chunks {
+            &[][..]
+        } else {
+            self.populated_chunk_indices.as_slice()
+        };
+        chunks_slice
+            .iter()
+            .map(|(idx, _)| *idx)
+            .chain(indices_slice.iter().copied())
+    }
+
+    /// Clone metadata and populated chunk indices while dropping the multi-MiB `chunks`
+    /// payloads once a `.raw` CoW backing file is materialized on disk.
+    pub(crate) fn to_cow_metadata_only(&self) -> Self {
+        let populated_chunk_indices = if !self.populated_chunk_indices.is_empty() {
+            self.populated_chunk_indices.clone()
+        } else {
+            self.chunks.iter().map(|(idx, _)| *idx).collect()
+        };
+        Self {
+            fingerprint: self.fingerprint.clone(),
+            cpus: self.cpus,
+            memory_bytes: self.memory_bytes,
+            monotonic_ns: self.monotonic_ns,
+            vsock_guest_cid: self.vsock_guest_cid,
+            vsock_rx_max: self.vsock_rx_max,
+            net_mac: self.net_mac,
+            shell_path: self.shell_path.clone(),
+            chunks: Vec::new(),
+            populated_chunk_indices,
+        }
+    }
+
+    /// Consume `self` and drop the multi-MiB `chunks` payloads while retaining metadata and
+    /// `populated_chunk_indices`.
+    #[cfg(unix)]
+    pub(crate) fn into_cow_metadata_only(mut self) -> Self {
+        if self.populated_chunk_indices.is_empty() && !self.chunks.is_empty() {
+            self.populated_chunk_indices = self.chunks.iter().map(|(idx, _)| *idx).collect();
+        }
+        self.chunks.clear();
+        self.chunks.shrink_to_fit();
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn active_bytes(&self) -> usize {
-        self.chunks.len().saturating_mul(SNAPSHOT_CHUNK_SIZE)
+        self.populated_chunk_count()
+            .saturating_mul(SNAPSHOT_CHUNK_SIZE)
     }
 }
 
@@ -490,6 +568,9 @@ pub(crate) fn write_cow_raw_image(raw_path: &Path, snap: &VmSnapshot) -> Result<
     if snap.memory_bytes == 0 || !snap.memory_bytes.is_multiple_of(SNAPSHOT_CHUNK_SIZE) {
         bail!("invalid snapshot memory size {}", snap.memory_bytes);
     }
+    if snap.is_metadata_only() {
+        bail!("cannot materialize CoW raw image from metadata-only VmSnapshot");
+    }
     let mut tmp = create_private_tempfile_for(raw_path)?;
     {
         let f = tmp.as_file_mut();
@@ -542,34 +623,110 @@ pub(crate) unsafe fn map_cow_snapshot_into_memory(
 }
 
 /// Look up a warm-boot base snapshot in process memory first, then on disk under `cache_root`.
+///
+/// On Unix, once the sparse `.raw` CoW backing sidecar is materialized on disk, both the
+/// returned snapshot and the in-memory cache retain only metadata + `populated_chunk_indices`
+/// (dropping the ~25–30 MiB heap `chunks` Vec). If the `.raw` sidecar already exists on disk,
+/// the `.ncsnap` file is validated in streaming mode with a single 64 KiB scratch buffer so
+/// the chunk payloads are never even allocated in heap memory.
 pub(crate) fn load_warm_snapshot(cache_root: &Path, key: &str) -> Option<Arc<VmSnapshot>> {
+    let raw = cow_raw_path(cache_root, key);
     if let Some(hit) = lock_or_recover(memory_snapshot_cache()).get(cache_root, key) {
-        return Some(hit);
+        // Self-heal if a cached metadata-only entry's `.raw` sidecar was removed externally.
+        if !hit.is_metadata_only()
+            || fs::metadata(&raw)
+                .ok()
+                .is_some_and(|m| m.len() == hit.memory_bytes as u64)
+        {
+            return Some(hit);
+        }
     }
     let path = snapshot_file_path(cache_root, key);
+    #[cfg(unix)]
+    let raw_ready_len = fs::metadata(&raw).ok().map(|m| m.len());
+    #[cfg(not(unix))]
+    let raw_ready_len: Option<u64> = None;
+
+    // On Unix when `.raw` already exists, verify `.ncsnap` without retaining chunk payloads
+    // (~0 MiB heap instead of ~28 MiB transient + retained).
+    if let Some(raw_len) = raw_ready_len
+        && let Ok((meta_snap, _)) =
+            read_snapshot_file_with_meta_mode(&path, key, false)
+        && meta_snap.memory_bytes as u64 == raw_len
+    {
+        let snap = Arc::new(meta_snap);
+        lock_or_recover(memory_snapshot_cache()).insert(
+            cache_root,
+            key.to_string(),
+            Arc::clone(&snap),
+        );
+        return Some(snap);
+    }
+
     let snap = match read_snapshot_file(&path, key) {
-        Ok(s) => Arc::new(s),
+        Ok(s) => s,
         Err(_) => return None,
     };
-    // Lazily materialize sparse CoW `.raw` sidecar if absent so subsequent boots can mmap it.
-    let raw = cow_raw_path(cache_root, key);
-    if !raw.exists() {
-        let _ = write_cow_raw_image(&raw, &snap);
-    }
+    // Lazily materialize sparse CoW `.raw` sidecar if absent or mismatched in length so
+    // subsequent boots can mmap it directly.
+    let raw_ok = if fs::metadata(&raw)
+        .ok()
+        .is_some_and(|m| m.len() == snap.memory_bytes as u64)
+    {
+        true
+    } else {
+        write_cow_raw_image(&raw, &snap).is_ok()
+    };
+    #[cfg(unix)]
+    let snap = if raw_ok {
+        snap.into_cow_metadata_only()
+    } else {
+        snap
+    };
+    #[cfg(not(unix))]
+    let _ = raw_ok;
+    let snap = Arc::new(snap);
     lock_or_recover(memory_snapshot_cache()).insert(cache_root, key.to_string(), Arc::clone(&snap));
     Some(snap)
 }
 
 /// Store a warm-boot base snapshot in process memory and persist atomically and durably to disk.
 ///
+/// On Unix, once the sparse `.raw` CoW sidecar is materialized on disk, the cached and
+/// returned `Arc<VmSnapshot>` drops its ~25–30 MiB `chunks` payload vector while preserving
+/// all metadata and `populated_chunk_indices`.
+///
 /// Warm snapshots are atomic and durable best-effort performance caches: disk persistence
 /// failures are ignored so VM startup always succeeds and falls back to cold boot if needed.
-pub(crate) fn store_warm_snapshot(cache_root: &Path, key: &str, snap: Arc<VmSnapshot>) {
-    lock_or_recover(memory_snapshot_cache()).insert(cache_root, key.to_string(), Arc::clone(&snap));
+pub(crate) fn store_warm_snapshot(
+    cache_root: &Path,
+    key: &str,
+    snap: Arc<VmSnapshot>,
+) -> Arc<VmSnapshot> {
     let path = snapshot_file_path(cache_root, key);
     let _ = write_snapshot_file(&path, key, &snap);
     let raw = cow_raw_path(cache_root, key);
-    let _ = write_cow_raw_image(&raw, &snap);
+    let raw_ok = write_cow_raw_image(&raw, &snap).is_ok()
+        || fs::metadata(&raw)
+            .ok()
+            .is_some_and(|m| m.len() == snap.memory_bytes as u64);
+    #[cfg(unix)]
+    let cached = if raw_ok && !snap.chunks.is_empty() {
+        Arc::new(snap.to_cow_metadata_only())
+    } else {
+        snap
+    };
+    #[cfg(not(unix))]
+    let cached = {
+        let _ = raw_ok;
+        snap
+    };
+    lock_or_recover(memory_snapshot_cache()).insert(
+        cache_root,
+        key.to_string(),
+        Arc::clone(&cached),
+    );
+    cached
 }
 
 /// Write a warm-boot snapshot file atomically and durably (temp file + `sync_all` + atomic
@@ -634,6 +791,14 @@ fn read_snapshot_file_with_meta(
     path: &Path,
     expected_key: &str,
 ) -> Result<(VmSnapshot, Option<SnapshotLayerMeta>)> {
+    read_snapshot_file_with_meta_mode(path, expected_key, true)
+}
+
+fn read_snapshot_file_with_meta_mode(
+    path: &Path,
+    expected_key: &str,
+    keep_chunks: bool,
+) -> Result<(VmSnapshot, Option<SnapshotLayerMeta>)> {
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut f = BufReader::with_capacity(256 * 1024, file);
@@ -683,7 +848,17 @@ fn read_snapshot_file_with_meta(
         bail!("snapshot file truncated or trailing bytes (got {file_len}, expected {expected_len})");
     }
 
-    let mut chunks = Vec::with_capacity(chunk_count);
+    let mut chunks = if keep_chunks {
+        Vec::with_capacity(chunk_count)
+    } else {
+        Vec::new()
+    };
+    let mut populated_chunk_indices = Vec::with_capacity(chunk_count);
+    let mut scratch = if keep_chunks {
+        None
+    } else {
+        Some(Box::new([0u8; SNAPSHOT_CHUNK_SIZE]))
+    };
     let mut idx_bytes = [0u8; 4];
     let mut prev_idx: Option<u32> = None;
     let mut checksum = FNV1A_64_OFFSET_BASIS;
@@ -697,11 +872,19 @@ fn read_snapshot_file_with_meta(
             bail!("snapshot chunk index {idx} is duplicate or out of order");
         }
         prev_idx = Some(idx);
-        let mut buf = Box::new([0u8; SNAPSHOT_CHUNK_SIZE]);
-        f.read_exact(&mut buf[..])?;
-        checksum = fnv1a_update(checksum, &idx_bytes);
-        checksum = fnv1a_update(checksum, &buf[..]);
-        chunks.push((idx, buf));
+        populated_chunk_indices.push(idx);
+        if keep_chunks {
+            let mut buf = Box::new([0u8; SNAPSHOT_CHUNK_SIZE]);
+            f.read_exact(&mut buf[..])?;
+            checksum = fnv1a_update(checksum, &idx_bytes);
+            checksum = fnv1a_update(checksum, &buf[..]);
+            chunks.push((idx, buf));
+        } else {
+            let buf = scratch.as_mut().expect("scratch buffer allocated");
+            f.read_exact(&mut buf[..])?;
+            checksum = fnv1a_update(checksum, &idx_bytes);
+            checksum = fnv1a_update(checksum, &buf[..]);
+        }
     }
     if checksum != hdr.chunks_checksum {
         bail!(
@@ -721,6 +904,7 @@ fn read_snapshot_file_with_meta(
             net_mac: hdr.net_mac,
             shell_path: hdr.shell_path,
             chunks,
+            populated_chunk_indices,
         },
         hdr.layer_meta,
     ))
@@ -854,6 +1038,7 @@ mod tests {
             net_mac: Some([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
             shell_path: "/bin/sh".to_string(),
             chunks: vec![(5, chunk)],
+            populated_chunk_indices: vec![5],
         };
 
         write_snapshot_file(&path, "key-abc", &snap).unwrap();
@@ -880,6 +1065,7 @@ mod tests {
     }
 
     fn make_test_snap(chunks: Vec<(u32, Box<[u8; SNAPSHOT_CHUNK_SIZE]>)>) -> VmSnapshot {
+        let populated_chunk_indices = chunks.iter().map(|(i, _)| *i).collect();
         VmSnapshot {
             fingerprint: "Linux version 7.0-unkernel".to_string(),
             cpus: 1,
@@ -890,6 +1076,7 @@ mod tests {
             net_mac: None,
             shell_path: "/bin/sh".to_string(),
             chunks,
+            populated_chunk_indices,
         }
     }
 
@@ -1038,6 +1225,7 @@ mod tests {
             net_mac: None,
             shell_path: "/bin/sh".to_string(),
             chunks: vec![(0, c0), (3, c3)],
+            populated_chunk_indices: vec![0, 3],
         };
 
         write_cow_raw_image(&raw_path, &snap).unwrap();
@@ -1168,6 +1356,7 @@ mod tests {
             net_mac: Some([0x52, 0x54, 0x00, 0xde, 0xbe, 0x01]),
             shell_path: "/bin/bash".to_string(),
             chunks: vec![(0, c0), (15, c15)],
+            populated_chunk_indices: vec![0, 15],
         };
 
         // Safety contract: refusing to write a layered snapshot if mutable data disk wasn't excluded.
@@ -1229,6 +1418,7 @@ mod tests {
             net_mac: None,
             shell_path: "/bin/sh".to_string(),
             chunks: vec![(0, c0), (7, c7)],
+            populated_chunk_indices: vec![0, 7],
         };
 
         let (_snap_path, raw_path) =
@@ -1286,5 +1476,57 @@ mod tests {
         assert_eq!(backing[0], 0xA1);
         assert_eq!(backing[3 * SNAPSHOT_CHUNK_SIZE + 17], 0);
         assert_eq!(backing[7 * SNAPSHOT_CHUNK_SIZE + 4096], 0xC3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_snapshot_releases_chunks_after_cow_raw_materialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "warm-meta-only-test-key";
+        let mut c0 = Box::new([0u8; SNAPSHOT_CHUNK_SIZE]);
+        c0[0] = 0x5A;
+        let mut c3 = Box::new([0u8; SNAPSHOT_CHUNK_SIZE]);
+        c3[123] = 0xA5;
+
+        let snap = Arc::new(VmSnapshot {
+            fingerprint: "Linux version 7.4-unkernel".to_string(),
+            cpus: 1,
+            memory_bytes: 4 * SNAPSHOT_CHUNK_SIZE,
+            monotonic_ns: 777,
+            vsock_guest_cid: 3,
+            vsock_rx_max: 65_536,
+            net_mac: None,
+            shell_path: "/bin/sh".to_string(),
+            chunks: vec![(0, c0), (3, c3)],
+            populated_chunk_indices: vec![0, 3],
+        });
+
+        let stored = store_warm_snapshot(dir.path(), key, snap);
+        assert!(stored.chunks.is_empty(), "stored warm snapshot should drop heap chunks");
+        assert!(stored.is_metadata_only());
+        assert_eq!(stored.populated_indices().collect::<Vec<_>>(), vec![0, 3]);
+        assert_eq!(stored.active_bytes(), 2 * SNAPSHOT_CHUNK_SIZE);
+
+        let raw_path = cow_raw_path(dir.path(), key);
+        assert!(raw_path.is_file());
+        // Guard against corrupting `.raw` by calling write_cow_raw_image on metadata-only snap.
+        assert!(write_cow_raw_image(&raw_path, &stored).is_err());
+
+        // Cold load from disk when `.raw` already exists must load metadata-only directly.
+        lock_or_recover(memory_snapshot_cache())
+            .map
+            .remove(&(dir.path().to_path_buf(), key.to_string()));
+        let loaded = load_warm_snapshot(dir.path(), key).expect("load warm snapshot");
+        assert!(loaded.chunks.is_empty(), "disk load with .raw ready should stay metadata-only");
+        assert!(loaded.is_metadata_only());
+        assert_eq!(loaded.populated_indices().collect::<Vec<_>>(), vec![0, 3]);
+        assert_eq!(loaded.monotonic_ns, 777);
+
+        // Self-heal if `.raw` is deleted externally while metadata-only entry is cached.
+        fs::remove_file(&raw_path).unwrap();
+        let healed = load_warm_snapshot(dir.path(), key).expect("self-heal warm snapshot");
+        assert!(raw_path.is_file(), "missing .raw should be rematerialized from .ncsnap");
+        assert!(healed.chunks.is_empty());
+        assert_eq!(healed.populated_indices().collect::<Vec<_>>(), vec![0, 3]);
     }
 }

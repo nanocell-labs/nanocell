@@ -262,8 +262,8 @@ pub(crate) unsafe fn advise_reclaim_unused_holes(
 
     let total_chunks = memory_bytes / SNAPSHOT_CHUNK_SIZE;
     let mut populated = vec![false; total_chunks];
-    for (idx, _) in &snap.chunks {
-        if let Some(slot) = populated.get_mut(*idx as usize) {
+    for idx in snap.populated_indices() {
+        if let Some(slot) = populated.get_mut(idx as usize) {
             *slot = true;
         }
     }
@@ -568,13 +568,24 @@ impl SharedVmTemplate {
         .ok()
         .map(Arc::new);
 
+        // On Unix, once the pinned `.raw` CoW FD is open, drop the ~25–30 MiB `chunks` payload
+        // vector from the template's retained `VmSnapshot` while preserving `populated_chunk_indices`.
+        #[cfg(unix)]
+        let snapshot = if cow_backing.is_some() && !params.snapshot.chunks.is_empty() {
+            Arc::new(params.snapshot.to_cow_metadata_only())
+        } else {
+            params.snapshot
+        };
+        #[cfg(not(unix))]
+        let snapshot = params.snapshot;
+
         Ok(Self {
             template_key: params.template_key,
             engine: params.engine,
             artifacts: params.artifacts,
             rootfs_disk,
             extra_ro_disks: params.extra_ro_disks,
-            snapshot: params.snapshot,
+            snapshot,
             cow_backing,
             memory_mib: params.memory_mib,
             cpus: params.cpus,
@@ -2201,6 +2212,7 @@ mod tests {
             net_mac: Some([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc]),
             shell_path: "/bin/sh".to_string(),
             chunks,
+            populated_chunk_indices: populated_chunks.to_vec(),
         })
     }
 

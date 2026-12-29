@@ -2451,8 +2451,8 @@ fn restore_snapshot_memory(
     let accessible = vm.host_accessible_memory_bytes();
     let total_chunks = accessible / SNAPSHOT_CHUNK_SIZE;
     let mut present = vec![false; total_chunks];
-    for (idx, _) in &snap.chunks {
-        if let Some(slot) = present.get_mut(*idx as usize) {
+    for idx in snap.populated_indices() {
+        if let Some(slot) = present.get_mut(idx as usize) {
             *slot = true;
         }
     }
@@ -2466,10 +2466,38 @@ fn restore_snapshot_memory(
             vm.mem_zero(c * SNAPSHOT_CHUNK_SIZE, SNAPSHOT_CHUNK_SIZE);
         }
     }
-    for (idx, chunk) in &snap.chunks {
-        let off = (*idx as usize).saturating_mul(SNAPSHOT_CHUNK_SIZE);
-        if off.saturating_add(SNAPSHOT_CHUNK_SIZE) <= accessible {
-            vm.mem_write(off, &chunk[..]);
+    if !snap.chunks.is_empty() {
+        for (idx, chunk) in &snap.chunks {
+            let off = (*idx as usize).saturating_mul(SNAPSHOT_CHUNK_SIZE);
+            if off.saturating_add(SNAPSHOT_CHUNK_SIZE) <= accessible {
+                vm.mem_write(off, &chunk[..]);
+            }
+        }
+    } else if snap.is_metadata_only() {
+        // Chunk payloads were offloaded to the `.raw` CoW sidecar (e.g. Linux `preserve_memfd`
+        // or fallback restore): stream only populated chunks via one 64 KiB scratch buffer.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let opened_raw = if cow_backing.is_none() {
+                cow_raw_path.and_then(|p| File::open(p).ok())
+            } else {
+                None
+            };
+            let raw_file: Option<&File> = cow_backing
+                .map(|b| b.file().as_ref())
+                .or(opened_raw.as_ref());
+            if let Some(file) = raw_file {
+                let mut scratch = Box::new([0u8; SNAPSHOT_CHUNK_SIZE]);
+                for idx in snap.populated_indices() {
+                    let off = (idx as usize).saturating_mul(SNAPSHOT_CHUNK_SIZE);
+                    if off.saturating_add(SNAPSHOT_CHUNK_SIZE) <= accessible
+                        && file.read_exact_at(&mut scratch[..], off as u64).is_ok()
+                    {
+                        vm.mem_write(off, &scratch[..]);
+                    }
+                }
+            }
         }
     }
 }
@@ -2583,8 +2611,8 @@ impl VmInstance {
                     let dax_base = memory_bytes.checked_sub(cfg.aperture_bytes)?;
                     // Never attach a DAX aperture over live pages in a legacy non-DAX snapshot.
                     if let Some(ref snap) = params.restore_snapshot
-                        && snap.chunks.iter().any(|(idx, _)| {
-                            (*idx as usize).saturating_mul(SNAPSHOT_CHUNK_SIZE) >= dax_base
+                        && snap.populated_indices().any(|idx| {
+                            (idx as usize).saturating_mul(SNAPSHOT_CHUNK_SIZE) >= dax_base
                         })
                     {
                         return None;

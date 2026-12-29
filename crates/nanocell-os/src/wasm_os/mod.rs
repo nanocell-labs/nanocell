@@ -558,8 +558,7 @@ impl WasmOsSandbox {
                 }
             };
             seed_vm.stop();
-            snapshot::store_warm_snapshot(&self.cache_root, &template_key, Arc::clone(&captured));
-            captured
+            snapshot::store_warm_snapshot(&self.cache_root, &template_key, captured)
         };
 
         let extra_ro_disks = shared_lazy_disk.into_iter().collect();
@@ -952,6 +951,7 @@ impl WasmOsSandbox {
             swap.close();
         }
         jit::flush_pending_async_cwasm_writes();
+        artifacts::reclaim_host_allocator_arenas();
         Ok(())
     }
 
@@ -1477,13 +1477,11 @@ impl WasmOsSandbox {
                             snapshot::write_layered_distro_snapshot(&self.cache_root, &meta, &snap)
                                 .is_ok()
                         });
-                        if !stored_layered {
-                            snapshot::store_warm_snapshot(
-                                &self.cache_root,
-                                snap_key,
-                                Arc::clone(&snap),
-                            );
-                        }
+                        let snap = if !stored_layered {
+                            snapshot::store_warm_snapshot(&self.cache_root, snap_key, snap)
+                        } else {
+                            snap
+                        };
                         // If `NANOCELL_OS_VM_POOL=1` is enabled, immediately seed `global_vm_pool()`
                         // so subsequent sandboxes hit pre-warmed standby VMs in < 0.5 ms.
                         if let Some(seed_artifacts) = artifacts_for_seed
