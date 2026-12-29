@@ -5089,7 +5089,8 @@ fn disk_hit_16k_page_accounting_avoids_budget_exhaustion_and_cache_churn() {
     let _reset_override = ResetGlobalCacheOverrideGuard;
     let evictions_before = {
         let mut gcache = lock_or_recover(global_jit_cache());
-        gcache.max_bytes_override = Some(1024 * 1024); // 1 MiB tight cap
+        // Reserve 1 MiB of headroom above any entries left by concurrent unit tests.
+        gcache.max_bytes_override = Some(gcache.total_native_bytes.saturating_add(1024 * 1024));
         gcache.lru_evictions
     };
     let budget = Arc::new(Mutex::new(JitBudget::default()));

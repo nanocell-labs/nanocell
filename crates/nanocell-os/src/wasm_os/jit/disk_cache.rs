@@ -264,6 +264,7 @@ pub(crate) fn super_jit_stats_for(engine: &Engine, has_hw_mmu: bool) -> Option<S
 /// ephemeral temp `cache_root`s can still share a durable persistent JIT cache).
 #[allow(dead_code)]
 pub(crate) fn configure_disk_jit_cache(cache_root: &Path, _engine: &Engine) {
+    flush_pending_async_cwasm_writes();
     let env_override = std::env::var("NANOCELL_JIT_CACHE_DIR").ok();
     let effective_root: Option<PathBuf> = match env_override.as_deref().map(str::trim) {
         Some(v)
@@ -957,11 +958,147 @@ pub(super) fn persist_and_load_file_backed_cwasm(
     Some(module)
 }
 
+const ASYNC_CWASM_WRITER_CAP: usize = 512;
+
+struct AsyncCwasmWriteJob {
+    root: PathBuf,
+    tag: String,
+    cache_key: [u8; 32],
+    precompiled: Vec<u8>,
+}
+
+struct AsyncCwasmWriter {
+    tx: std::sync::mpsc::SyncSender<AsyncCwasmWriteJob>,
+    pending: Arc<(Mutex<usize>, Condvar)>,
+}
+
+static PENDING_ASYNC_DISK_WRITES: AtomicUsize = AtomicUsize::new(0);
+static ASYNC_CWASM_WRITER: OnceLock<Option<AsyncCwasmWriter>> = OnceLock::new();
+
+fn async_cwasm_writer() -> Option<&'static AsyncCwasmWriter> {
+    ASYNC_CWASM_WRITER
+        .get_or_init(|| {
+            let (tx, rx) =
+                std::sync::mpsc::sync_channel::<AsyncCwasmWriteJob>(ASYNC_CWASM_WRITER_CAP);
+            let pending = Arc::new((Mutex::new(0usize), Condvar::new()));
+            let worker_pending = Arc::clone(&pending);
+            std::thread::Builder::new()
+                .name("nanocell-os-jit-disk-writer".to_string())
+                .spawn(move || {
+                    crate::wasm_os::sync_util::set_utility_qos_self();
+                    while let Ok(job) = rx.recv() {
+                        let path = cwasm_file_path_for(&job.root, &job.tag, &job.cache_key);
+                        let existed = open_private_read_file(&path).is_ok();
+                        if !existed && write_private_cwasm_atomic(&path, &job.precompiled).is_ok() {
+                            GLOBAL_DUAL_SPEED_TELEMETRY
+                                .tier3_cwasm_persisted
+                                .fetch_add(1, Ordering::Relaxed);
+                            let writes =
+                                DISK_CWASM_WRITES_SINCE_PRUNE.fetch_add(1, Ordering::Relaxed) + 1;
+                            if writes.is_multiple_of(DISK_CWASM_PRUNE_INTERVAL) {
+                                let dir = cwasm_dir_for(&job.root, &job.tag);
+                                let _ = prune_disk_cwasm_dir_lru(
+                                    &dir,
+                                    disk_cwasm_max_bytes(),
+                                    DEFAULT_DISK_CWASM_MAX_FILES,
+                                );
+                            }
+                        }
+                        PENDING_ASYNC_DISK_WRITES.fetch_sub(1, Ordering::Release);
+                        let mut count = lock_or_recover(&worker_pending.0);
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            worker_pending.1.notify_all();
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| AsyncCwasmWriter { tx, pending })
+        })
+        .as_ref()
+}
+
+/// Non-blocking enqueue of a precompiled `.cwasm` artifact to the background disk writer.
+///
+/// Moves `precompiled` off the foreground vCPU thread so cold compiles pay zero filesystem
+/// syscalls (`mkstemp`/`write`/`chmod`/`rename`/`open`) on the critical path.
+pub(super) fn enqueue_async_cwasm_persist(
+    engine: &Engine,
+    cache_key: [u8; 32],
+    precompiled: Vec<u8>,
+) {
+    if precompiled.is_empty() || precompiled.len() > MAX_DISK_JIT_ENTRY_BYTES {
+        return;
+    }
+    let Some(root) = ({
+        let mut mgr = lock_or_recover(disk_jit_cache_manager());
+        mgr.resolve_root()
+    }) else {
+        return;
+    };
+    let Some(writer) = async_cwasm_writer() else {
+        return;
+    };
+    let tag = engine_compat_tag(engine);
+    let job = AsyncCwasmWriteJob {
+        root,
+        tag,
+        cache_key,
+        precompiled,
+    };
+    {
+        let mut count = lock_or_recover(&writer.pending.0);
+        *count = count.saturating_add(1);
+    }
+    PENDING_ASYNC_DISK_WRITES.fetch_add(1, Ordering::AcqRel);
+    if writer.tx.try_send(job).is_err() {
+        PENDING_ASYNC_DISK_WRITES.fetch_sub(1, Ordering::Release);
+        let mut count = lock_or_recover(&writer.pending.0);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            writer.pending.1.notify_all();
+        }
+    }
+}
+
+/// Wait for any in-flight background `.cwasm` disk writes to finish (O(1) ~1 ns fast path when
+/// no writes are queued). Ensures deterministic read-your-own-writes across warm reloads and
+/// clean VM shutdown.
+pub(crate) fn flush_pending_async_cwasm_writes() {
+    if PENDING_ASYNC_DISK_WRITES.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(writer) = ASYNC_CWASM_WRITER.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let mut count = lock_or_recover(&writer.pending.0);
+    while *count > 0 {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (guard, timed_out) =
+            crate::wasm_os::sync_util::condvar_wait_timeout(&writer.pending.1, count, deadline - now);
+        count = guard;
+        if timed_out {
+            break;
+        }
+    }
+}
+
 pub(super) fn try_load_from_disk_cache(
     engine: &Engine,
     wasm_hash: &[u8; 32],
     canonical_hash: Option<&[u8; 32]>,
 ) -> Option<(Module, JitImportLayout, usize, bool)> {
-    try_load_file_backed_cwasm(engine, wasm_hash, canonical_hash)
+    if let Some(hit) = try_load_file_backed_cwasm(engine, wasm_hash, canonical_hash) {
+        return Some(hit);
+    }
+    if PENDING_ASYNC_DISK_WRITES.load(Ordering::Acquire) > 0 {
+        flush_pending_async_cwasm_writes();
+        return try_load_file_backed_cwasm(engine, wasm_hash, canonical_hash);
+    }
+    None
 }
 
