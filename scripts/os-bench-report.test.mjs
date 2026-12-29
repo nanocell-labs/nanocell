@@ -87,6 +87,15 @@ test("generateReport computes delta badges when both base and head contain cpu_c
   assert.match(md, /51\.00 ms \(\+2\.0%\)/);
 });
 
+test("application timings distinguish first runs and warm medians", () => {
+  const head = { apps: { regex: { first: 120, warm: 60 } } };
+  const base = { apps: { regex: { first: 150, warm: 100 } } };
+  const native = { apps: { regex: { first: 20, warm: 10 } } };
+  const md = generateReport({ base, head, native });
+  assert.match(md, /regex.*first.*120\.0 ms \(-20\.0%\).*20\.00 ms/);
+  assert.match(md, /regex.*warm.*60\.00 ms \(-40\.0%\).*10\.00 ms/);
+});
+
 test("computeDelta and computePctOfNative handle edge cases cleanly", () => {
   assert.equal(computeDelta(null, 10, false).deltaPct, null);
   assert.equal(computePctOfNative(40, 10, false), 25);

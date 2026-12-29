@@ -12,6 +12,9 @@ native = []
 kwaccel-ring = ["dep:ring"]
 wasm-os = [
     "dep:bytes",
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-native",
     "dep:flate2",
     "dep:getrandom",
     "dep:http",
@@ -55,6 +58,9 @@ tempfile = "3"
 uuid.workspace = true
 
 bytes = { version = "1", optional = true }
+cranelift-codegen = { version = "0.139.1", default-features = false, features = ["std", "host-arch", "unwind"], optional = true }
+cranelift-frontend = { version = "0.139.1", default-features = false, features = ["std"], optional = true }
+cranelift-native = { version = "0.139.1", optional = true }
 flate2 = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 http = { version = "1", optional = true }
