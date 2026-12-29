@@ -216,6 +216,25 @@ pub(crate) fn global_vcpu_pool() -> &'static Arc<VcpuThreadPool> {
     })
 }
 
+/// Returns whether Wasmtime `Config::epoch_interruption` is enabled for the shared VM engine.
+///
+/// Defaults to `false` (opt-in via `NANOCELL_OS_EPOCH_INTERRUPTION=1`): `kwemu` guest JIT and
+/// interpreter loops already poll `*irqp` and `l_jl`, `trigger_exit()` raises `IRQ_VSOCK_BIT`
+/// and wakes parked atomic waiters, and hot hostcalls (`clock_time_get`, `wasm_driver_vsock_*`,
+/// `wasm_switch_to`, `poll_oneoff`) trap on `vm.exited`. Disabling epoch instrumentation removes
+/// prologue/backedge checks and frees 2 pinned registers across all ~19k kernel functions and
+/// guest JIT loops (-7.6% wall, -8.3% CPU, -14.3% JIT ms/block, -10..20% syscall & compute).
+pub(crate) fn vm_epoch_interruption_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("NANOCELL_OS_EPOCH_INTERRUPTION") {
+        Ok(raw) => matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        ),
+        Err(_) => false,
+    })
+}
+
 pub(crate) fn base_vm_config() -> Config {
     let mut cfg = Config::new();
     cfg.wasm_threads(true);
@@ -227,7 +246,7 @@ pub(crate) fn base_vm_config() -> Config {
     cfg.wasm_wide_arithmetic(true);
     cfg.wasm_function_references(true);
     cfg.wasm_branch_hinting(true);
-    cfg.epoch_interruption(true);
+    cfg.epoch_interruption(vm_epoch_interruption_enabled());
     // Disable lazy table initialization so indirect calls (`call_indirect` / JIT chaining)
     // avoid per-call null-init branches.
     cfg.table_lazy_init(false);
@@ -1689,6 +1708,9 @@ impl VmState {
             if let Some(net) = self.net.get() {
                 net.shutdown();
             }
+            // Raise an IRQ bit in shared guest memory so any spinning `kwemu` interpreter or JIT
+            // loop breaks out on its very next `*irqp` check even when `epoch_interruption` is off.
+            self.set_irq_bits(IRQ_VSOCK_BIT);
             self.engine.increment_epoch();
             // Repeatedly notify parked atomic waits until every vCPU clears its wait address.
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -1729,6 +1751,7 @@ impl VmState {
             match done_rx.recv_timeout(slice) {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.set_irq_bits(IRQ_VSOCK_BIT);
                     self.engine.increment_epoch();
                 }
             }

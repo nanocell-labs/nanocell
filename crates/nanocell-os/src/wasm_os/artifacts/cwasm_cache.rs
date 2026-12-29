@@ -1383,7 +1383,7 @@ pub(crate) fn guest_jit_aot_config(for_whole_elf_aot: bool) -> Config {
     cfg.wasm_wide_arithmetic(true);
     cfg.wasm_function_references(true);
     cfg.wasm_exceptions(true);
-    cfg.wasm_branch_hinting(true);
+    cfg.wasm_branch_hinting(false);
     cfg.wasm_compact_imports(true);
     cfg.wasm_custom_page_sizes(true);
 
@@ -1398,9 +1398,9 @@ pub(crate) fn guest_jit_aot_config(for_whole_elf_aot: bool) -> Config {
     cfg.memory_init_cow(true);
     let _ = apply_linux_memfd_init(&mut cfg);
 
-    // Whole-ELF AOT benefits from cross-function inlining; single-block JIT disables inlining
-    // to keep compile latency and CLIF IR memory minimal.
-    cfg.parallel_compilation(false);
+    // Whole-ELF AOT benefits from multi-core compilation + cross-function inlining for large
+    // production binaries; single-block JIT disables inlining to keep CLIF IR memory minimal.
+    cfg.parallel_compilation(for_whole_elf_aot);
     cfg.cranelift_opt_level(OptLevel::Speed);
     cfg.compiler_inlining(if for_whole_elf_aot {
         Inlining::Yes
