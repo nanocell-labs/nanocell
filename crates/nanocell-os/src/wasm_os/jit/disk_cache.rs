@@ -81,6 +81,7 @@ pub(crate) fn configure_disk_jit_cache(cache_root: &Path, _engine: &Engine) {
         Some(v) if !v.is_empty() => Some(expand_tilde(Path::new(v))),
         _ => Some(cache_root.to_path_buf()),
     };
+    super::sidecar::configure_sidecar_disk_cache(effective_root.as_deref());
     let mut mgr = lock_or_recover(disk_jit_cache_manager());
     let Some(root) = effective_root else {
         mgr.explicitly_disabled = true;

@@ -1804,6 +1804,9 @@ name = "nanocell-os"
 version = "0.4.1"
 dependencies = [
  "bytes",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-native",
  "flate2",
  "getrandom 0.3.4",
  "http",

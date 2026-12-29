@@ -1366,6 +1366,7 @@ mod disk_cache;
 pub(crate) mod fast_inline;
 pub(crate) mod kwemu_meta;
 mod probes;
+mod sidecar;
 
 #[allow(unused_imports)]
 pub(crate) use cross_vcpu::{
@@ -2154,6 +2155,7 @@ fn wrap_wave18_slot_func<T: 'static>(
 enum JitSlotTarget {
     Single(Module, JitImportLayout),
     Wave18Aot(Arc<Wave18AotSlot>),
+    Sidecar(Arc<sidecar::SidecarSlot>),
 }
 
 struct PlannedSlotUpdate {
@@ -2232,10 +2234,16 @@ pub(crate) struct JitBudget {
     instances: usize,
     global_instance_cap: usize,
     cross_vcpu_index: Arc<SharedCrossVcpuJitIndex>,
+    sidecar: Option<Arc<sidecar::SidecarEngine>>,
 }
 
 impl Default for JitBudget {
     fn default() -> Self {
+        let sidecar = if sidecar::sidecar_jit_enabled() {
+            sidecar::SidecarEngine::new().ok()
+        } else {
+            None
+        };
         Self {
             live_slots: 0,
             input_bytes: 0,
@@ -2243,6 +2251,7 @@ impl Default for JitBudget {
             instances: 0,
             global_instance_cap: crate::wasm_os::vm::shared_engine_jit_instance_cap(),
             cross_vcpu_index: Arc::new(SharedCrossVcpuJitIndex::new()),
+            sidecar,
         }
     }
 }
@@ -2314,6 +2323,7 @@ struct SharedJitCore {
     tier2_min_bytes: usize,
     budget: Arc<Mutex<JitBudget>>,
     cross_vcpu_index: Arc<SharedCrossVcpuJitIndex>,
+    sidecar: Option<Arc<sidecar::SidecarEngine>>,
     tracker: TaskJitSyncTracker,
     sync_metrics: SyncMetrics,
     dual_speed_metrics: DualSpeedTelemetryCounters,
@@ -2523,7 +2533,10 @@ impl SharedJitState {
         dual_speed_enabled: bool,
         tier2_min_bytes: usize,
     ) -> Self {
-        let cross_vcpu_index = Arc::clone(&lock_or_recover(&budget).cross_vcpu_index);
+        let (cross_vcpu_index, sidecar) = {
+            let b = lock_or_recover(&budget);
+            (Arc::clone(&b.cross_vcpu_index), b.sidecar.clone())
+        };
         Self {
             core: Arc::new(SharedJitCore {
                 vcpu_id,
@@ -2532,6 +2545,7 @@ impl SharedJitState {
                 tier2_min_bytes,
                 budget,
                 cross_vcpu_index,
+                sidecar,
                 tracker: TaskJitSyncTracker::default(),
                 sync_metrics: SyncMetrics::default(),
                 dual_speed_metrics: DualSpeedTelemetryCounters::default(),
@@ -2784,7 +2798,7 @@ impl SharedJitState {
 
     /// Execute a batch of `updates` synchronously when every pending update is either a `Clear`
     /// or a Wave-18 AOT binding (requiring zero Wasm `Instance` allocations).
-    fn execute_inline_batch<T: 'static>(
+    fn execute_inline_batch<T: Send + 'static>(
         &self,
         mut store: impl AsContextMut<Data = T>,
         table: Table,
@@ -2833,6 +2847,22 @@ impl SharedJitState {
                         installed_inline += 1;
                     }
                 }
+            } else if let Some(JitSlotTarget::Sidecar(ref slot_ref)) = u.target {
+                let func = slot_ref.engine.wrap_slot_func(
+                    &mut store,
+                    slot_ref.memory.clone(),
+                    table,
+                    slot_ref.entry_ptr,
+                );
+                if !task_jit.saved_originals.contains_key(&slot)
+                    && let Some(orig) = table.get(&mut store, idx)
+                {
+                    task_jit.saved_originals.insert(slot, orig);
+                }
+                if table.set(&mut store, idx, Ref::Func(Some(func))).is_ok() {
+                    task_jit.cursor.apply_delta_slot(u.delta);
+                    installed_inline += 1;
+                }
             } else if let Some(orig) = task_jit.saved_originals.remove(&slot) {
                 let _ = table.set(&mut store, idx, orig);
             }
@@ -2863,7 +2893,7 @@ impl SharedJitState {
     /// - Returns [`InlineSyncOutcome::NeedsAsyncInstantiation`] only when a new Wasm `Instance`
     ///   must actually be created via [`Self::sync_task_async`].
     #[allow(dead_code)]
-    pub(crate) fn try_sync_task_inline<T: 'static>(
+    pub(crate) fn try_sync_task_inline<T: Send + 'static>(
         &self,
         mut store: impl AsContextMut<Data = T>,
         task_jit: &mut TaskJitState,
@@ -2896,7 +2926,10 @@ impl SharedJitState {
         for u in &task_jit.update_scratch {
             if u.target.is_some()
                 && u.delta.op == SlotDeltaOp::Install
-                && !matches!(u.target, Some(JitSlotTarget::Wave18Aot(_)))
+                && !matches!(
+                    u.target,
+                    Some(JitSlotTarget::Wave18Aot(_) | JitSlotTarget::Sidecar(_))
+                )
             {
                 pending_instances += 1;
             }
@@ -3016,7 +3049,10 @@ impl SharedJitState {
         let all_inline = task_jit.update_scratch.iter().all(|u| {
             u.target.is_none()
                 || u.delta.op == SlotDeltaOp::Clear
-                || matches!(u.target, Some(JitSlotTarget::Wave18Aot(_)))
+                || matches!(
+                    u.target,
+                    Some(JitSlotTarget::Wave18Aot(_) | JitSlotTarget::Sidecar(_))
+                )
         });
         if all_inline {
             let _ = self.execute_inline_batch(&mut store, table, task_jit, target_epoch);
@@ -3097,6 +3133,23 @@ impl SharedJitState {
                             task_jit.cursor.apply_delta_slot(u.delta);
                             inline_installed += 1;
                         }
+                    }
+                }
+                Some(JitSlotTarget::Sidecar(slot_ref)) => {
+                    let func = slot_ref.engine.wrap_slot_func(
+                        &mut store,
+                        slot_ref.memory.clone(),
+                        table,
+                        slot_ref.entry_ptr,
+                    );
+                    if !task_jit.saved_originals.contains_key(&slot)
+                        && let Some(orig) = table.get(&mut store, idx)
+                    {
+                        task_jit.saved_originals.insert(slot, orig);
+                    }
+                    if table.set(&mut store, idx, Ref::Func(Some(func))).is_ok() {
+                        task_jit.cursor.apply_delta_slot(u.delta);
+                        inline_installed += 1;
                     }
                 }
                 Some(JitSlotTarget::Single(module, import_layout)) => {
@@ -3342,6 +3395,84 @@ impl SharedJitState {
             }
 
             let wasm_hash: [u8; 32] = Sha256::digest(wasm_bytes).into();
+
+            // Stock-Cranelift Sidecar JIT fast path (`NANOCELL_OS_SIDECAR_JIT=1`):
+            // bypasses Wasmtime `Module::new`, `wasmparser::Validator`, ELF `.cwasm`
+            // serialization, and `Instance::new`, compiling directly into a native
+            // `CallConv::Tail` W^X code slab with direct `fn_table` tail-chaining.
+            // Falls through cleanly to stock Wasmtime on `guest_va` or unsupported ops.
+            if guest_va.is_none()
+                && let Some(ref sidecar) = self.core.sidecar
+            {
+                match sidecar.compile_or_get(wasm_hash, wasm_bytes) {
+                    Ok((compiled, hit_kind)) => {
+                        let charge_native = if hit_kind == sidecar::SidecarHitKind::MemoryHit {
+                            0
+                        } else {
+                            compiled.native_bytes
+                        };
+                        if charge_native > 0 {
+                            let mut budget = lock_or_recover(&self.core.budget);
+                            if charge_native
+                                > MAX_JIT_NATIVE_BYTES.saturating_sub(budget.native_bytes)
+                            {
+                                return Err(format_err!("guest JIT budget exhausted"));
+                            }
+                            budget.native_bytes += charge_native;
+                            reserved_native_bytes = charge_native;
+                        }
+                        sidecar.set_slot(slot, compiled.entry_ptr);
+                        let func = sidecar.wrap_slot_func(
+                            &mut store,
+                            memory.clone(),
+                            table,
+                            compiled.entry_ptr,
+                        );
+                        if !task_jit.saved_originals.contains_key(&slot)
+                            && let Some(orig) = table.get(&mut store, idx)
+                        {
+                            task_jit.saved_originals.insert(slot, orig);
+                        }
+                        table.set(&mut store, idx, Ref::Func(Some(func)))?;
+                        reserved_native_bytes = 0;
+                        reserved_input_bytes = 0;
+                        reserved_slot = false;
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        let slot_binding = Arc::new(sidecar::SidecarSlot {
+                            engine: Arc::clone(sidecar),
+                            memory: memory.clone(),
+                            entry_ptr: compiled.entry_ptr,
+                        });
+                        let source = match hit_kind {
+                            sidecar::SidecarHitKind::MemoryHit => CompileSource::MemoryHit {
+                                tier: JitTier::Tier1,
+                                semantic_dedup: false,
+                            },
+                            sidecar::SidecarHitKind::DiskHit => CompileSource::DiskHit {
+                                semantic_dedup: false,
+                            },
+                            sidecar::SidecarHitKind::Fresh => CompileSource::Tier1Fallback,
+                        };
+                        self.record_installed_slot(
+                            task_jit,
+                            slot,
+                            wasm_hash,
+                            wasm_hash,
+                            JitTier::Tier1,
+                            JitSlotTarget::Sidecar(slot_binding),
+                            wasm_bytes.len(),
+                            charge_native,
+                            ms,
+                            source,
+                        );
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        sidecar.clear_slot(slot);
+                    }
+                }
+            }
+
             let canonical_hash = canonical_codegen_wasm_hash(wasm_bytes);
 
             let compile_t0 = Instant::now();
@@ -3648,6 +3779,9 @@ impl SharedJitState {
     ) {
         if !self.core.enabled {
             return;
+        }
+        if let Some(ref sidecar) = self.core.sidecar {
+            sidecar.clear_slot(slot);
         }
         if let Some(table) = task_jit.table
             && let Some(orig) = task_jit.saved_originals.remove(&slot)
