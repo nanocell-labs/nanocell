@@ -20,11 +20,10 @@ pub(crate) struct GuestCodeKey {
 }
 
 /// Compiled target cached in [`SharedCrossVcpuJitIndex`] for O(1) cross-vCPU reuse (~20 ns
-/// `Module::clone()` / `Arc::clone()`).
+/// `Module::clone()`).
 #[derive(Clone)]
 pub(crate) enum CrossVcpuTarget {
     Single(Module, JitImportLayout),
-    Super(Arc<SuperJitPack>, [u8; 32]),
 }
 
 impl CrossVcpuTarget {
@@ -32,7 +31,6 @@ impl CrossVcpuTarget {
     pub(super) fn engine(&self) -> &Engine {
         match self {
             Self::Single(m, _) => m.engine(),
-            Self::Super(pack, _) => pack.module().engine(),
         }
     }
 }
@@ -689,7 +687,7 @@ pub(super) fn resolve_or_compile_jit_module_shared(
 
 /// Outcome of [`SharedJitState::try_sync_task_inline`], allowing callers to skip heap-allocating
 /// `Box::pin(ColdJitSyncFuture)` whenever the task is up-to-date or all pending deltas complete
-/// synchronously (e.g. `Clear` ops or Super-Module slots already bound in `task_jit.super_rt`).
+/// synchronously (e.g. `Clear` ops or Wave-18 AOT slots).
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InlineSyncOutcome {
@@ -697,7 +695,7 @@ pub(crate) enum InlineSyncOutcome {
     UpToDate,
     /// All pending deltas completed synchronously inline with 0 `Box::pin` and 0 `Instance::new`.
     CompletedInline {
-        installed_super: usize,
+        installed_inline: usize,
         cleared: usize,
     },
     /// At least one new Wasm `Instance` must be instantiated via `sync_task_async`.
@@ -712,8 +710,7 @@ pub(crate) struct SyncMetricsSnapshot {
     pub sync_up_to_date: u64,
     pub sync_inline_completed: u64,
     pub sync_async_executed: u64,
-    pub super_instances_created: u64,
-    pub super_slots_coalesced: u64,
+    pub inline_slots_installed: u64,
     pub single_instances_created: u64,
     pub slots_cleared: u64,
     pub budget_lock_acquisitions: u64,
@@ -725,8 +722,7 @@ pub(super) struct SyncMetrics {
     pub(super) sync_up_to_date: AtomicU64,
     pub(super) sync_inline_completed: AtomicU64,
     pub(super) sync_async_executed: AtomicU64,
-    pub(super) super_instances_created: AtomicU64,
-    pub(super) super_slots_coalesced: AtomicU64,
+    pub(super) inline_slots_installed: AtomicU64,
     pub(super) single_instances_created: AtomicU64,
     pub(super) slots_cleared: AtomicU64,
     pub(super) budget_lock_acquisitions: AtomicU64,
@@ -740,8 +736,7 @@ impl SyncMetrics {
             sync_up_to_date: self.sync_up_to_date.load(Ordering::Relaxed),
             sync_inline_completed: self.sync_inline_completed.load(Ordering::Relaxed),
             sync_async_executed: self.sync_async_executed.load(Ordering::Relaxed),
-            super_instances_created: self.super_instances_created.load(Ordering::Relaxed),
-            super_slots_coalesced: self.super_slots_coalesced.load(Ordering::Relaxed),
+            inline_slots_installed: self.inline_slots_installed.load(Ordering::Relaxed),
             single_instances_created: self.single_instances_created.load(Ordering::Relaxed),
             slots_cleared: self.slots_cleared.load(Ordering::Relaxed),
             budget_lock_acquisitions: self.budget_lock_acquisitions.load(Ordering::Relaxed),

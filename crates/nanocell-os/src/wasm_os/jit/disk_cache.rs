@@ -1,5 +1,4 @@
 use super::*;
-use std::io::Read;
 
 use crate::wasm_os::sync_util::{
     bytes_to_hex, open_private_read_file, write_atomic_immutable_private,
@@ -13,7 +12,6 @@ use crate::wasm_os::sync_util::{
 pub(super) struct DiskJitCacheManager {
     pub(super) configured_root: Option<PathBuf>,
     pub(super) explicitly_disabled: bool,
-    pub(super) super_builders: HashMap<(String, bool), Arc<SuperJitBuilder>>,
 }
 
 impl DiskJitCacheManager {
@@ -60,201 +58,6 @@ pub(super) fn disk_jit_cache_manager() -> &'static Mutex<DiskJitCacheManager> {
     MGR.get_or_init(|| Mutex::new(DiskJitCacheManager::default()))
 }
 
-pub(super) fn parse_super_jit_flag(val: Option<&str>) -> bool {
-    // Default OFF: per-block Tier-3 file-backed `.cwasm` caching already provides 0-compile warm
-    // restarts without multi-round background Super-Module recompilation CPU/RSS overhead.
-    // Opt-in via `NANOCELL_SUPER_JIT=1` (e.g. for cross-fragment function stitching or AOT seeding).
-    parse_env_bool(val, false)
-}
-
-#[cfg(test)]
-static TEST_SUPER_JIT_OVERRIDE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
-
-/// RAII test guard enabling `super_jit_enabled()` across both the test thread and background
-/// Tier-1 worker threads (callers hold `GLOBAL_DISK_CACHE_TEST_LOCK`).
-#[cfg(test)]
-pub(super) struct TestSuperJitGuard(u8);
-
-#[cfg(test)]
-impl TestSuperJitGuard {
-    pub(super) fn enable() -> Self {
-        let prev = TEST_SUPER_JIT_OVERRIDE.swap(2, Ordering::SeqCst);
-        Self(prev)
-    }
-}
-
-#[cfg(test)]
-impl Drop for TestSuperJitGuard {
-    fn drop(&mut self) {
-        TEST_SUPER_JIT_OVERRIDE.store(self.0, Ordering::SeqCst);
-    }
-}
-
-pub(super) fn super_jit_enabled() -> bool {
-    #[cfg(test)]
-    match TEST_SUPER_JIT_OVERRIDE.load(Ordering::SeqCst) {
-        1 => return false,
-        2 => return true,
-        _ => {}
-    }
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        parse_super_jit_flag(std::env::var("NANOCELL_SUPER_JIT").ok().as_deref())
-    })
-}
-
-/// Remove a superseded/freed `kwemu` region-growth intermediate block from any already-active
-/// [`SuperJitBuilder`] without spawning a new builder.
-pub(super) fn discard_unbuilt_block_in_active_builders(wasm_hash: &[u8; 32]) {
-    let builders: Vec<Arc<SuperJitBuilder>> = {
-        let mgr = lock_or_recover(disk_jit_cache_manager());
-        if mgr.super_builders.is_empty() {
-            return;
-        }
-        mgr.super_builders.values().cloned().collect()
-    };
-    for builder in builders {
-        builder.discard_unbuilt_block(wasm_hash);
-    }
-}
-
-pub(super) fn super_jit_caps(has_hw_mmu: bool) -> u32 {
-    compute_jit_caps(false, has_hw_mmu) as u32
-}
-
-pub(super) fn super_jit_builder_for_inner(
-    engine: &Engine,
-    has_hw_mmu: bool,
-    fallback_cache_root: Option<&Path>,
-) -> Option<(Arc<SuperJitBuilder>, bool)> {
-    if !super_jit_enabled() {
-        return None;
-    }
-    let tag = engine_compat_tag(engine);
-    let key = (tag, has_hw_mmu);
-    let root = {
-        let mut mgr = lock_or_recover(disk_jit_cache_manager());
-        if let Some(existing) = mgr.super_builders.get(&key) {
-            return Some((Arc::clone(existing), false));
-        }
-        match mgr.resolve_root() {
-            Some(r) => r,
-            None => {
-                if mgr.explicitly_disabled {
-                    return None;
-                }
-                let fallback = fallback_cache_root?.to_path_buf();
-                mgr.configured_root = Some(fallback.clone());
-                fallback
-            }
-        }
-    };
-    let cfg = SuperJitBuilderConfig::new(root.clone(), super_jit_caps(has_hw_mmu));
-    let spawned = Arc::new(SuperJitBuilder::spawn(engine.clone(), cfg, None).ok()?);
-    // Auto-seed newly spawned builder with any compatible offline Whole-ELF AOT packs
-    // BEFORE publishing into `super_builders` so concurrent readers observe seeded state.
-    {
-        let seeds = Arc::clone(&lock_or_recover(aot_pack_registry_manager()).seeds);
-        for seed in seeds.iter().filter(|s| has_hw_mmu || !s.requires_hw_mmu) {
-            spawned.seed_aot_wasm(&seed.wasm_bytes);
-        }
-    }
-    let mut discard: Option<Arc<SuperJitBuilder>> = None;
-    let out = {
-        let mut mgr = lock_or_recover(disk_jit_cache_manager());
-        if mgr.explicitly_disabled || mgr.configured_root.as_deref() != Some(root.as_path()) {
-            discard = Some(spawned);
-            None
-        } else if let Some(existing) = mgr.super_builders.get(&key) {
-            discard = Some(spawned);
-            Some((Arc::clone(existing), false))
-        } else {
-            mgr.super_builders.insert(key, Arc::clone(&spawned));
-            Some((spawned, true))
-        }
-    };
-    drop(discard);
-    out
-}
-
-pub(super) fn super_jit_builder_for(engine: &Engine, has_hw_mmu: bool) -> Option<Arc<SuperJitBuilder>> {
-    super_jit_builder_for_inner(engine, has_hw_mmu, None).map(|(b, _)| b)
-}
-
-pub(super) fn accumulate_super_jit_stats(dst: &mut SuperJitStats, src: &SuperJitStats) {
-    dst.blocks_recorded = dst.blocks_recorded.saturating_add(src.blocks_recorded);
-    dst.blocks_deduped = dst.blocks_deduped.saturating_add(src.blocks_deduped);
-    dst.blocks_skipped_oversized = dst
-        .blocks_skipped_oversized
-        .saturating_add(src.blocks_skipped_oversized);
-    dst.builds_started = dst.builds_started.saturating_add(src.builds_started);
-    dst.builds_succeeded = dst.builds_succeeded.saturating_add(src.builds_succeeded);
-    dst.builds_failed = dst.builds_failed.saturating_add(src.builds_failed);
-    dst.total_link_ms += src.total_link_ms;
-    dst.total_precompile_ms += src.total_precompile_ms;
-    dst.last_pack_members = dst.last_pack_members.saturating_add(src.last_pack_members);
-    dst.last_pack_cwasm_bytes = dst
-        .last_pack_cwasm_bytes
-        .saturating_add(src.last_pack_cwasm_bytes);
-    dst.pending_blocks = dst.pending_blocks.saturating_add(src.pending_blocks);
-    dst.warm_pack_loaded |= src.warm_pack_loaded;
-    dst.fn_groups_detected = dst
-        .fn_groups_detected
-        .saturating_add(src.fn_groups_detected);
-    dst.fragments_reassembled = dst
-        .fragments_reassembled
-        .saturating_add(src.fragments_reassembled);
-    dst.functions_stitched = dst
-        .functions_stitched
-        .saturating_add(src.functions_stitched);
-    dst.hot_cold_outlined_fns = dst
-        .hot_cold_outlined_fns
-        .saturating_add(src.hot_cold_outlined_fns);
-    dst.intra_fn_hops_eliminated = dst
-        .intra_fn_hops_eliminated
-        .saturating_add(src.intra_fn_hops_eliminated);
-    dst.aot_seeded_modules = dst
-        .aot_seeded_modules
-        .saturating_add(src.aot_seeded_modules);
-    dst.coalesce_epochs = dst.coalesce_epochs.saturating_add(src.coalesce_epochs);
-}
-
-/// Lightweight telemetry snapshot across active [`SuperJitBuilder`] instances for `engine`
-/// without spawning any new builder thread. Returns `None` when no builder is active.
-#[allow(dead_code)]
-pub(crate) fn super_jit_stats(engine: &Engine) -> Option<SuperJitStats> {
-    let tag = engine_compat_tag(engine);
-    let builders: Vec<Arc<SuperJitBuilder>> = {
-        let mgr = lock_or_recover(disk_jit_cache_manager());
-        [false, true]
-            .into_iter()
-            .filter_map(|hw| mgr.super_builders.get(&(tag.clone(), hw)).cloned())
-            .collect()
-    };
-    if builders.is_empty() {
-        return None;
-    }
-    let mut agg = SuperJitStats::default();
-    for b in builders {
-        let snap = b.stats();
-        accumulate_super_jit_stats(&mut agg, &snap);
-    }
-    Some(agg)
-}
-
-/// Lightweight telemetry snapshot for a specific `(engine, has_hw_mmu)` [`SuperJitBuilder`]
-/// without spawning a new builder thread.
-#[allow(dead_code)]
-pub(crate) fn super_jit_stats_for(engine: &Engine, has_hw_mmu: bool) -> Option<SuperJitStats> {
-    let tag = engine_compat_tag(engine);
-    let builder = {
-        let mgr = lock_or_recover(disk_jit_cache_manager());
-        mgr.super_builders.get(&(tag, has_hw_mmu)).cloned()
-    }?;
-    Some(builder.stats())
-}
-
 /// Configure the persistent file-backed `.cwasm` disk JIT cache root at
 /// `<effective_root>/jit-cwasm-<compat_tag>/<hash>.cwasm`, keyed by
 /// `Engine::precompile_compatibility_hash()`.
@@ -278,42 +81,27 @@ pub(crate) fn configure_disk_jit_cache(cache_root: &Path, _engine: &Engine) {
         Some(v) if !v.is_empty() => Some(expand_tilde(Path::new(v))),
         _ => Some(cache_root.to_path_buf()),
     };
-    let mut old_builders: Vec<Arc<SuperJitBuilder>> = Vec::new();
-    {
-        let mut mgr = lock_or_recover(disk_jit_cache_manager());
-        let Some(root) = effective_root else {
-            mgr.explicitly_disabled = true;
-            mgr.configured_root = None;
-            old_builders.extend(mgr.super_builders.drain().map(|(_, b)| b));
-            drop(mgr);
-            drop(old_builders);
-            return;
-        };
-        mgr.explicitly_disabled = false;
-        if mgr.configured_root.as_deref() != Some(root.as_path()) {
-            mgr.configured_root = Some(root);
-            old_builders.extend(mgr.super_builders.drain().map(|(_, b)| b));
-        }
+    let mut mgr = lock_or_recover(disk_jit_cache_manager());
+    let Some(root) = effective_root else {
+        mgr.explicitly_disabled = true;
+        mgr.configured_root = None;
+        return;
+    };
+    mgr.explicitly_disabled = false;
+    if mgr.configured_root.as_deref() != Some(root.as_path()) {
+        mgr.configured_root = Some(root);
     }
-    drop(old_builders);
 }
 
 // ---------------------------------------------------------------------------
 // Optional Pre-Built Distro ELF AOT Pack Registry (`BuildIdAotRegistry`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-pub(super) struct DiscoveredAotSeed {
-    pub(super) wasm_bytes: Vec<u8>,
-    pub(super) requires_hw_mmu: bool,
-}
-
 #[derive(Default)]
 pub(super) struct AotPackRegistryManager {
     pub(super) configured_dir: Option<PathBuf>,
     pub(super) registry: Option<Arc<BuildIdAotRegistry>>,
     pub(super) global_shedder_id: Option<ShedderId>,
-    pub(super) seeds: Arc<Vec<DiscoveredAotSeed>>,
 }
 
 pub(super) fn aot_pack_registry_manager() -> &'static Mutex<AotPackRegistryManager> {
@@ -338,265 +126,6 @@ pub(super) fn resolve_aot_pack_dir(cache_root: &Path) -> Option<PathBuf> {
     Some(cache_root.join("aot-packs"))
 }
 
-pub(super) fn sha256_hex_bytes(bytes: &[u8]) -> String {
-    const LUT: &[u8; 16] = b"0123456789abcdef";
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push(LUT[(b >> 4) as usize] as char);
-        out.push(LUT[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-pub(super) fn read_bounded_aot_wasm_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
-    if max_bytes == 0 {
-        return None;
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let len = usize::try_from(meta.len()).ok()?;
-    if len == 0 || len > max_bytes {
-        return None;
-    }
-    let mut buf = Vec::with_capacity(len);
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.is_empty() || buf.len() > max_bytes {
-        return None;
-    }
-    Some(buf)
-}
-
-/// Validate that a discovered offline Whole-ELF AOT `.wasm` module is structurally
-/// compatible with `SuperJitBuilder` + `SharedMemory` (`env.memory`, optional
-/// `env.guest_va`, optional `env.table`, no forbidden sandbox ops) and normalize
-/// unshared `env.guest_va` limits flags so it unifies cleanly with HW-MMU JIT blocks.
-pub(super) fn inspect_and_normalize_aot_seed_wasm(mut bytes: Vec<u8>) -> Option<DiscoveredAotSeed> {
-    use wasmparser::{ExternalKind, Operator, Parser, Payload, TypeRef};
-
-    if bytes.len() < 8 || &bytes[..4] != b"\0asm" {
-        return None;
-    }
-
-    let mut has_guest_va = false;
-    let mut has_exported_func = false;
-    let mut guest_va_flags_to_share: Option<usize> = None;
-
-    for payload in Parser::new(0).parse_all(&bytes) {
-        let payload = payload.ok()?;
-        match payload {
-            Payload::ImportSection(reader) => {
-                let section_range = reader.range();
-                let mut mem_count = 0u32;
-                let mut table_count = 0u32;
-                for imp in reader.into_imports() {
-                    let imp = imp.ok()?;
-                    match (imp.module, imp.name, imp.ty) {
-                        ("env", "memory", TypeRef::Memory(mty)) if mem_count == 0 => {
-                            if !mty.shared || mty.maximum.is_none() {
-                                return None;
-                            }
-                            mem_count += 1;
-                        }
-                        ("env", "guest_va", TypeRef::Memory(mty)) if mem_count == 1 => {
-                            if mty.memory64 || mty.maximum.is_none() {
-                                return None;
-                            }
-                            if !mty.shared {
-                                let start = usize::try_from(section_range.start).ok()?;
-                                let end = usize::try_from(section_range.end).ok()?;
-                                let pos = find_guest_va_limits_flags_offset(&bytes, start..end)
-                                    .filter(|&i| bytes.get(i) == Some(&0x01))?;
-                                guest_va_flags_to_share = Some(pos);
-                            }
-                            has_guest_va = true;
-                            mem_count += 1;
-                        }
-                        ("env", "table", TypeRef::Table(_)) if table_count == 0 => {
-                            table_count += 1;
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-            Payload::FunctionSection(reader) if reader.count() > MAX_SUPER_AOT_FUNCTIONS => {
-                return None;
-            }
-            Payload::MemorySection(_)
-            | Payload::TableSection(_)
-            | Payload::ElementSection(_)
-            | Payload::DataCountSection { .. }
-            | Payload::DataSection(_)
-            | Payload::StartSection { .. }
-            | Payload::TagSection(_) => {
-                return None;
-            }
-            Payload::ExportSection(reader) => {
-                for exp in reader {
-                    let exp = exp.ok()?;
-                    if exp.kind == ExternalKind::Func {
-                        has_exported_func = true;
-                    }
-                }
-            }
-            Payload::CodeSectionEntry(body) => {
-                let mut ops = body.get_operators_reader().ok()?;
-                while !ops.eof() {
-                    match ops.read().ok()? {
-                        Operator::MemoryGrow { .. }
-                        | Operator::TableGrow { .. }
-                        | Operator::TableSet { .. }
-                        | Operator::TableCopy { .. }
-                        | Operator::TableInit { .. }
-                        | Operator::TableFill { .. }
-                        | Operator::MemoryAtomicWait32 { .. }
-                        | Operator::MemoryAtomicWait64 { .. } => return None,
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if !has_exported_func {
-        return None;
-    }
-    if let Some(pos) = guest_va_flags_to_share {
-        bytes[pos] = 0x03;
-    }
-    Some(DiscoveredAotSeed {
-        wasm_bytes: bytes,
-        requires_hw_mmu: has_guest_va,
-    })
-}
-
-/// Discover compatible `.kw-aot.wasm` (and manifest-verified `.wasm`) packs inside `dir`
-/// under strict count/byte budgets for automatic seeding into [`SuperJitBuilder`].
-pub(super) fn discover_aot_super_seeds(dir: &Path) -> Vec<DiscoveredAotSeed> {
-    if !super_jit_enabled() {
-        return Vec::new();
-    }
-    let Ok(read_dir) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<(String, PathBuf)> = Vec::new();
-    for entry in read_dir.flatten() {
-        let path = entry.path();
-        if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
-            entries.push((fname.to_string(), path));
-        }
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut seeds: Vec<DiscoveredAotSeed> = Vec::new();
-    let mut seen_files: HashSet<String> = HashSet::new();
-    let mut total_bytes: usize = 0;
-
-    // Pass 1: Manifest-backed packs (cryptographically verified against `manifest.wasm_sha256`).
-    for (fname, path) in &entries {
-        if seeds.len() >= MAX_AOT_SUPER_SEED_PACKS
-            || total_bytes >= MAX_AOT_SUPER_SEED_TOTAL_BYTES
-        {
-            break;
-        }
-        if !fname.ends_with(".manifest.json") {
-            continue;
-        }
-        let Ok(manifest) = AotPackManifest::load_from_path(path) else {
-            continue;
-        };
-        let wasm_name = if !manifest.wasm_file.is_empty()
-            && Path::new(&manifest.wasm_file).components().count() == 1
-        {
-            manifest.wasm_file.clone()
-        } else {
-            format!("pack-{}.wasm", manifest.build_id)
-        };
-        if !seen_files.insert(wasm_name.clone()) {
-            continue;
-        }
-        let max_len = MAX_AOT_SUPER_SEED_SINGLE_BYTES
-            .min(MAX_AOT_SUPER_SEED_TOTAL_BYTES.saturating_sub(total_bytes));
-        let Some(raw) = read_bounded_aot_wasm_file(&dir.join(&wasm_name), max_len) else {
-            continue;
-        };
-        if sha256_hex_bytes(&raw) != manifest.wasm_sha256 {
-            continue;
-        }
-        if let Some(seed) = inspect_and_normalize_aot_seed_wasm(raw) {
-            total_bytes = total_bytes.saturating_add(seed.wasm_bytes.len());
-            seeds.push(seed);
-        }
-    }
-
-    // Pass 2: Standalone `*.kw-aot.wasm` packs not already covered by a manifest.
-    for (fname, path) in &entries {
-        if seeds.len() >= MAX_AOT_SUPER_SEED_PACKS
-            || total_bytes >= MAX_AOT_SUPER_SEED_TOTAL_BYTES
-        {
-            break;
-        }
-        if !fname.ends_with(".kw-aot.wasm") || !seen_files.insert(fname.clone()) {
-            continue;
-        }
-        let max_len = MAX_AOT_SUPER_SEED_SINGLE_BYTES
-            .min(MAX_AOT_SUPER_SEED_TOTAL_BYTES.saturating_sub(total_bytes));
-        let Some(raw) = read_bounded_aot_wasm_file(path, max_len) else {
-            continue;
-        };
-        if let Some(seed) = inspect_and_normalize_aot_seed_wasm(raw) {
-            total_bytes = total_bytes.saturating_add(seed.wasm_bytes.len());
-            seeds.push(seed);
-        }
-    }
-
-    seeds
-}
-
-pub(super) fn seed_matching_super_builders(
-    engine: &Engine,
-    fallback_cache_root: Option<&Path>,
-    seeds: &[DiscoveredAotSeed],
-) {
-    if seeds.is_empty() || !super_jit_enabled() {
-        return;
-    }
-    let has_non_hw = seeds.iter().any(|s| !s.requires_hw_mmu);
-    let has_hw = seeds.iter().any(|s| s.requires_hw_mmu);
-
-    if has_non_hw
-        && let Some((builder, newly_spawned)) =
-            super_jit_builder_for_inner(engine, false, fallback_cache_root)
-        && !newly_spawned
-    {
-        for seed in seeds.iter().filter(|s| !s.requires_hw_mmu) {
-            builder.seed_aot_wasm(&seed.wasm_bytes);
-        }
-    }
-    if has_hw
-        && let Some((builder, newly_spawned)) =
-            super_jit_builder_for_inner(engine, true, fallback_cache_root)
-        && !newly_spawned
-    {
-        for seed in seeds {
-            builder.seed_aot_wasm(&seed.wasm_bytes);
-        }
-    }
-}
-
 /// Register a [`BuildIdAotRegistry`] as a Stage 2 (`STAGE_HOST_CACHES`) [`MemoryShedder`]
 /// on `coordinator` so 256/512 MiB containers automatically evict cold unused AOT packs
 /// under Stage 2/3 memory pressure.
@@ -618,9 +147,8 @@ pub(crate) fn register_current_aot_pack_shedder(
 }
 
 /// Discover and index optional pre-built distro ELF AOT packs under `NANOCELL_AOT_PACK_DIR`
-/// or `<cache_root>/aot-packs/`, register the registry with [`global_memory_coordinator`]
-/// for automatic Stage 2/3 LRU shedding, and auto-seed matching [`SuperJitBuilder`] instances
-/// with valid `.kw-aot.wasm` / manifest-verified packs under bounded budgets.
+/// or `<cache_root>/aot-packs/`, and register the registry with [`global_memory_coordinator`]
+/// for automatic Stage 2/3 LRU shedding.
 ///
 /// Performs a single fast `is_dir()` check and returns `None` with zero boot overhead when absent.
 pub(crate) fn configure_aot_pack_registry(
@@ -634,7 +162,6 @@ pub(crate) fn configure_aot_pack_registry(
             if mgr.configured_dir.as_deref() != Some(dir.as_path()) {
                 mgr.configured_dir = Some(dir);
                 mgr.registry = None;
-                mgr.seeds = Arc::new(Vec::new());
                 mgr.global_shedder_id.take()
             } else {
                 None
@@ -655,20 +182,15 @@ pub(crate) fn configure_aot_pack_registry(
     }
     let reg = Arc::new(BuildIdAotRegistry::new(&dir));
     let _ = reg.index_dir(engine);
-    let seeds = Arc::new(discover_aot_super_seeds(&dir));
     let new_shedder_id = register_aot_pack_shedder(&reg, global_memory_coordinator());
     let old_shedder = {
         let mut mgr = lock_or_recover(aot_pack_registry_manager());
         mgr.configured_dir = Some(dir);
         mgr.registry = Some(Arc::clone(&reg));
-        mgr.seeds = Arc::clone(&seeds);
         mgr.global_shedder_id.replace(new_shedder_id)
     };
     if let Some(id) = old_shedder {
         global_memory_coordinator().unregister_shedder(id);
-    }
-    if !seeds.is_empty() {
-        seed_matching_super_builders(engine, Some(cache_root), &seeds);
     }
     Some(reg)
 }
@@ -729,13 +251,13 @@ fn disk_cwasm_max_bytes() -> usize {
 /// `.cwasm` disk caching, process-wide in-memory sharing, and merged `.super.cwasm` packs
 /// share identical canonical keys.
 pub(super) fn canonical_codegen_wasm_hash(wasm_bytes: &[u8]) -> Option<[u8; 32]> {
-    crate::wasm_os::super_jit::canonical_codegen_hash_bytes(wasm_bytes)
+    kwemu_meta::canonical_codegen_hash_bytes(wasm_bytes)
 }
 
 /// Always-present canonical semantic Wasm SHA-256 hash for JIT module deduplication.
 #[allow(dead_code)]
 pub(crate) fn canonical_jit_wasm_hash(wasm_bytes: &[u8]) -> [u8; 32] {
-    crate::wasm_os::super_jit::canonical_jit_wasm_hash(wasm_bytes)
+    kwemu_meta::canonical_jit_wasm_hash(wasm_bytes)
 }
 
 pub(super) fn hash32_hex(hash: &[u8; 32]) -> String {

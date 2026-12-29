@@ -10,18 +10,15 @@ struct ResetDiskCacheGuard;
 impl Drop for ResetDiskCacheGuard {
     fn drop(&mut self) {
         flush_pending_async_cwasm_writes();
-        let old_builders: Vec<Arc<SuperJitBuilder>> = {
+        {
             let mut mgr = lock_or_recover(disk_jit_cache_manager());
             mgr.configured_root = None;
             mgr.explicitly_disabled = false;
-            mgr.super_builders.drain().map(|(_, b)| b).collect()
-        };
-        drop(old_builders);
+        }
         let old_shedder = {
             let mut aot = lock_or_recover(aot_pack_registry_manager());
             aot.configured_dir = None;
             aot.registry = None;
-            aot.seeds = Arc::new(Vec::new());
             aot.global_shedder_id.take()
         };
         if let Some(id) = old_shedder {
@@ -1605,372 +1602,9 @@ fn jit_compiles_and_syncs_guest_va_mem1_modules_across_multiple_task_stores() {
 }
 
 #[test]
-fn super_jit_builder_coalesces_warm_reloads_and_smc_invalidates_on_free_and_overwrite() {
-    let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
-    let _reset = ResetDiskCacheGuard;
-    let _super_jit = TestSuperJitGuard::enable();
-
-    let dir = tempfile::tempdir().unwrap();
-    let (engine, memory) = new_shared_test_jit_env();
-    configure_disk_jit_cache(dir.path(), &engine);
-
-    let pid = std::process::id() as i32;
-    let ret_a = (pid.wrapping_mul(73)) ^ 0x1a2b_3c4d;
-    let ret_b = (pid.wrapping_mul(79)) ^ 0x5e6f_7081;
-    let ret_c = (pid.wrapping_mul(83)) ^ 0x0918_2736;
-    let wasm_a = build_const_jit_wasm(ret_a, false);
-    let wasm_b = build_const_jit_wasm(ret_b, false);
-    let wasm_c = build_const_jit_wasm(ret_c, false);
-    let hash_a: [u8; 32] = Sha256::digest(&wasm_a).into();
-    let hash_b: [u8; 32] = Sha256::digest(&wasm_b).into();
-
-    // 1. Cold compile blocks A & B -> background Tier-1 upgrades record them in SuperJitBuilder.
-    let budget1 = Arc::new(Mutex::new(JitBudget::default()));
-    let shared1 = SharedJitState::with_dual_speed_config(true, Arc::clone(&budget1), true, 0);
-    let (mut store1, mut task1) = new_task_store_with_table(&engine, &budget1);
-    assert_eq!(
-        shared1.compile(&mut store1, &engine, &memory, None, &mut task1, &wasm_a, 1, 0),
-        0
-    );
-    assert_eq!(
-        shared1.compile(&mut store1, &engine, &memory, None, &mut task1, &wasm_b, 2, 0),
-        0
-    );
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while shared1.snapshot().tier1_upgraded < 2 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(shared1.snapshot().tier1_upgraded, 2);
-
-    // Flush SuperJitBuilder so `.super.cwasm` + `.super.json` are persisted on disk.
-    let builder = super_jit_builder_for(&engine, false).expect("super builder active");
-    let pack = builder
-        .flush_and_wait(Duration::from_secs(10))
-        .expect("super pack must build");
-    assert!(pack.contains_hash(&hash_a));
-    assert!(pack.contains_hash(&hash_b));
-    assert!(pack.cwasm_path.is_file());
-    assert!(pack.manifest_path.is_file());
-    drop(builder);
-
-    // 2. Evict in-memory global cache AND remove single-block disk packfile so warm reload
-    //    can ONLY succeed via the persisted `.super.cwasm` pack!
-    {
-        let mut gcache = lock_or_recover(global_jit_cache());
-        for h in [hash_a, hash_b] {
-            gcache.remove_semantic_hash(&h);
-        }
-    }
-    let tag = engine_compat_tag(&engine);
-    let _ = fs::remove_dir_all(dir.path().join(format!("jit-cwasm-{tag}")));
-    {
-        let old_builders: Vec<Arc<SuperJitBuilder>> = {
-            let mut mgr = lock_or_recover(disk_jit_cache_manager());
-            mgr.super_builders.drain().map(|(_, b)| b).collect()
-        };
-        drop(old_builders);
-    }
-    configure_disk_jit_cache(dir.path(), &engine);
-
-    // 3. Warm reload into a fresh SharedJitState with two TaskStores (task_a & task_b).
-    let budget2 = Arc::new(Mutex::new(JitBudget::default()));
-    let shared2 = SharedJitState::with_budget(true, Arc::clone(&budget2));
-    let (mut store_a, mut task_a) = new_task_store_with_table(&engine, &budget2);
-    let (mut store_b, mut task_b) = new_task_store_with_table(&engine, &budget2);
-
-    assert_eq!(
-        shared2.compile(&mut store_a, &engine, &memory, None, &mut task_a, &wasm_a, 1, 0),
-        0
-    );
-    assert_eq!(
-        shared2.compile(&mut store_a, &engine, &memory, None, &mut task_a, &wasm_b, 2, 0),
-        0
-    );
-    // Zero Tier-0 compiles and ONLY ONE Wasmtime Instance across both blocks!
-    let snap2 = shared2.snapshot();
-    assert_eq!(snap2.tier0_compiled, 0, "super-jit hit must skip Tier-0");
-    assert_eq!(snap2.cache_hits, 2);
-    assert_eq!(task_a.live_instances(), 1, "super-module instantiates once per TaskStore");
-    assert!(task_a.super_rt.is_some());
-
-    // Verify both super-module functions execute and witness globals match slots 1 & 2.
-    let rt_a = task_a.super_rt.as_ref().unwrap();
-    let g_a = rt_a.lookup(&hash_a).unwrap().witness_global;
-    let g_b = rt_a.lookup(&hash_b).unwrap().witness_global;
-    assert_eq!(g_a.get(&mut store_a).unwrap_i32(), 1);
-    assert_eq!(g_b.get(&mut store_a).unwrap_i32(), 2);
-
-    let f_a = task_a
-        .table
-        .unwrap()
-        .get(&mut store_a, 1)
-        .and_then(|r| match r {
-            Ref::Func(f) => f,
-            _ => None,
-        })
-        .unwrap();
-    let f_b = task_a
-        .table
-        .unwrap()
-        .get(&mut store_a, 2)
-        .and_then(|r| match r {
-            Ref::Func(f) => f,
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(
-        f_a.typed::<(), i32>(&store_a)
-            .unwrap()
-            .call(&mut store_a, ())
-            .unwrap(),
-        ret_a
-    );
-    assert_eq!(
-        f_b.typed::<(), i32>(&store_a)
-            .unwrap()
-            .call(&mut store_a, ())
-            .unwrap(),
-        ret_b
-    );
-
-    // 4. Multi-task sync_task propagates super-module slots with 1 instance on task_b.
-    shared2
-        .sync_task(&mut store_b, &memory, None, &mut task_b)
-        .unwrap();
-    assert_eq!(task_b.live_instances(), 1);
-    let g_a_task_b = task_b
-        .super_rt
-        .as_ref()
-        .unwrap()
-        .lookup(&hash_a)
-        .unwrap()
-        .witness_global;
-    assert_eq!(g_a_task_b.get(&mut store_b).unwrap_i32(), 1);
-
-    // 5. SMC invalidation on `free(slot 1)`: witness global resets to 0 on task_a immediately
-    //    and on task_b upon `sync_task`.
-    shared2.free(&mut store_a, &mut task_a, 1);
-    assert_eq!(
-        g_a.get(&mut store_a).unwrap_i32(),
-        0,
-        "free(slot) must atomically clear super-jit witness global on freeing task"
-    );
-    shared2
-        .sync_task(&mut store_b, &memory, None, &mut task_b)
-        .unwrap();
-    assert_eq!(
-        g_a_task_b.get(&mut store_b).unwrap_i32(),
-        0,
-        "sync_task must clear super-jit witness global on peer tasks after free(slot)"
-    );
-
-    // 6. SMC invalidation on overwriting slot 2 with a non-super block (wasm_c):
-    //    witness global for B resets to 0 and new single-block executes cleanly.
-    assert_eq!(
-        shared2.compile(&mut store_a, &engine, &memory, None, &mut task_a, &wasm_c, 2, 0),
-        0
-    );
-    assert_eq!(
-        g_b.get(&mut store_a).unwrap_i32(),
-        0,
-        "overwriting slot with non-super block must clear prior super-jit witness global"
-    );
-    let f_c = task_a
-        .table
-        .unwrap()
-        .get(&mut store_a, 2)
-        .and_then(|r| match r {
-            Ref::Func(f) => f,
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(
-        f_c.typed::<(), i32>(&store_a)
-            .unwrap()
-            .call(&mut store_a, ())
-            .unwrap(),
-        ret_c
-    );
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[test]
-fn super_jit_supports_hw_mmu_guest_va_blocks_cleanly() {
-    use crate::wasm_os::hw_mmu::{
-        APERTURE_PAGES, HwMmuAperture, MMU_OP_MAP, MMU_PROT_RW, Mem0Backing,
-    };
-    use wasm_encoder::{
-        CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
-        ImportSection, Instruction, MemArg, MemArgTarget, MemoryType as EncMemType,
-        Module as EncModule, TableType as EncTableType, TypeSection, ValType,
-    };
-
-    let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
-    let _reset = ResetDiskCacheGuard;
-    let _super_jit = TestSuperJitGuard::enable();
-
-    let dir = tempfile::tempdir().unwrap();
-    let engine = shared_engine().unwrap();
-    configure_disk_jit_cache(dir.path(), &engine);
-
-    let mem0_bytes = 256 * 1024usize;
-    let memory =
-        SharedMemory::new(&engine, wasmtime::MemoryType::shared(4, 4).unwrap()).unwrap();
-    let backing = Mem0Backing::attach_for_test(&memory, mem0_bytes).unwrap();
-    let aperture = HwMmuAperture::new(&engine, backing).unwrap();
-    let gran = u64::from(aperture.granularity());
-    let va: u64 = 0x0040_0000;
-    let m0_off: u64 = gran;
-    assert_eq!(
-        aperture.handle_op(MMU_OP_MAP, va, m0_off, (gran << 8) | u64::from(MMU_PROT_RW)),
-        1
-    );
-    // SAFETY: Test exclusively owns `memory`.
-    unsafe {
-        let ptr = memory.data()[m0_off as usize..m0_off as usize + 4]
-            .as_ptr()
-            .cast::<u8>()
-            .cast_mut();
-        std::ptr::copy_nonoverlapping(&100i32.to_le_bytes()[0], ptr, 4);
-    }
-
-    let build_hw_block = |delta: i32| -> Vec<u8> {
-        let mut m = EncModule::new();
-        let mut types = TypeSection::new();
-        types.ty().function([ValType::I32], [ValType::I32]);
-        m.section(&types);
-        let mut imports = ImportSection::new();
-        imports.import(
-            "env",
-            "memory",
-            EntityType::Memory(EncMemType {
-                minimum: 0,
-                maximum: Some(65_536),
-                memory64: false,
-                shared: true,
-                page_size_log2: None,
-            }),
-        );
-        imports.import(
-            "env",
-            "guest_va",
-            EntityType::Memory(EncMemType {
-                minimum: u64::from(APERTURE_PAGES),
-                maximum: Some(u64::from(APERTURE_PAGES)),
-                memory64: false,
-                shared: false,
-                page_size_log2: None,
-            }),
-        );
-        imports.import(
-            "env",
-            "table",
-            EntityType::Table(EncTableType {
-                element_type: wasm_encoder::RefType::FUNCREF,
-                minimum: 0,
-                maximum: None,
-                table64: false,
-                shared: false,
-            }),
-        );
-        m.section(&imports);
-        let mut funcs = FunctionSection::new();
-        funcs.function(0);
-        m.section(&funcs);
-        let mut exports = ExportSection::new();
-        exports.export("f", ExportKind::Func, 0);
-        m.section(&exports);
-        let mut code = CodeSection::new();
-        let mut f = Function::new([]);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Load(MemArg {
-            offset: 0,
-            align: 2,
-            target: MemArgTarget::Memory(1),
-            ordering: None,
-        }));
-        f.instruction(&Instruction::I32Const(delta));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::End);
-        code.function(&f);
-        m.section(&code);
-        m.finish()
-    };
-
-    let delta = ((std::process::id() as i32) & 0xff) + 7;
-    let wasm_hw = build_hw_block(delta);
-    let hash_hw: [u8; 32] = Sha256::digest(&wasm_hw).into();
-
-    let budget1 = Arc::new(Mutex::new(JitBudget::default()));
-    let shared1 = SharedJitState::with_dual_speed_config(true, Arc::clone(&budget1), true, 0);
-    let (mut store1, mut task1) = new_task_store_with_table(&engine, &budget1);
-    assert_eq!(
-        shared1.compile(
-            &mut store1,
-            &engine,
-            &memory,
-            Some(aperture.guest_va()),
-            &mut task1,
-            &wasm_hw,
-            1,
-            0
-        ),
-        0
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while shared1.snapshot().tier1_upgraded == 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let builder = super_jit_builder_for(&engine, true).expect("hw_mmu super builder active");
-    let pack = builder
-        .flush_and_wait(Duration::from_secs(10))
-        .expect("hw_mmu super pack must build");
-    assert!(pack.manifest.has_guest_va);
-    assert!(pack.manifest.guest_va_shared);
-    assert!(pack.contains_hash(&hash_hw));
-
-    // Warm-hit into fresh TaskStore with `Some(aperture.guest_va())`.
-    let budget2 = Arc::new(Mutex::new(JitBudget::default()));
-    let shared2 = SharedJitState::with_budget(true, Arc::clone(&budget2));
-    let (mut store2, mut task2) = new_task_store_with_table(&engine, &budget2);
-    assert_eq!(
-        shared2.compile(
-            &mut store2,
-            &engine,
-            &memory,
-            Some(aperture.guest_va()),
-            &mut task2,
-            &wasm_hw,
-            1,
-            0
-        ),
-        0
-    );
-    assert_eq!(shared2.snapshot().tier0_compiled, 0);
-    let f = task2
-        .table
-        .unwrap()
-        .get(&mut store2, 1)
-        .and_then(|r| match r {
-            Ref::Func(f) => f,
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(
-        f.typed::<i32, i32>(&store2)
-            .unwrap()
-            .call(&mut store2, va as i32)
-            .unwrap(),
-        100 + delta
-    );
-}
-
-#[test]
 fn aot_pack_registry_is_absent_by_default_and_discovers_subdir_when_present() {
     let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
     let _reset = ResetDiskCacheGuard;
-    let _super_jit = TestSuperJitGuard::enable();
 
     let dir = tempfile::tempdir().unwrap();
     let engine = shared_engine().unwrap();
@@ -1988,433 +1622,6 @@ fn aot_pack_registry_is_absent_by_default_and_discovers_subdir_when_present() {
     assert_eq!(reg.pack_dir(), aot_dir.as_path());
     assert_eq!(aot_pack_stats().unwrap().indexed_packs, 0);
     assert!(lookup_aot_pack(&engine, "deadbeef01234567", 0).is_none());
-    // Empty aot-packs directory must not eagerly spawn a SuperJitBuilder.
-    assert!(super_jit_stats(&engine).is_none());
-}
-
-#[test]
-fn aot_pack_auto_seeds_super_jit_and_merges_with_live_kwemu_fn_fragments() {
-    use crate::wasm_os::super_jit::{
-        FN_FLAG_FRAGMENT, FnFragmentMeta, KWEMU_FN_VERSION, append_fn_meta_section,
-    };
-    use wasm_encoder::{
-        BlockType, CodeSection, ConstExpr, EntityType, ExportKind, ExportSection, Function,
-        FunctionSection, GlobalSection, GlobalType, ImportSection, Instruction, MemArg,
-        MemArgTarget, MemoryType as EncMemType, Module as EncModule, RefType,
-        TableType as EncTableType, TypeSection, ValType,
-    };
-
-    let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
-    let _reset = ResetDiskCacheGuard;
-    let _super_jit = TestSuperJitGuard::enable();
-
-    let dir = tempfile::tempdir().unwrap();
-    let aot_dir = dir.path().join("aot-packs");
-    fs::create_dir_all(&aot_dir).unwrap();
-
-    // 1. Write a valid offline Whole-ELF `.kw-aot.wasm` pack into `<cache_root>/aot-packs/`:
-    //    - imports `env.memory` (SharedMemory) & `env.table`
-    //    - exports mutable globals `g_seg_valid = 1` (i32) & `g_elf_base = 0` (i64)
-    //    - exports `aot_seed_x0(a, b) -> i64`: writes `a + b` to `cpu.x[0]` (`mem0[0]`)
-    //    - exports `aot_mul_guarded(a, b) -> i64`: returns `a * b` if `g_seg_valid != 0`, else -1
-    let aot_wasm = {
-        let mut m = EncModule::new();
-        let mut types = TypeSection::new();
-        types
-            .ty()
-            .function([ValType::I64, ValType::I64], [ValType::I64]);
-        m.section(&types);
-
-        let mut imports = ImportSection::new();
-        imports.import(
-            "env",
-            "memory",
-            EntityType::Memory(EncMemType {
-                minimum: 0,
-                maximum: Some(65_536),
-                memory64: false,
-                shared: true,
-                page_size_log2: None,
-            }),
-        );
-        imports.import(
-            "env",
-            "table",
-            EntityType::Table(EncTableType {
-                element_type: RefType::FUNCREF,
-                minimum: 0,
-                maximum: None,
-                table64: false,
-                shared: false,
-            }),
-        );
-        m.section(&imports);
-
-        let mut funcs = FunctionSection::new();
-        funcs.function(0);
-        funcs.function(0);
-        m.section(&funcs);
-
-        let mut globals = GlobalSection::new();
-        globals.global(
-            GlobalType {
-                val_type: ValType::I32,
-                mutable: true,
-                shared: false,
-            },
-            &ConstExpr::i32_const(1),
-        );
-        globals.global(
-            GlobalType {
-                val_type: ValType::I64,
-                mutable: true,
-                shared: false,
-            },
-            &ConstExpr::i64_const(0),
-        );
-        m.section(&globals);
-
-        let mut exports = ExportSection::new();
-        exports.export("aot_seed_x0", ExportKind::Func, 0);
-        exports.export("aot_mul_guarded", ExportKind::Func, 1);
-        exports.export("g_seg_valid", ExportKind::Global, 0);
-        exports.export("g_elf_base", ExportKind::Global, 1);
-        m.section(&exports);
-
-        let mut f0 = Function::new([(1, ValType::I64)]);
-        f0.instruction(&Instruction::LocalGet(0));
-        f0.instruction(&Instruction::LocalGet(1));
-        f0.instruction(&Instruction::I64Add);
-        f0.instruction(&Instruction::LocalSet(2));
-        f0.instruction(&Instruction::I32Const(0));
-        f0.instruction(&Instruction::LocalGet(2));
-        f0.instruction(&Instruction::I64Store(MemArg {
-            offset: 0,
-            align: 3,
-            target: MemArgTarget::Memory(0),
-            ordering: None,
-        }));
-        f0.instruction(&Instruction::LocalGet(2));
-        f0.instruction(&Instruction::End);
-
-        let mut f1 = Function::new(Vec::<(u32, ValType)>::new());
-        f1.instruction(&Instruction::GlobalGet(0));
-        f1.instruction(&Instruction::I32Eqz);
-        f1.instruction(&Instruction::If(BlockType::Empty));
-        f1.instruction(&Instruction::I64Const(-1));
-        f1.instruction(&Instruction::Return);
-        f1.instruction(&Instruction::End);
-        f1.instruction(&Instruction::LocalGet(0));
-        f1.instruction(&Instruction::LocalGet(1));
-        f1.instruction(&Instruction::I64Mul);
-        f1.instruction(&Instruction::End);
-
-        let mut code = CodeSection::new();
-        code.function(&f0);
-        code.function(&f1);
-        m.section(&code);
-        m.finish()
-    };
-    fs::write(aot_dir.join("busybox-sample.kw-aot.wasm"), &aot_wasm).unwrap();
-    // Corrupt / non-Wasm `.kw-aot.wasm` must be safely skipped without failing seeding.
-    fs::write(aot_dir.join("corrupt-ignored.kw-aot.wasm"), b"NOT_A_WASM").unwrap();
-
-    let (engine, memory) = new_shared_test_jit_env();
-    configure_disk_jit_cache(dir.path(), &engine);
-    let reg = configure_aot_pack_registry(dir.path(), &engine)
-        .expect("aot-packs dir must be discovered");
-    assert_eq!(reg.pack_dir(), aot_dir.as_path());
-
-    // Auto-seeding must already be visible in `super_jit_stats` before any online block runs!
-    let stats_seeded = super_jit_stats_for(&engine, false)
-        .expect("auto-seeding valid .kw-aot.wasm must activate SuperJitBuilder");
-    assert_eq!(stats_seeded.aot_seeded_modules, 1);
-    assert!(super_jit_stats(&engine).unwrap().aot_seeded_modules >= 1);
-
-    // 2. Build 2 live `"kwemu.fn"` online JIT fragments for the same guest function
-    //    (`fn_entry_pc = 0x50_0000`), matching `kwemu`'s 4-arg `(l_x, l_cpu, l_irq, l_jl) -> i64` ABI.
-    let build_fn_frag = |fn_pc: u64,
-                         entry_pc: u64,
-                         next_pc: Option<u64>,
-                         xfer_off: Option<u64>,
-                         add_k: Option<i64>,
-                         mul_k: Option<i64>|
-     -> Vec<u8> {
-        let mut m = EncModule::new();
-        let mut types = TypeSection::new();
-        types.ty().function(
-            [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-            [ValType::I64],
-        );
-        m.section(&types);
-
-        let mut imports = ImportSection::new();
-        imports.import(
-            "env",
-            "memory",
-            EntityType::Memory(EncMemType {
-                minimum: 0,
-                maximum: Some(65_536),
-                memory64: false,
-                shared: true,
-                page_size_log2: None,
-            }),
-        );
-        imports.import(
-            "env",
-            "table",
-            EntityType::Table(EncTableType {
-                element_type: RefType::FUNCREF,
-                minimum: 0,
-                maximum: None,
-                table64: false,
-                shared: false,
-            }),
-        );
-        m.section(&imports);
-
-        let mut funcs = FunctionSection::new();
-        funcs.function(0);
-        m.section(&funcs);
-
-        let mut exports = ExportSection::new();
-        exports.export("f", ExportKind::Func, 0);
-        m.section(&exports);
-
-        // Locals: params 0..3, declared 4..10 (L_NPC=4, L_CODE=5, tmp_x0=6, lt=10).
-        let mut body = Function::new([(7, ValType::I64)]);
-        body.instruction(&Instruction::LocalGet(3));
-        body.instruction(&Instruction::I64Eqz);
-        body.instruction(&Instruction::If(BlockType::Empty));
-        body.instruction(&Instruction::I64Const(entry_pc as i64));
-        body.instruction(&Instruction::LocalSet(4));
-        body.instruction(&Instruction::I64Const(66));
-        body.instruction(&Instruction::LocalSet(5));
-        body.instruction(&Instruction::I64Const(-1));
-        body.instruction(&Instruction::Return);
-        body.instruction(&Instruction::End);
-
-        body.instruction(&Instruction::LocalGet(0));
-        body.instruction(&Instruction::I32WrapI64);
-        body.instruction(&Instruction::I64Load(MemArg {
-            offset: 0,
-            align: 3,
-            target: MemArgTarget::Memory(0),
-            ordering: None,
-        }));
-        if let Some(k) = add_k {
-            body.instruction(&Instruction::I64Const(k));
-            body.instruction(&Instruction::I64Add);
-        }
-        if let Some(k) = mul_k {
-            body.instruction(&Instruction::I64Const(k));
-            body.instruction(&Instruction::I64Mul);
-        }
-        body.instruction(&Instruction::LocalSet(6));
-
-        body.instruction(&Instruction::LocalGet(0));
-        body.instruction(&Instruction::I32WrapI64);
-        body.instruction(&Instruction::LocalGet(6));
-        body.instruction(&Instruction::I64Store(MemArg {
-            offset: 0,
-            align: 3,
-            target: MemArgTarget::Memory(0),
-            ordering: None,
-        }));
-
-        if let (Some(target_pc), Some(off)) = (next_pc, xfer_off) {
-            body.instruction(&Instruction::I64Const(target_pc as i64));
-            body.instruction(&Instruction::LocalSet(4));
-            body.instruction(&Instruction::I64Const(64));
-            body.instruction(&Instruction::LocalSet(5));
-            body.instruction(&Instruction::LocalGet(1));
-            body.instruction(&Instruction::I32WrapI64);
-            body.instruction(&Instruction::I64Load(MemArg {
-                offset: off,
-                align: 3,
-                target: MemArgTarget::Memory(0),
-                ordering: None,
-            }));
-            body.instruction(&Instruction::LocalTee(10));
-            body.instruction(&Instruction::I64Const(0));
-            body.instruction(&Instruction::I64Ne);
-            body.instruction(&Instruction::If(BlockType::Empty));
-            body.instruction(&Instruction::LocalGet(0));
-            body.instruction(&Instruction::LocalGet(1));
-            body.instruction(&Instruction::LocalGet(2));
-            body.instruction(&Instruction::LocalGet(3));
-            body.instruction(&Instruction::LocalGet(10));
-            body.instruction(&Instruction::I64Const(48));
-            body.instruction(&Instruction::I64ShrU);
-            body.instruction(&Instruction::I32WrapI64);
-            body.instruction(&Instruction::ReturnCallIndirect {
-                type_index: 0,
-                table_index: 0,
-            });
-            body.instruction(&Instruction::End);
-        }
-
-        body.instruction(&Instruction::LocalGet(6));
-        body.instruction(&Instruction::End);
-
-        let mut code = CodeSection::new();
-        code.function(&body);
-        m.section(&code);
-        let raw = m.finish();
-
-        let meta = FnFragmentMeta {
-            version: KWEMU_FN_VERSION,
-            flags: FN_FLAG_FRAGMENT,
-            fn_entry_pc: fn_pc,
-            entry_pc,
-            insn_count: 16,
-            member_pcs: vec![entry_pc],
-            internal_exit_pcs: next_pc.into_iter().collect(),
-            explicit_section: true,
-        };
-        append_fn_meta_section(&raw, &meta).unwrap()
-    };
-
-    let fn_pc = 0x50_0000u64 + ((std::process::id() as u64 & 0xff) << 12);
-    let frag0 = build_fn_frag(fn_pc, fn_pc, Some(fn_pc + 0x40), Some(512), Some(10), None);
-    let frag1 = build_fn_frag(fn_pc, fn_pc + 0x40, None, None, None, Some(3));
-    let hash0: [u8; 32] = Sha256::digest(&frag0).into();
-    let hash1: [u8; 32] = Sha256::digest(&frag1).into();
-
-    // 3. Compile both live fragments through `SharedJitState::compile(...)` -> feeds
-    //    `SuperJitBuilder::record_fragment_or_block(...)`, which auto-triggers coalescing!
-    let budget1 = Arc::new(Mutex::new(JitBudget::default()));
-    let shared1 = SharedJitState::with_dual_speed_config(true, Arc::clone(&budget1), true, 0);
-    let (mut store1, mut task1) = new_task_store_with_table(&engine, &budget1);
-    assert_eq!(
-        shared1.compile(&mut store1, &engine, &memory, None, &mut task1, &frag0, 1, 0),
-        0
-    );
-    assert_eq!(
-        shared1.compile(&mut store1, &engine, &memory, None, &mut task1, &frag1, 2, 0),
-        0
-    );
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while shared1.snapshot().tier1_upgraded < 2 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(shared1.snapshot().tier1_upgraded, 2);
-
-    let builder = super_jit_builder_for(&engine, false).expect("super builder active");
-    let _flushed = builder
-        .flush_and_wait(Duration::from_secs(10))
-        .expect("unified AOT + kwemu.fn .super.cwasm must build");
-    let pack = builder
-        .find_pack_for_hash(&hash0, None)
-        .expect("pack containing hash0 must exist in pack_lru");
-    assert!(pack.contains_hash(&hash0));
-    assert!(pack.contains_hash(&hash1));
-    assert_eq!(pack.manifest.stats.aot_seeded_modules, 1);
-    assert_eq!(pack.manifest.stats.fn_groups_detected, 1);
-    assert_eq!(pack.manifest.stats.fragments_reassembled, 2);
-    assert_eq!(pack.manifest.stats.functions_stitched, 1);
-
-    // Verify lightweight `super_jit_stats` / `super_jit_stats_for` expose every Wave 14 counter!
-    let stats_mode = super_jit_stats_for(&engine, false).expect("super_jit_stats_for available");
-    assert_eq!(stats_mode.aot_seeded_modules, 1);
-    assert_eq!(stats_mode.fn_groups_detected, 1);
-    assert_eq!(stats_mode.fragments_reassembled, 2);
-    assert_eq!(stats_mode.functions_stitched, 1);
-    assert!(stats_mode.coalesce_epochs >= 1);
-    assert!(stats_mode.builds_succeeded >= 1);
-
-    let stats_after = super_jit_stats(&engine).expect("super_jit_stats available");
-    assert!(stats_after.aot_seeded_modules >= 1);
-    assert!(stats_after.fn_groups_detected >= 1);
-    assert!(stats_after.fragments_reassembled >= 2);
-    assert!(stats_after.functions_stitched >= 1);
-    assert!(stats_after.coalesce_epochs >= 1);
-    assert!(stats_after.builds_succeeded >= 1);
-    drop(builder);
-
-    // 4. Evict in-memory + single-block disk caches so warm reload MUST instantiate the
-    //    SINGLE unified `.super.cwasm` holding BOTH offline AOT + stitched online JIT!
-    {
-        let mut gcache = lock_or_recover(global_jit_cache());
-        for h in [hash0, hash1] {
-            gcache.remove_semantic_hash(&h);
-        }
-    }
-    let tag = engine_compat_tag(&engine);
-    let _ = fs::remove_dir_all(dir.path().join(format!("jit-cwasm-{tag}")));
-    {
-        let old_builders: Vec<Arc<SuperJitBuilder>> = {
-            let mut mgr = lock_or_recover(disk_jit_cache_manager());
-            mgr.super_builders.drain().map(|(_, b)| b).collect()
-        };
-        drop(old_builders);
-    }
-    configure_disk_jit_cache(dir.path(), &engine);
-
-    let budget2 = Arc::new(Mutex::new(JitBudget::default()));
-    let shared2 = SharedJitState::with_budget(true, Arc::clone(&budget2));
-    let (mut store2, mut task2) = new_task_store_with_table(&engine, &budget2);
-    assert_eq!(
-        shared2.compile(&mut store2, &engine, &memory, None, &mut task2, &frag0, 1, 0),
-        0
-    );
-    assert_eq!(
-        shared2.compile(&mut store2, &engine, &memory, None, &mut task2, &frag1, 2, 0),
-        0
-    );
-    assert_eq!(shared2.snapshot().tier0_compiled, 0);
-    assert_eq!(
-        task2.live_instances(),
-        1,
-        "offline AOT + stitched online JIT must share ONE single Wasmtime Instance"
-    );
-
-    // Seed chain slot `l_cpu + 512 = (slot 2 << 48)` into shared memory.
-    // SAFETY: Test exclusively owns `memory` for this write.
-    unsafe {
-        let ptr = memory.data()[512..520].as_ptr().cast::<u8>().cast_mut();
-        std::ptr::copy_nonoverlapping(&(2u64 << 48).to_le_bytes()[0], ptr, 8);
-    }
-
-    // Execute offline AOT export (`aot_seed_x0(2, 3) = 5` -> writes `cpu.x[0] = 5`),
-    // then immediately execute stitched online JIT (`5 + 10 = 15`, `* 3 = 45`) in ONE Instance!
-    let rt = task2.super_rt.as_ref().expect("super runtime active");
-    let aot_seed = rt
-        .lookup_aot_func("aot_seed_x0")
-        .expect("aot_seed_x0 export preserved")
-        .typed::<(i64, i64), i64>(&store2)
-        .unwrap();
-    let aot_mul = rt
-        .lookup_aot_func("aot_mul_guarded")
-        .expect("aot_mul_guarded export preserved")
-        .typed::<(i64, i64), i64>(&store2)
-        .unwrap();
-    let g_valid = rt
-        .lookup_aot_global("g_seg_valid")
-        .expect("g_seg_valid export preserved");
-    assert_eq!(aot_seed.call(&mut store2, (2, 3)).unwrap(), 5);
-    assert_eq!(aot_mul.call(&mut store2, (6, 7)).unwrap(), 42);
-
-    let f_frag0 = task2
-        .table
-        .unwrap()
-        .get(&mut store2, 1)
-        .and_then(|r| match r {
-            Ref::Func(f) => f,
-            _ => None,
-        })
-        .unwrap();
-    let jit_res = f_frag0
-        .typed::<(i64, i64, i64, i64), i64>(&store2)
-        .unwrap()
-        .call(&mut store2, (0, 0, 0, 1))
-        .unwrap();
-    assert_eq!(jit_res, 45);
-
-    // Clearing AOT witness global immediately invalidates AOT function inside the unified Instance.
-    g_valid.set(&mut store2, wasmtime::Val::I32(0)).unwrap();
-    assert_eq!(aot_mul.call(&mut store2, (6, 7)).unwrap(), -1);
 }
 
 #[test]
@@ -2454,7 +1661,6 @@ fn aot_pack_registry_sheds_unused_packs_under_memory_pressure_stage2_and_stage3(
 
     let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
     let _reset = ResetDiskCacheGuard;
-    let _super_jit = TestSuperJitGuard::enable();
 
     let dir = tempfile::tempdir().unwrap();
     let aot_dir = dir.path().join("aot-packs");
@@ -2495,7 +1701,7 @@ fn aot_pack_registry_sheds_unused_packs_under_memory_pressure_stage2_and_stage3(
         m.section(&code);
         m.finish()
     };
-    let wasm_sha256 = sha256_hex_bytes(&pack_wasm);
+    let wasm_sha256 = crate::wasm_os::sync_util::sha256_hex(&pack_wasm);
 
     let make_manifest = |build_id: &str| AotPackManifest {
         schema_version: MANIFEST_SCHEMA_VERSION_V2,
@@ -2883,251 +2089,6 @@ fn cross_vcpu_single_flight_dedupes_simultaneous_cold_compiles_across_4_vcpus() 
 }
 
 #[test]
-fn batched_100_thread_x_50_module_super_coalesced_sync_and_zero_box_pin_inline_bench() {
-    const THREADS: usize = 100;
-    const MODULES: usize = 50;
-
-    let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
-    let _reset = ResetDiskCacheGuard;
-    let _super_jit = TestSuperJitGuard::enable();
-
-    let dir = tempfile::tempdir().unwrap();
-    let (engine, memory) = new_shared_test_jit_env();
-    configure_disk_jit_cache(dir.path(), &engine);
-
-    let salt = (std::process::id() as i64).wrapping_mul(17_389) ^ 0x0bad_c0de;
-    let blocks: Vec<(i64, Vec<u8>, [u8; 32])> = (0..MODULES)
-        .map(|i| {
-            let val = salt + i as i64;
-            let wasm = build_kwemu_const_block_wasm(val);
-            let hash: [u8; 32] = Sha256::digest(&wasm).into();
-            (val, wasm, hash)
-        })
-        .collect();
-
-    // Build a single Super-Module pack containing all 50 blocks deterministically.
-    let inputs: Vec<crate::wasm_os::super_jit::InputModule> = blocks
-        .iter()
-        .enumerate()
-        .map(|(idx, (_, wasm, hash))| {
-            crate::wasm_os::super_jit::InputModule::from_hash_and_bytes(*hash, wasm.as_slice(), idx)
-        })
-        .collect();
-    let (pack, _) = SuperJitPack::build_and_save(
-        dir.path(),
-        &engine,
-        super_jit_caps(false),
-        &inputs,
-        &crate::wasm_os::super_jit::SuperLinkOptions::default(),
-    )
-    .expect("SuperJitPack::build_and_save must coalesce 50 blocks into 1 Super-Module pack");
-    let pack = Arc::new(pack);
-    assert!(pack.member_count() >= MODULES);
-
-    // 1. Measure UNCOALESCED baseline: 100 threads × 50 Single micro-module `Instance::new`
-    //    (5,000 instances total, simulated via a separate `SharedJitState` without super pack).
-    let uncoalesced_dir_reset = {
-        let mut mgr = lock_or_recover(disk_jit_cache_manager());
-        mgr.super_builders.drain().map(|(_, b)| b).collect::<Vec<_>>()
-    };
-    drop(uncoalesced_dir_reset);
-    {
-        let mut mgr = lock_or_recover(disk_jit_cache_manager());
-        mgr.explicitly_disabled = true;
-    }
-    let budget_single = Arc::new(Mutex::new(JitBudget::default()));
-    let shared_single = SharedJitState::with_budget(true, Arc::clone(&budget_single));
-    let (mut warm_s, mut warm_t) =
-        new_task_store_with_sized_table(&engine, &budget_single, (MODULES + 4) as u32);
-    for (i, (_, wasm, _)) in blocks.iter().enumerate() {
-        assert_eq!(
-            shared_single.compile(
-                &mut warm_s,
-                &engine,
-                &memory,
-                None,
-                &mut warm_t,
-                wasm,
-                (i + 1) as u32,
-                0,
-            ),
-            0
-        );
-    }
-    // Sync 100 threads in waves of 25 live stores so Wasmtime's pooling allocator doesn't hit
-    // its global ~4,096 concurrent instance limit during the uncoalesced 5,000-instance baseline!
-    // (Notice: the uncoalesced baseline CANNOT even keep all 100 threads × 50 micro-modules
-    // resident simultaneously inside a 4,096-slot pool, whereas Super-Module coalescing uses
-    // only 100 total instances across all 100 resident threads!)
-    // Wait briefly for any background Tier-1 upgrades of `shared_single` to settle so the
-    // 100-thread sync delta measures an exact 5,000-instance baseline.
-    let before_single = shared_single.sync_metrics();
-    let t_single = Instant::now();
-    for _wave in 0..(THREADS / 25) {
-        let mut wave_tasks: Vec<(wasmtime::Store<()>, TaskJitState)> = (0..25)
-            .map(|_| {
-                new_task_store_with_sized_table(&engine, &budget_single, (MODULES + 4) as u32)
-            })
-            .collect();
-        for (store, task_jit) in &mut wave_tasks {
-            shared_single
-                .sync_task(store, &memory, None, task_jit)
-                .unwrap();
-        }
-    }
-    let single_sync_ms = t_single.elapsed().as_secs_f64() * 1000.0;
-    let single_metrics = shared_single.sync_metrics();
-    let single_created_delta = single_metrics
-        .single_instances_created
-        .saturating_sub(before_single.single_instances_created);
-    let single_locks_delta = single_metrics
-        .budget_lock_acquisitions
-        .saturating_sub(before_single.budget_lock_acquisitions);
-    assert_eq!(single_created_delta, (THREADS * MODULES) as u64);
-    // Batched budget reservation uses ONLY 1 lock per task (100 locks instead of 5,000)!
-    assert_eq!(single_locks_delta, THREADS as u64);
-
-    // 2. Measure SUPER-COALESCED batched sync: 100 threads × 50 modules -> 1 Instance per task!
-    {
-        let mut mgr = lock_or_recover(disk_jit_cache_manager());
-        mgr.explicitly_disabled = false;
-    }
-    let budget_super = Arc::new(Mutex::new(JitBudget::default()));
-    let shared_super = SharedJitState::with_budget(true, Arc::clone(&budget_super));
-    // Publish all 50 slots backed by the single coalesced `SuperJitPack`.
-    {
-        let mut inner = lock_or_recover(&shared_super.core.inner);
-        for (i, (_, wasm, hash)) in blocks.iter().enumerate() {
-            let slot = (i + 1) as u32;
-            let (_, ep) = shared_super.core.tracker.publish_slot(slot);
-            inner.slots.insert(
-                slot,
-                JitSlotEntry {
-                    epoch: ep,
-                    wasm_hash: *hash,
-                    semantic_hash: *hash,
-                    tier: JitTier::Tier1,
-                    target: Some(JitSlotTarget::Super(Arc::clone(&pack), *hash)),
-                    input_bytes: wasm.len(),
-                    charged_native_bytes: 0,
-                },
-            );
-            inner.live_slots += 1;
-        }
-    }
-
-    // Test async `sync_task_async` inside an async Wasmtime Engine for all 100 threads!
-    let mut async_tasks: Vec<(wasmtime::Store<()>, TaskJitState)> = (0..THREADS)
-        .map(|_| new_task_store_with_sized_table(&engine, &budget_super, (MODULES + 4) as u32))
-        .collect();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let t_super = Instant::now();
-    rt.block_on(async {
-        for (store, task_jit) in &mut async_tasks {
-            shared_super
-                .sync_task_async(store, &memory, None, task_jit)
-                .await
-                .unwrap();
-        }
-    });
-    let super_sync_ms = t_super.elapsed().as_secs_f64() * 1000.0;
-    let super_metrics = shared_super.sync_metrics();
-    assert_eq!(
-        super_metrics.super_instances_created, THREADS as u64,
-        "must instantiate 1 Super-Module per task instead of {MODULES} micro-modules"
-    );
-    assert_eq!(
-        super_metrics.super_slots_coalesced,
-        (THREADS * MODULES) as u64
-    );
-    assert_eq!(super_metrics.single_instances_created, 0);
-
-    // Spot-check execution on task 0 and task 99 for slot 1 and slot 50.
-    for task_idx in [0usize, THREADS - 1] {
-        let (store, task_jit) = &mut async_tasks[task_idx];
-        for slot_idx in [0usize, MODULES - 1] {
-            let f = task_jit
-                .table
-                .unwrap()
-                .get(&mut *store, (slot_idx + 1) as u64)
-                .and_then(|r| match r {
-                    Ref::Func(f) => f,
-                    _ => None,
-                })
-                .unwrap();
-            let got = f
-                .typed::<(i64, i64, i64, i64), i64>(&*store)
-                .unwrap()
-                .call(&mut *store, (0, 0, 0, 0))
-                .unwrap();
-            assert_eq!(got, blocks[slot_idx].0);
-        }
-    }
-
-    // 3. Zero-`Box::pin` `try_sync_task_inline` fast paths:
-    //    (a) 10,000 up-to-date switch checks -> 100% `UpToDate`, 0 `Box::pin`, 0 locks!
-    let t_up = Instant::now();
-    for iter in 0..10_000usize {
-        let (store, task_jit) = &mut async_tasks[iter % THREADS];
-        assert_eq!(
-            shared_super.try_sync_task_inline(store, task_jit),
-            InlineSyncOutcome::UpToDate
-        );
-    }
-    let up_to_date_ns = t_up.elapsed().as_nanos() as f64 / 10_000.0;
-
-    //    (b) Republish a slot already inside `pack` + free another slot -> ALL 100 threads
-    //        complete 100% inline via `try_sync_task_inline` with 0 `Box::pin(ColdJitSyncFuture)`
-    //        and 0 `Instance::new_async`!
-    let republish_slot = (MODULES + 1) as u32;
-    {
-        let mut inner = lock_or_recover(&shared_super.core.inner);
-        let (_, ep) = shared_super.core.tracker.publish_slot(republish_slot);
-        inner.slots.insert(
-            republish_slot,
-            JitSlotEntry {
-                epoch: ep,
-                wasm_hash: blocks[0].2,
-                semantic_hash: blocks[0].2,
-                tier: JitTier::Tier1,
-                target: Some(JitSlotTarget::Super(Arc::clone(&pack), blocks[0].2)),
-                input_bytes: blocks[0].1.len(),
-                charged_native_bytes: 0,
-            },
-        );
-        let (_, clear_ep) = shared_super.core.tracker.clear_slot(1);
-        if let Some(e) = inner.slots.get_mut(&1) {
-            e.target = None;
-            e.epoch = clear_ep;
-        }
-    }
-
-    let t_inline = Instant::now();
-    for (store, task_jit) in &mut async_tasks {
-        assert_eq!(
-            shared_super.try_sync_task_inline(store, task_jit),
-            InlineSyncOutcome::CompletedInline {
-                installed_super: 1,
-                cleared: 1,
-            }
-        );
-        assert!(!shared_super.needs_sync(task_jit));
-    }
-    let inline_sync_ms = t_inline.elapsed().as_secs_f64() * 1000.0;
-
-    let instance_reduction_pct = 100.0
-        * (1.0
-            - (super_metrics.super_instances_created as f64 / single_created_delta as f64));
-    let speedup = single_sync_ms / super_sync_ms.max(0.0001);
-    eprintln!(
-        "[jit bench] 100-thread x 50-module sync: uncoalesced={single_sync_ms:.2}ms ({single_created_delta} instances, {single_locks_delta} budget locks) -> super_coalesced={super_sync_ms:.2}ms ({} instances, -{instance_reduction_pct:.1}% instances, {speedup:.1}x faster) | inline_zero_boxpin_100t={inline_sync_ms:.3}ms (0 Box::pin, 0 Instance::new) | up_to_date_check={up_to_date_ns:.1}ns",
-        super_metrics.super_instances_created,
-    );
-}
-
-#[test]
 fn disk_jit_cache_warm_second_session_100pct_hit_rate_across_kwemu_fn_metadata_and_concurrent_sessions() {
     const BLOCKS: usize = 16;
 
@@ -3204,10 +2165,6 @@ fn disk_jit_cache_warm_second_session_100pct_hit_rate_across_kwemu_fn_metadata_a
         gcache.map.clear();
         gcache.lru.clear();
         gcache.total_native_bytes = 0;
-    }
-    {
-        let mut mgr = lock_or_recover(disk_jit_cache_manager());
-        mgr.super_builders.clear();
     }
     configure_disk_jit_cache(dir.path(), &engine);
 
@@ -3434,10 +2391,6 @@ fn global_jit_cache_enforces_tiny256_tight512_lru_budget_and_file_backed_deseria
         let mut gcache = lock_or_recover(global_jit_cache());
         gcache.remove_semantic_hash(&wasm_hash);
     }
-    {
-        let mut mgr = lock_or_recover(disk_jit_cache_manager());
-        mgr.super_builders.clear();
-    }
     configure_disk_jit_cache(dir.path(), &engine);
 
     let hits_before = file_backed_cwasm_hits();
@@ -3624,7 +2577,7 @@ fn tier1_queue_cap_worker_scaling_and_lookup_pc_tier0_retry() {
 
 #[test]
 fn dump_hot_wasm_env_parsing_and_safe_dumping() {
-    use crate::wasm_os::super_jit::{
+    use kwemu_meta::{
         FN_FLAG_FRAGMENT, FN_FLAG_RO_SEALED, FnFragmentMeta, KWEMU_FN_VERSION,
         append_fn_meta_section,
     };
@@ -3718,9 +2671,6 @@ fn dual_speed_jit_fast_tier0_vs_tier2_hot_engine_compat_and_telemetry() {
     assert!(parse_dual_speed_jit_flag(Some("true")));
     assert!(!parse_dual_speed_jit_flag(Some("0")));
     assert!(!parse_dual_speed_jit_flag(Some("false")));
-    assert!(!parse_super_jit_flag(None));
-    assert!(parse_super_jit_flag(Some("1")));
-    assert!(!parse_super_jit_flag(Some("0")));
     assert_eq!(parse_tier2_min_bytes(None), DEFAULT_TIER2_IMMEDIATE_MIN_BYTES);
     assert_eq!(parse_tier2_min_bytes(Some("1024")), 1024);
     assert_eq!(parse_tier2_min_bytes(Some("0")), 0);
@@ -3849,7 +2799,7 @@ fn dual_speed_jit_fast_tier0_vs_tier2_hot_engine_compat_and_telemetry() {
 
 #[test]
 fn selective_hot_promotion_defers_tiny_oneshot_and_promotes_on_rehit_size_or_region() {
-    use crate::wasm_os::super_jit::{
+    use kwemu_meta::{
         FN_FLAG_FRAGMENT, FnFragmentMeta, KWEMU_FN_VERSION, append_fn_meta_section,
     };
 
@@ -4016,36 +2966,36 @@ fn tier1_queue_backpressure_never_drops_hot_tier3_promotions() {
 }
 
 #[test]
-fn tier3_disk_cwasm_self_healing_bounded_lru_and_super_jit_caps_parity() {
+fn tier3_disk_cwasm_self_healing_bounded_lru_and_caps() {
     let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
     let _reset = ResetDiskCacheGuard;
 
-    // 1. Verify `super_jit_caps(has_hw_mmu)` parity with `compute_jit_caps(false, has_hw_mmu)`
-    //    including `CAP_RO_ZERO_SMC` (`1 << 18`) and `CAP_HW_MMU_EXACT` (`1 << 19`).
-    assert_eq!(super_jit_caps(true), compute_jit_caps(false, true) as u32);
-    assert_eq!(super_jit_caps(false), compute_jit_caps(false, false) as u32);
+    // 1. Verify `compute_jit_caps(false, has_hw_mmu)` includes `CAP_RO_ZERO_SMC` (`1 << 18`)
+    //    independent of `CAP_HW_MMU`, and `CAP_NO_WARM` (`1 << 20`).
+    let caps_hw = compute_jit_caps(false, true) as u32;
+    let caps_sw = compute_jit_caps(false, false) as u32;
     if ro_zero_smc_enabled() {
         assert_ne!(
-            super_jit_caps(true) & (CAP_RO_ZERO_SMC as u32),
+            caps_hw & (CAP_RO_ZERO_SMC as u32),
             0,
-            "super_jit_caps(true) must include CAP_RO_ZERO_SMC (1 << 18)"
+            "compute_jit_caps(true) must include CAP_RO_ZERO_SMC (1 << 18)"
         );
         assert_ne!(
-            super_jit_caps(false) & (CAP_RO_ZERO_SMC as u32),
+            caps_sw & (CAP_RO_ZERO_SMC as u32),
             0,
-            "super_jit_caps(false) must include CAP_RO_ZERO_SMC (1 << 18) independent of CAP_HW_MMU"
+            "compute_jit_caps(false) must include CAP_RO_ZERO_SMC (1 << 18) independent of CAP_HW_MMU"
         );
     }
     if no_warm_enabled() {
         assert_ne!(
-            super_jit_caps(true) & (CAP_NO_WARM as u32),
+            caps_hw & (CAP_NO_WARM as u32),
             0,
-            "super_jit_caps(true) must include CAP_NO_WARM (1 << 20)"
+            "compute_jit_caps(true) must include CAP_NO_WARM (1 << 20)"
         );
         assert_ne!(
-            super_jit_caps(false) & (CAP_NO_WARM as u32),
+            caps_sw & (CAP_NO_WARM as u32),
             0,
-            "super_jit_caps(false) must include CAP_NO_WARM (1 << 20)"
+            "compute_jit_caps(false) must include CAP_NO_WARM (1 << 20)"
         );
     }
 
@@ -4114,7 +3064,7 @@ fn tier3_disk_cwasm_self_healing_bounded_lru_and_super_jit_caps_parity() {
 
 #[test]
 fn tier3_cold_restart_100pct_disk_hit_across_shifted_kwemu_fn_and_branch_hints() {
-    use crate::wasm_os::super_jit::{
+    use kwemu_meta::{
         FN_FLAG_COMPLETE, FnFragmentMeta, KWEMU_FN_VERSION, append_fn_meta_section,
     };
     use wasm_encoder::{BranchHint as EncBranchHint, BranchHints, Section};
@@ -4204,10 +3154,6 @@ fn tier3_cold_restart_100pct_disk_hit_across_shifted_kwemu_fn_and_branch_hints()
         gcache.lru.clear();
         gcache.total_native_bytes = 0;
     }
-    {
-        let mut mgr = lock_or_recover(disk_jit_cache_manager());
-        mgr.super_builders.clear();
-    }
     configure_disk_jit_cache(dir.path(), &engine);
 
     // Session 2: shifted `kwemu.fn` PCs AND flipped `metadata.code.branch_hint` values must
@@ -4248,7 +3194,7 @@ fn tier3_cold_restart_100pct_disk_hit_across_shifted_kwemu_fn_and_branch_hints()
 
 #[test]
 fn canonical_jit_wasm_hash_dedups_branch_hint_name_kwemu_and_isolates_code_and_unknown_custom() {
-    use crate::wasm_os::super_jit::{
+    use kwemu_meta::{
         FN_FLAG_COMPLETE, FnFragmentMeta, KWEMU_FN_VERSION, append_fn_meta_section,
     };
     use wasm_encoder::{
@@ -4688,362 +3634,6 @@ fn cross_vm_shared_module_cache_zero_recompiles_slot_isolation_and_engine_tier_k
 }
 
 #[test]
-fn super_jit_generation_swap_migrates_active_slots_retains_disjoint_and_never_leaks_budget() {
-    use crate::wasm_os::super_jit::{InputModule, SuperJitPack, SuperLinkOptions};
-
-    let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
-    let _reset = ResetDiskCacheGuard;
-    let _super_jit = TestSuperJitGuard::enable();
-
-    let dir = tempfile::tempdir().unwrap();
-    let (engine, memory) = new_shared_test_jit_env();
-    configure_disk_jit_cache(dir.path(), &engine);
-
-    let pid_mix = ((std::process::id() as i32) & 0xff) * 1000;
-    let build_blk = |tag: i32| -> (Vec<u8>, [u8; 32], i32) {
-        let ret = 0x1910_0000i32.wrapping_add(pid_mix).wrapping_add(tag);
-        let wasm = build_const_jit_wasm(ret, false);
-        let hash: [u8; 32] = Sha256::digest(&wasm).into();
-        (wasm, hash, ret)
-    };
-
-    let (wasm_a, hash_a, ret_a) = build_blk(1);
-    let (wasm_b, hash_b, ret_b) = build_blk(2);
-    let (wasm_c, hash_c, ret_c) = build_blk(3);
-    let (wasm_d, hash_d, ret_d) = build_blk(4);
-    let (wasm_e, hash_e, ret_e) = build_blk(5);
-    let (wasm_f, hash_f, ret_f) = build_blk(6);
-    let (wasm_g, hash_g, ret_g) = build_blk(7);
-    let (wasm_h, hash_h, ret_h) = build_blk(8);
-
-    // Part 1: Superset generation swaps (Gen 1 -> Gen 2 -> Gen 3 -> Gen 4) via `SuperJitBuilder`.
-    // Every active slot in `env.table` must migrate atomically to the new pack, witness globals
-    // must remain non-zero on the active runtime, and `JitBudget::instances` must stay at 1!
-    let builder = super_jit_builder_for(&engine, false).expect("super builder active");
-    assert!(builder.record_block(hash_a, &wasm_a));
-    assert!(builder.record_block(hash_b, &wasm_b));
-    let pack1 = builder
-        .flush_and_wait(Duration::from_secs(10))
-        .expect("Gen 1 super pack");
-    assert_eq!(builder.generation(), 1);
-    assert!(pack1.contains_hash(&hash_a) && pack1.contains_hash(&hash_b));
-
-    let budget = Arc::new(Mutex::new(JitBudget::default()));
-    let shared = SharedJitState::with_budget(true, Arc::clone(&budget));
-    let (mut store, mut task) = new_task_store_with_table(&engine, &budget);
-
-    assert_eq!(
-        shared.compile(&mut store, &engine, &memory, None, &mut task, &wasm_a, 1, 0),
-        0
-    );
-    assert_eq!(
-        shared.compile(&mut store, &engine, &memory, None, &mut task, &wasm_b, 2, 0),
-        0
-    );
-    assert_eq!(task.live_instances(), 1);
-    assert_eq!(budget.lock().unwrap().instances, 1);
-
-    // Publish 3 consecutive incremental immutable chunks (Gen 2: {C}, Gen 3: {D}, Gen 4: {E}).
-    // Each chunk compiles ONLY its new block (zero O(N^2) recompilation of A/B), while
-    // `TaskJitState` retains prior chunk runtimes (`retained_super_rts`, up to
-    // `MAX_RETAINED_SUPER_RTS = 3`) so all previously installed slots keep live witness globals!
-    for (idx, (slot, (wasm, hash, expected_ret))) in [
-        (3u32, (&wasm_c, hash_c, ret_c)),
-        (4u32, (&wasm_d, hash_d, ret_d)),
-        (5u32, (&wasm_e, hash_e, ret_e)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert!(builder.record_block(hash, wasm));
-        let next_pack = builder
-            .flush_and_wait(Duration::from_secs(10))
-            .expect("incremental chunk pack must build");
-        assert_eq!(
-            next_pack.member_count(),
-            1,
-            "immutable chunk must only compile the newly added block without recompiling A/B"
-        );
-        assert!(next_pack.contains_hash(&hash));
-
-        assert_eq!(
-            shared.compile(&mut store, &engine, &memory, None, &mut task, wasm, slot, 0),
-            0
-        );
-        let expected_instances = idx + 2; // Gen 1 + each disjoint chunk
-        assert_eq!(
-            task.live_instances(),
-            expected_instances,
-            "disjoint chunk install for slot {slot} must retain prior chunk without leaking"
-        );
-        assert_eq!(
-            budget.lock().unwrap().instances,
-            expected_instances,
-            "JitBudget::instances must match active + retained chunks for slot {slot}"
-        );
-        assert_eq!(task.retained_super_rts.len(), idx + 1);
-
-        // Verify previously installed slots (1, 2) still execute with exact return values
-        // from the retained Gen 1 runtime, and the new slot executes from the active chunk!
-        let f_a = task
-            .table
-            .unwrap()
-            .get(&mut store, 1)
-            .and_then(|r| match r {
-                Ref::Func(f) => f,
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            f_a.typed::<(), i32>(&store)
-                .unwrap()
-                .call(&mut store, ())
-                .unwrap(),
-            ret_a
-        );
-        let f_b = task
-            .table
-            .unwrap()
-            .get(&mut store, 2)
-            .and_then(|r| match r {
-                Ref::Func(f) => f,
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            f_b.typed::<(), i32>(&store)
-                .unwrap()
-                .call(&mut store, ())
-                .unwrap(),
-            ret_b
-        );
-
-        let f_cur = task
-            .table
-            .unwrap()
-            .get(&mut store, u64::from(slot))
-            .and_then(|r| match r {
-                Ref::Func(f) => f,
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            f_cur
-                .typed::<(), i32>(&store)
-                .unwrap()
-                .call(&mut store, ())
-                .unwrap(),
-            expected_ret
-        );
-    }
-
-    // Part 2: Warm-restart disjoint pack swap (exact Issue #91 scenario!).
-    // Drop the builder so a fresh builder reloads Pack Gen 4 from disk with empty `accumulated`.
-    drop(builder);
-    {
-        let old_builders: Vec<Arc<SuperJitBuilder>> = {
-            let mut mgr = lock_or_recover(disk_jit_cache_manager());
-            mgr.super_builders.drain().map(|(_, b)| b).collect()
-        };
-        drop(old_builders);
-    }
-    configure_disk_jit_cache(dir.path(), &engine);
-
-    let budget2 = Arc::new(Mutex::new(JitBudget::default()));
-    let shared2 = SharedJitState::with_budget(true, Arc::clone(&budget2));
-    let (mut store2, mut task2) = new_task_store_with_table(&engine, &budget2);
-
-    // Install A (slot 1) & B (slot 2) from warm-loaded Pack Gen 4.
-    assert_eq!(
-        shared2.compile(&mut store2, &engine, &memory, None, &mut task2, &wasm_a, 1, 0),
-        0
-    );
-    assert_eq!(
-        shared2.compile(&mut store2, &engine, &memory, None, &mut task2, &wasm_b, 2, 0),
-        0
-    );
-    assert_eq!(task2.live_instances(), 1);
-    let g_a_warm = task2
-        .super_rt
-        .as_ref()
-        .unwrap()
-        .lookup(&hash_a)
-        .unwrap()
-        .witness_global;
-    let g_b_warm = task2
-        .super_rt
-        .as_ref()
-        .unwrap()
-        .lookup(&hash_b)
-        .unwrap()
-        .witness_global;
-    assert_eq!(g_a_warm.get(&mut store2).unwrap_i32(), 1);
-    assert_eq!(g_b_warm.get(&mut store2).unwrap_i32(), 2);
-
-    // Now build a DISJOINT supplemental pack containing ONLY F & G (simulating new blocks in Run 2).
-    let warm_builder = super_jit_builder_for(&engine, false).expect("warm builder active");
-    assert!(warm_builder.record_block(hash_f, &wasm_f));
-    assert!(warm_builder.record_block(hash_g, &wasm_g));
-    let supp_pack = warm_builder
-        .flush_and_wait(Duration::from_secs(10))
-        .expect("supplemental disjoint pack must build");
-    assert!(supp_pack.contains_hash(&hash_f) && !supp_pack.contains_hash(&hash_a));
-
-    // Compile/install F in slot 3 -> triggers swap from warm Pack -> supplemental Pack!
-    assert_eq!(
-        shared2.compile(&mut store2, &engine, &memory, None, &mut task2, &wasm_f, 3, 0),
-        0
-    );
-    // CRITICAL INVARIANT: Warm pack's active slots 1 & 2 MUST NOT have their $slot globals zeroed!
-    assert_eq!(
-        g_a_warm.get(&mut store2).unwrap_i32(),
-        1,
-        "disjoint gen swap MUST NOT zero active old_rt $slot global for slot 1"
-    );
-    assert_eq!(
-        g_b_warm.get(&mut store2).unwrap_i32(),
-        2,
-        "disjoint gen swap MUST NOT zero active old_rt $slot global for slot 2"
-    );
-    assert_eq!(task2.retained_super_rts.len(), 1);
-    assert_eq!(task2.live_instances(), 2);
-    assert_eq!(budget2.lock().unwrap().instances, 2);
-
-    // Requesting block A (which lives in the warm chunk now in `retained_super_rts`) in slot 4
-    // must hit the retained runtime directly with ZERO extra instantiations!
-    assert_eq!(
-        shared2.compile(&mut store2, &engine, &memory, None, &mut task2, &wasm_a, 4, 0),
-        0
-    );
-    assert_eq!(task2.live_instances(), 2);
-    assert_eq!(budget2.lock().unwrap().instances, 2);
-
-    // Verify all 4 slots execute cleanly.
-    for (slot, expected) in [(1u64, ret_a), (2, ret_b), (3, ret_f), (4, ret_a)] {
-        let f = task2
-            .table
-            .unwrap()
-            .get(&mut store2, slot)
-            .and_then(|r| match r {
-                Ref::Func(f) => f,
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            f.typed::<(), i32>(&store2)
-                .unwrap()
-                .call(&mut store2, ())
-                .unwrap(),
-            expected
-        );
-    }
-
-    // Freeing all slots owned by the retained warm pack (slots 1, 2, 4) automatically retires
-    // it and releases its `JitBudget` instance permit!
-    shared2.free(&mut store2, &mut task2, 1);
-    shared2.free(&mut store2, &mut task2, 2);
-    assert_eq!(
-        task2.retained_super_rts.len(),
-        1,
-        "retained warm pack must stay alive while slot 4 still references it"
-    );
-    shared2.free(&mut store2, &mut task2, 4);
-    assert!(
-        task2.retained_super_rts.is_empty(),
-        "retained warm pack must auto-retire once all its active slots are freed"
-    );
-    assert_eq!(task2.live_instances(), 1);
-    assert_eq!(budget2.lock().unwrap().instances, 1);
-
-    // Part 3: Bounded retained ring eviction cap across 5 disjoint packs restores fallback stubs
-    // and never exceeds `1 + MAX_RETAINED_SUPER_RTS` budgeted instances.
-    let caps = super_jit_caps(false);
-    let mut disjoint_packs = Vec::new();
-    for (idx, (w, _h, _r)) in [
-        (&wasm_a, hash_a, ret_a),
-        (&wasm_b, hash_b, ret_b),
-        (&wasm_c, hash_c, ret_c),
-        (&wasm_d, hash_d, ret_d),
-        (&wasm_h, hash_h, ret_h),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let pdir = tempfile::tempdir().unwrap();
-        let (p, _) = SuperJitPack::build_and_save(
-            pdir.path(),
-            &engine,
-            caps,
-            &[InputModule::from_bytes(w.clone(), idx)],
-            &SuperLinkOptions::default(),
-        )
-        .unwrap();
-        disjoint_packs.push((pdir, Arc::new(p)));
-    }
-    let budget3 = Arc::new(Mutex::new(JitBudget::default()));
-    let shared3 = SharedJitState::with_budget(true, Arc::clone(&budget3));
-    let (mut store3, mut task3) = new_task_store_with_table(&engine, &budget3);
-    let table3 = task3.table.unwrap();
-    let hashes5 = [hash_a, hash_b, hash_c, hash_d, hash_h];
-    for (i, ((_, pack), hash)) in disjoint_packs.iter().zip(hashes5.iter()).enumerate() {
-        let slot = (i + 1) as u32;
-        assert!(SharedJitState::test_block_on(
-            shared3.install_super_slot_for_sync_async(
-                &mut store3,
-                &memory,
-                None,
-                table3,
-                &mut task3,
-                slot,
-                pack,
-                hash,
-            )
-        ));
-    }
-    assert!(
-        task3.retained_super_rts.len() <= MAX_RETAINED_SUPER_RTS,
-        "retained ring must stay bounded at <= {MAX_RETAINED_SUPER_RTS}"
-    );
-    assert_eq!(
-        task3.live_instances(),
-        1 + task3.retained_super_rts.len(),
-        "live_instances must exactly match active + retained super runtimes"
-    );
-    assert_eq!(budget3.lock().unwrap().instances, task3.live_instances());
-    // Slot 1 (from the evicted oldest pack) must have been restored to its original `Ref::Func(None)`
-    // fallback stub BEFORE its witness global was cleared!
-    let slot1_after_evict = table3.get(&mut store3, 1);
-    assert!(
-        matches!(slot1_after_evict, Some(Ref::Func(None))),
-        "evicted oldest retained pack slot must restore fallback table stub"
-    );
-    // Slot 5 (active) must still execute cleanly.
-    let f5 = table3
-        .get(&mut store3, 5)
-        .and_then(|r| match r {
-            Ref::Func(f) => f,
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(
-        f5.typed::<(), i32>(&store3)
-            .unwrap()
-            .call(&mut store3, ())
-            .unwrap(),
-        ret_h
-    );
-
-    // Dropping all TaskJitStates releases 100% of budgeted instances cleanly.
-    drop(task);
-    drop(task2);
-    drop(task3);
-    assert_eq!(budget.lock().unwrap().instances, 0);
-    assert_eq!(budget2.lock().unwrap().instances, 0);
-    assert_eq!(budget3.lock().unwrap().instances, 0);
-    let _ = (ret_e, ret_g, ret_d);
-}
-
-#[test]
 fn disk_hit_16k_page_accounting_avoids_budget_exhaustion_and_cache_churn() {
     let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
     let _reset = ResetDiskCacheGuard;
@@ -5067,7 +3657,7 @@ fn disk_hit_16k_page_accounting_avoids_budget_exhaustion_and_cache_churn() {
         blocks.push((wasm, hash));
     }
 
-    // Clear in-memory global cache and disable SuperJit pack hits by ensuring no super pack exists.
+    // Clear in-memory global cache to exercise persistent disk `.cwasm` reload.
     {
         let mut gcache = lock_or_recover(global_jit_cache());
         for (_, h) in &blocks {
@@ -5171,17 +3761,11 @@ fn disk_hit_16k_page_accounting_avoids_budget_exhaustion_and_cache_churn() {
 }
 
 #[test]
-fn free_cancels_queued_tier1_job_and_discards_unbuilt_super_jit_block() {
-    let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
-    let _reset = ResetDiskCacheGuard;
-    let _super_jit = TestSuperJitGuard::enable();
+fn free_cancels_queued_tier1_job() {
+    let (engine, _memory) = new_shared_test_jit_env();
 
-    let dir = tempfile::tempdir().unwrap();
-    let (engine, memory) = new_shared_test_jit_env();
-    configure_disk_jit_cache(dir.path(), &engine);
-
-    // 1. Test `Tier1Dispatcher::cancel_slot`: enqueued job with no active worker is dropped
-    //    when its sole waiting `(core, slot)` is cancelled!
+    // Test `Tier1Dispatcher::cancel_slot`: enqueued job with no active worker is dropped
+    // when its sole waiting `(core, slot)` is cancelled!
     let budget = Arc::new(Mutex::new(JitBudget::default()));
     let shared = SharedJitState::with_budget(true, Arc::clone(&budget));
     let dispatcher = Tier1Dispatcher::new_with_capacities(8, 4);
@@ -5202,37 +3786,6 @@ fn free_cancels_queued_tier1_job_and_discards_unbuilt_super_jit_block() {
     assert!(dispatcher.cancel_slot(&shared.core, 7, hash));
     assert_eq!(dispatcher.queue_depth(), 0);
     assert!(!dispatcher.cancel_slot(&shared.core, 7, hash));
-
-    // 2. Test `SharedJitState::free(slot)` discarding an unbuilt block from `SuperJitBuilder`:
-    //    compile a block in single-round mode (which records it in `SuperJitBuilder.accumulated`
-    //    when `SuperJit` is enabled), then immediately `free(slot)` before flush -> the superseded
-    //    intermediate block must be discarded and NOT built into `.super.cwasm`!
-    let wasm_stale = build_const_jit_wasm((pid.wrapping_mul(313)) ^ 0x4444_2222, false);
-    let hash_stale: [u8; 32] = Sha256::digest(&wasm_stale).into();
-    let wasm_keep = build_const_jit_wasm((pid.wrapping_mul(317)) ^ 0x4444_3333, false);
-    let hash_keep: [u8; 32] = Sha256::digest(&wasm_keep).into();
-
-    let (mut store, mut task) = new_task_store_with_table(&engine, &budget);
-    assert_eq!(
-        shared.compile(&mut store, &engine, &memory, None, &mut task, &wasm_stale, 1, 0),
-        0
-    );
-    assert_eq!(
-        shared.compile(&mut store, &engine, &memory, None, &mut task, &wasm_keep, 2, 0),
-        0
-    );
-    // Simulate `kwemu` freeing slot 1 (growth intermediate superseded before coalescing).
-    shared.free(&mut store, &mut task, 1);
-
-    let builder = super_jit_builder_for(&engine, false).expect("super builder active");
-    let pack = builder
-        .flush_and_wait(Duration::from_secs(10))
-        .expect("pack with surviving block must build");
-    assert!(
-        !pack.contains_hash(&hash_stale),
-        "freed/superseded unbuilt intermediate block must NOT be compiled into .super.cwasm"
-    );
-    assert!(pack.contains_hash(&hash_keep));
 }
 
 #[test]

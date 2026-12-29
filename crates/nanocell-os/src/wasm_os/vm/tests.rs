@@ -2335,7 +2335,7 @@ fn wave18_live_dispatch_return_bailout_pgd_isolation_and_unmap_invalidation() {
         KW_REGS_SP_OFF, KW_REGS_X_OFF, MANIFEST_SCHEMA_VERSION_V2, RoTextRange,
         normalize_aot_wasm_for_shared_memory,
     };
-    use crate::wasm_os::super_jit::{FnFragmentMeta, append_fn_meta_section};
+    use crate::wasm_os::jit::kwemu_meta::{FnFragmentMeta, append_fn_meta_section};
     use wasm_encoder::{
         BlockType, CodeSection, ConstExpr, EntityType, ExportKind, ExportSection, Function,
         FunctionSection, GlobalSection, GlobalType, ImportSection, Instruction, MemArg,

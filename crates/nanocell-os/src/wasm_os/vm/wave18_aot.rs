@@ -35,7 +35,7 @@ use crate::wasm_os::aot_pack::{
 };
 use crate::wasm_os::intrinsics::{self, GuestMemView, IntrinsicId, IntrinsicRegs};
 use crate::wasm_os::jit::Wave18AotSlot;
-use crate::wasm_os::super_jit::parse_fn_meta_from_wasm;
+use crate::wasm_os::jit::kwemu_meta::parse_fn_meta_from_wasm;
 
 /// `kwemu/src/emu/jitcore.zig::code_done` (low 8 bits of `f(x, cpu, irqp, jl)` return word).
 pub(super) const KWEMU_CODE_DONE: u64 = 64;
