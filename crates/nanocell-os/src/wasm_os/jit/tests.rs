@@ -3010,6 +3010,16 @@ fn tier3_disk_cwasm_self_healing_bounded_lru_and_caps() {
             "compute_jit_caps(false) must include CAP_NO_GROW (1 << 21)"
         );
     }
+    assert_eq!(
+        compute_jit_caps_for_vcpu_mode(false, false, false) & CAP_UP,
+        0,
+        "SMP (multi-vCPU) caps must NOT set CAP_UP (1 << 22)"
+    );
+    assert_ne!(
+        compute_jit_caps_for_vcpu_mode(false, false, true) & CAP_UP,
+        0,
+        "UP (single-vCPU) caps must set CAP_UP (1 << 22)"
+    );
 
     // 2. Self-healing corruption recovery on BOTH `try_load_file_backed_cwasm` AND
     //    `persist_and_load_file_backed_cwasm`.

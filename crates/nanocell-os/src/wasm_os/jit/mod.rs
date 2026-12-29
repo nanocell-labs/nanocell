@@ -84,6 +84,11 @@ const CAP_NO_WARM: i32 = 1 << 20; // 1048576
 /// (`kwemu` cap `1 << 21`; opt-in via `NANOCELL_OS_NO_GROW=1`, default OFF so long
 /// loops keep one-shot delayed batched growth).
 const CAP_NO_GROW: i32 = 1 << 21; // 2097152
+/// Single guest vCPU (`cpus == 1`) runtime guarantee (`kwemu` cap `1 << 22`):
+/// even when booting the shared-memory SMP kernel (`vmlinux32-smp.wasm`) for host
+/// I/O, only 1 guest vCPU runs A64 code, so `kwemu` safely elides guest SMP `0xfe`
+/// atomics/fences, enables `memoSymLoad` CSE, and skips cross-CPU `epoch_ptr` polling.
+const CAP_UP: i32 = 1 << 22; // 4194304
 #[cfg(test)]
 const WARM_FLAG: i32 = 1;
 
@@ -465,7 +470,16 @@ fn fast_fp_enabled() -> bool {
     parse_env_bool(std::env::var("NANOCELL_OS_FAST_FP").ok().as_deref(), false)
 }
 
+#[cfg(test)]
 pub(super) fn compute_jit_caps(memory64: bool, has_hw_mmu: bool) -> i32 {
+    compute_jit_caps_for_vcpu_mode(memory64, has_hw_mmu, false)
+}
+
+pub(super) fn compute_jit_caps_for_vcpu_mode(
+    memory64: bool,
+    has_hw_mmu: bool,
+    single_vcpu: bool,
+) -> i32 {
     let mut caps = CAP_AVAILABLE
         | if memory64 { 0 } else { CAP_MEM32 }
         | CAP_SHARED
@@ -485,6 +499,9 @@ pub(super) fn compute_jit_caps(memory64: bool, has_hw_mmu: bool) -> i32 {
     }
     if no_grow_enabled() {
         caps |= CAP_NO_GROW;
+    }
+    if single_vcpu {
+        caps |= CAP_UP;
     }
     if no_budget_enabled() {
         caps |= CAP_NO_BUDGET;
@@ -2625,11 +2642,23 @@ impl SharedJitState {
     }
 
     /// Return the `kw_host_jit_caps()` capability bitmask.
+    #[cfg(test)]
     pub(crate) fn caps(&self, has_table: bool, memory64: bool, has_hw_mmu: bool) -> i32 {
+        self.caps_with_vcpu_mode(has_table, memory64, has_hw_mmu, false)
+    }
+
+    /// Return the `kw_host_jit_caps()` capability bitmask with explicit UP (`single_vcpu`) mode.
+    pub(crate) fn caps_with_vcpu_mode(
+        &self,
+        has_table: bool,
+        memory64: bool,
+        has_hw_mmu: bool,
+        single_vcpu: bool,
+    ) -> i32 {
         if !self.core.enabled || !has_table {
             return 0;
         }
-        compute_jit_caps(memory64, has_hw_mmu)
+        compute_jit_caps_for_vcpu_mode(memory64, has_hw_mmu, single_vcpu)
     }
 
     #[allow(clippy::too_many_arguments)]
