@@ -776,7 +776,7 @@ fn wave18_native_intrinsic_slot_dispatch_pgd_isolation_opt_out_and_unmap() {
         KW_ELF_NOTIFY_F_HAS_BUILD_ID, KW_ELF_NOTIFY_MAGIC, KW_ELF_NOTIFY_VERSION, KwElfNotifyEvent,
     };
     use crate::wasm_os::aot_pack::{KW_REGS_PC_OFF, KW_REGS_X_OFF};
-    use crate::wasm_os::super_jit::{FnFragmentMeta, append_fn_meta_section};
+    use crate::wasm_os::jit::kwemu_meta::{FnFragmentMeta, append_fn_meta_section};
     use crate::wasm_os::vm::wave18_intrinsic_test_harness;
 
     let build_id_hex = "deadbeefcafebabe0102030405060708090a0b0c";

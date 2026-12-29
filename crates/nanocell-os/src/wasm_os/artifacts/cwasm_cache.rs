@@ -355,11 +355,6 @@ pub(crate) fn reclaim_host_allocator_arenas() {
     }
 }
 
-/// Backwards-compatible alias for [`reclaim_host_allocator_arenas`].
-pub(crate) fn trim_process_memory_after_aot() {
-    reclaim_host_allocator_arenas();
-}
-
 pub(super) fn parse_sha256_sidecar_text(raw: &str) -> Option<String> {
     let token = raw.split_whitespace().next()?;
     if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {

@@ -2031,7 +2031,6 @@ pub use stack_creator::{
 pub(crate) use cwasm_cache::{
     apply_pooling_allocation_config, build_pooling_allocation_config, guest_jit_aot_config,
     guest_jit_aot_engine, pooling_async_stack_size, reclaim_host_allocator_arenas,
-    trim_process_memory_after_aot,
 };
 #[allow(unused_imports)]
 use cwasm_cache::*;

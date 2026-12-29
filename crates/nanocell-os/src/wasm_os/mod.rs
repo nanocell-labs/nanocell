@@ -48,9 +48,6 @@ pub(crate) mod snapshot;
 #[allow(dead_code)]
 pub(crate) mod stack_switch;
 pub use crate::wasm_os::stack_switch::StackSwitchMode;
-#[allow(dead_code)]
-pub(crate) mod super_jit;
-pub use crate::wasm_os::super_jit::SuperJitStats;
 pub(crate) mod swap_disk;
 pub use crate::wasm_os::swap_disk::SwapDiskStatsSnapshot;
 pub(crate) mod sync_util;
@@ -857,14 +854,6 @@ impl WasmOsSandbox {
     /// when no AOT pack directory is configured/present.
     pub fn aot_pack_stats(&self) -> Option<AotPackStatsSnapshot> {
         self.aot_pack_registry().map(|reg| reg.stats())
-    }
-
-    /// Return a lightweight snapshot of Super-JIT coalescing telemetry (including
-    /// `fn_groups_detected`, `fragments_reassembled`, `functions_stitched`,
-    /// `coalesce_epochs`, and `aot_seeded_modules`) when a Super-JIT builder is active.
-    pub fn super_jit_stats(&self) -> Option<SuperJitStats> {
-        let engine = shared_engine().ok()?;
-        jit::super_jit_stats(&engine)
     }
 
     /// Register this sandbox's discovered [`aot_pack::BuildIdAotRegistry`] (when present) as a

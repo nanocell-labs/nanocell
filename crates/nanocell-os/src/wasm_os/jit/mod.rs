@@ -17,7 +17,7 @@
 //!   `Engine::precompile_compatibility_hash()` with lazy per-hash deserialization on hit.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -35,16 +35,12 @@ use wasmtime::{
 use crate::config::JitStatsSnapshot;
 use crate::paths::{expand_tilde, resolve_os_image_cache_dir};
 use crate::wasm_os::aot_pack::{
-    AotPackManifest, BuildIdAotRegistry, RegistryStatsSnapshot, ResolvedAotExport,
+    BuildIdAotRegistry, RegistryStatsSnapshot, ResolvedAotExport,
 };
 use crate::wasm_os::artifacts::engine_compat_tag;
 use crate::wasm_os::mem_pressure::{
     ContainerMemoryTier, FnShedder, MemoryPressureCoordinator, MemoryShedder, PressureLevel,
     STAGE_HOST_CACHES, ShedderId, global_memory_coordinator,
-};
-use crate::wasm_os::super_jit::{
-    MAX_SUPER_AOT_FUNCTIONS, SuperJitBuilder, SuperJitBuilderConfig, SuperJitPack,
-    SuperJitRuntime, SuperJitStats,
 };
 use crate::wasm_os::sync_util::{condvar_wait, lock_or_recover, read_or_recover, write_or_recover};
 use crate::wasm_os::task_sched::{
@@ -309,7 +305,7 @@ struct HotWasmDumpMeta {
 }
 
 fn extract_hot_wasm_dump_meta(wasm_bytes: &[u8]) -> HotWasmDumpMeta {
-    use crate::wasm_os::super_jit::{FnFragmentMeta, KWEMU_FN_SECTION_NAME};
+    use kwemu_meta::{FnFragmentMeta, KWEMU_FN_SECTION_NAME};
     use wasmparser::{Parser, Payload};
 
     let mut pc = 0u64;
@@ -493,9 +489,6 @@ const MAX_JIT_INSTANCES: usize = 65_536;
 const MAX_GLOBAL_JIT_CACHE_ENTRIES: usize = 2048;
 const MAX_GLOBAL_JIT_CACHE_BYTES: usize = 64 << 20;
 const MAX_NEGATIVE_JIT_CACHE_ENTRIES: usize = 256;
-/// Maximum older `SuperJitRuntime` instances retained per task alongside the active `super_rt`
-/// when a newer pack does not cover every currently-active `env.table` slot.
-const MAX_RETAINED_SUPER_RTS: usize = 3;
 
 /// Estimate the resident native code footprint charged to `GlobalJitModuleCache` / `JitBudget`
 /// without 16 KiB host-page ELF section padding inflation (e.g., Apple Silicon macOS).
@@ -535,10 +528,6 @@ const MAX_WAITERS_PER_HASH: usize = 64;
 const MAX_HOTNESS_TRACKER_ENTRIES: usize = 4096;
 
 const MAX_DISK_JIT_ENTRY_BYTES: usize = 4 << 20;
-
-const MAX_AOT_SUPER_SEED_PACKS: usize = 16;
-const MAX_AOT_SUPER_SEED_SINGLE_BYTES: usize = 4 << 20;
-const MAX_AOT_SUPER_SEED_TOTAL_BYTES: usize = 16 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum JitTier {
@@ -1270,6 +1259,7 @@ fn compile_first_tier(engine: &Engine, wasm_bytes: &[u8]) -> Result<(FirstTierCo
 
 mod cross_vcpu;
 mod disk_cache;
+pub(crate) mod kwemu_meta;
 mod probes;
 
 #[allow(unused_imports)]
@@ -1281,8 +1271,7 @@ pub(crate) use cross_vcpu::{
 pub(crate) use disk_cache::{
     ENV_JIT_DISK_CACHE_MAX_BYTES, aot_pack_registry, aot_pack_stats, configure_aot_pack_registry,
     configure_disk_jit_cache, flush_pending_async_cwasm_writes, lookup_aot_pack,
-    register_aot_pack_shedder, register_current_aot_pack_shedder, super_jit_stats,
-    super_jit_stats_for,
+    register_aot_pack_shedder, register_current_aot_pack_shedder,
 };
 #[allow(unused_imports)]
 use cross_vcpu::*;
@@ -1308,7 +1297,7 @@ enum Tier2PromotionDecision {
 /// blocks, or multi-function guest Wasm modules that benefit immediately from Tier-2 + Tier-3
 /// `.cwasm` persistence.
 fn is_hot_region_wasm(wasm_bytes: &[u8]) -> bool {
-    use crate::wasm_os::super_jit::{FnFragmentMeta, KWEMU_FN_SECTION_NAME};
+    use kwemu_meta::{FnFragmentMeta, KWEMU_FN_SECTION_NAME};
     use wasmparser::{Parser, Payload};
 
     let mut defined_funcs = 0usize;
@@ -1687,9 +1676,6 @@ fn run_tier1_worker(
             .get_for_mode(&semantic_hash, &engine, false);
 
         let compiled = if let Some(hit) = cached_t1 {
-            if let Some(builder) = super_jit_builder_for(&engine, has_hw_mmu) {
-                builder.record_fragment_or_block(wasm_hash, &wasm_bytes);
-            }
             Ok((hit.module, hit.import_layout, 0u64))
         } else {
             compile_tier1_and_persist(wasm_hash, semantic_hash, &wasm_bytes, &engine, has_hw_mmu)
@@ -1766,10 +1752,6 @@ fn compile_tier1_and_persist(
             raw_wasm_hash: wasm_hash,
         };
         gcache.insert(persist_key, entry);
-    }
-
-    if let Some(builder) = super_jit_builder_for(engine, has_hw_mmu) {
-        builder.record_fragment_or_block(wasm_hash, &normalized);
     }
 
     Ok((module, import_layout, compile_us))
@@ -2066,13 +2048,11 @@ fn wrap_wave18_slot_func<T: 'static>(
 #[derive(Clone)]
 enum JitSlotTarget {
     Single(Module, JitImportLayout),
-    Super(Arc<SuperJitPack>, [u8; 32]),
     Wave18Aot(Arc<Wave18AotSlot>),
 }
 
 struct PlannedSlotUpdate {
     delta: SlotDelta,
-    wasm_hash: [u8; 32],
     target: Option<JitSlotTarget>,
 }
 
@@ -2334,8 +2314,8 @@ pub(crate) struct SharedJitState {
     core: Arc<SharedJitCore>,
 }
 
-/// Per-task (`Store`-local) mirror of `__indirect_function_table` JIT slots and Super-Module
-/// runtime state, carrying reusable sync scratch buffers to avoid per-switch heap allocations.
+/// Per-task (`Store`-local) mirror of `__indirect_function_table` JIT slots,
+/// carrying reusable sync scratch buffers to avoid per-switch heap allocations.
 pub(crate) struct TaskJitState {
     pub table: Option<Table>,
     saved_originals: rustc_hash::FxHashMap<u32, Ref>,
@@ -2343,14 +2323,6 @@ pub(crate) struct TaskJitState {
     budget: Option<Arc<Mutex<JitBudget>>>,
     live_instances: usize,
     retired_store_instances: usize,
-    super_rt: Option<SuperJitRuntime>,
-    super_pack: Option<Arc<SuperJitPack>>,
-    /// Bounded ring of older `SuperJitRuntime` instances that still own active `env.table`
-    /// slots not covered by the newer `super_rt` (e.g., warm-loaded pack alongside a newly
-    /// built supplemental pack). Automatically pruned and budget-released as soon as their
-    /// remaining active slots are migrated, overwritten, or freed.
-    retained_super_rts: VecDeque<(SuperJitRuntime, Arc<SuperJitPack>)>,
-    super_gen: u64,
     delta_scratch: Vec<SlotDelta>,
     update_scratch: Vec<PlannedSlotUpdate>,
 }
@@ -2364,10 +2336,6 @@ impl Default for TaskJitState {
             budget: None,
             live_instances: 0,
             retired_store_instances: 0,
-            super_rt: None,
-            super_pack: None,
-            retained_super_rts: VecDeque::new(),
-            super_gen: 0,
             delta_scratch: Vec::new(),
             update_scratch: Vec::new(),
         }
@@ -2383,10 +2351,6 @@ impl TaskJitState {
             budget: Some(budget),
             live_instances: 0,
             retired_store_instances: 0,
-            super_rt: None,
-            super_pack: None,
-            retained_super_rts: VecDeque::new(),
-            super_gen: 0,
             delta_scratch: Vec::new(),
             update_scratch: Vec::new(),
         }
@@ -2402,167 +2366,6 @@ impl TaskJitState {
     pub(crate) fn store_instance_footprint(&self) -> usize {
         self.live_instances
             .saturating_add(self.retired_store_instances)
-    }
-
-    #[inline]
-    fn has_super_member(&self, wasm_hash: &[u8; 32]) -> bool {
-        self.super_rt
-            .as_ref()
-            .is_some_and(|rt| rt.lookup(wasm_hash).is_some())
-            || self
-                .retained_super_rts
-                .iter()
-                .any(|(rt, _)| rt.lookup(wasm_hash).is_some())
-    }
-
-    #[inline]
-    fn has_any_super_member(
-        &self,
-        wasm_hash: &[u8; 32],
-        canonical_hash: Option<&[u8; 32]>,
-    ) -> bool {
-        let matches_rt = |rt: &SuperJitRuntime| {
-            rt.lookup(wasm_hash).is_some()
-                || canonical_hash.is_some_and(|ch| rt.lookup(ch).is_some())
-        };
-        self.super_rt.as_ref().is_some_and(matches_rt)
-            || self
-                .retained_super_rts
-                .iter()
-                .any(|(rt, _)| matches_rt(rt))
-    }
-
-    /// Clear `slot` across `super_rt` and all retained `SuperJitRuntime`s, pruning any retained
-    /// runtime whose `active_slot_count()` drops to `0` and returning how many retired instances
-    /// must be released from `JitBudget`.
-    fn clear_super_slot_in_rts<T>(
-        &mut self,
-        mut store: impl AsContextMut<Data = T>,
-        slot: u32,
-    ) -> usize {
-        if let Some(rt) = self.super_rt.as_mut() {
-            rt.clear_slot(&mut store, slot);
-        }
-        let mut retired = 0usize;
-        let mut i = 0usize;
-        while i < self.retained_super_rts.len() {
-            self.retained_super_rts[i].0.clear_slot(&mut store, slot);
-            if self.retained_super_rts[i].0.active_slot_count() == 0 {
-                self.retained_super_rts.remove(i);
-                retired += 1;
-            } else {
-                i += 1;
-            }
-        }
-        retired
-    }
-
-    /// Install `wasm_hash` (or `canonical_hash`) into `table[slot]` from an already-instantiated
-    /// `super_rt` or `retained_super_rts`, clearing `slot` from all other super runtimes and
-    /// pruning any retained runtime that becomes empty.
-    fn install_from_resident_super_rts<T>(
-        &mut self,
-        mut store: impl AsContextMut<Data = T>,
-        table: &Table,
-        slot: u32,
-        wasm_hash: &[u8; 32],
-        canonical_hash: Option<&[u8; 32]>,
-    ) -> Option<(Arc<SuperJitPack>, [u8; 32], usize)> {
-        // 1. Prefer the active `super_rt`.
-        if let (Some(rt), Some(pack)) = (self.super_rt.as_mut(), self.super_pack.as_ref())
-            && let Some(member_key) = pack.matching_member_key(wasm_hash, canonical_hash)
-        {
-            let had_orig = self.saved_originals.contains_key(&slot);
-            let prev_orig = if !had_orig {
-                table.get(&mut store, u64::from(slot))
-            } else {
-                None
-            };
-            match rt.install_member_in_slot(&mut store, table, slot, &member_key) {
-                Ok(Some(_)) => {
-                    if !had_orig
-                        && let Some(orig) = prev_orig
-                    {
-                        self.saved_originals.insert(slot, orig);
-                    }
-                    // Clear `slot` from all retained runtimes and prune any that drop to 0 slots.
-                    let mut retired = 0usize;
-                    let mut i = 0usize;
-                    while i < self.retained_super_rts.len() {
-                        self.retained_super_rts[i].0.clear_slot(&mut store, slot);
-                        if self.retained_super_rts[i].0.active_slot_count() == 0 {
-                            self.retained_super_rts.remove(i);
-                            retired += 1;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    return Some((Arc::clone(pack), member_key, retired));
-                }
-                Ok(None) | Err(_) => {
-                    rt.clear_slot(&mut store, slot);
-                    return None;
-                }
-            }
-        }
-
-        // 2. Fall back to any retained `SuperJitRuntime` (newest first) that already has the block.
-        let hit_idx = self
-            .retained_super_rts
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(idx, (_, pack))| {
-                pack.matching_member_key(wasm_hash, canonical_hash)
-                    .map(|key| (idx, key))
-            });
-        let (idx, member_key) = hit_idx?;
-        let had_orig = self.saved_originals.contains_key(&slot);
-        let prev_orig = if !had_orig {
-            table.get(&mut store, u64::from(slot))
-        } else {
-            None
-        };
-        let install_res = self.retained_super_rts[idx]
-            .0
-            .install_member_in_slot(&mut store, table, slot, &member_key);
-        match install_res {
-            Ok(Some(_)) => {
-                if !had_orig
-                    && let Some(orig) = prev_orig
-                {
-                    self.saved_originals.insert(slot, orig);
-                }
-                let pack = Arc::clone(&self.retained_super_rts[idx].1);
-                if let Some(rt) = self.super_rt.as_mut() {
-                    rt.clear_slot(&mut store, slot);
-                }
-                let mut retired = 0usize;
-                let mut cur = 0usize;
-                let mut target_idx = idx;
-                while cur < self.retained_super_rts.len() {
-                    if cur == target_idx {
-                        cur += 1;
-                        continue;
-                    }
-                    self.retained_super_rts[cur].0.clear_slot(&mut store, slot);
-                    if self.retained_super_rts[cur].0.active_slot_count() == 0 {
-                        self.retained_super_rts.remove(cur);
-                        retired += 1;
-                        if cur < target_idx {
-                            target_idx -= 1;
-                        }
-                    } else {
-                        cur += 1;
-                    }
-                }
-                Some((pack, member_key, retired))
-            }
-            Ok(None) | Err(_) => {
-                self.retained_super_rts[idx].0.clear_slot(&mut store, slot);
-                None
-            }
-        }
     }
 
     pub(crate) fn reset_for_reused_store(&mut self) {
@@ -2585,16 +2388,6 @@ impl Drop for TaskJitState {
             self.live_instances = 0;
         }
     }
-}
-
-fn super_pack_compatible(
-    pack: &SuperJitPack,
-    engine: &Engine,
-    guest_va: Option<&SharedMemory>,
-) -> bool {
-    Engine::same(engine, pack.module().engine())
-        && (!pack.manifest.has_guest_va || guest_va.is_some())
-        && (!pack.manifest.has_memory || pack.manifest.is_shared_memory)
 }
 
 impl SharedJitState {
@@ -2838,15 +2631,12 @@ impl SharedJitState {
             }
             (prev_ep, next_ep, replaced)
         };
-        if let Some((prev_in, prev_nat, prev_wh, prev_sh)) = replaced {
+        if let Some((prev_in, prev_nat, _prev_wh, prev_sh)) = replaced {
             lock_or_recover(&self.core.budget).release_slot(prev_in, prev_nat);
-            if prev_sh != semantic_hash {
-                if let Some(dispatcher) = tier1_dispatcher_if_init() {
-                    dispatcher.cancel_slot(&self.core, slot, prev_sh);
-                }
-                if prev_wh != [0u8; 32] {
-                    discard_unbuilt_block_in_active_builders(&prev_wh);
-                }
+            if prev_sh != semantic_hash
+                && let Some(dispatcher) = tier1_dispatcher_if_init()
+            {
+                dispatcher.cancel_slot(&self.core, slot, prev_sh);
             }
         }
         task_jit
@@ -2863,84 +2653,20 @@ impl SharedJitState {
         task_jit.update_scratch.clear();
         task_jit.update_scratch.reserve(task_jit.delta_scratch.len());
         for &delta in &task_jit.delta_scratch {
-            let (wasm_hash, target) = match delta.op {
-                SlotDeltaOp::Install => match inner.slots.get(&delta.slot) {
-                    Some(entry) => (entry.wasm_hash, entry.target.clone()),
-                    None => ([0u8; 32], None),
-                },
-                SlotDeltaOp::Clear => ([0u8; 32], None),
+            let target = match delta.op {
+                SlotDeltaOp::Install => inner
+                    .slots
+                    .get(&delta.slot)
+                    .and_then(|entry| entry.target.clone()),
+                SlotDeltaOp::Clear => None,
             };
-            task_jit.update_scratch.push(PlannedSlotUpdate {
-                delta,
-                wasm_hash,
-                target,
-            });
+            task_jit.update_scratch.push(PlannedSlotUpdate { delta, target });
         }
         target_gen
     }
 
-    /// Choose the single best compatible [`SuperJitPack`] covering the maximum number of pending
-    /// `Install` slots in `updates` so a task instantiates at most **1** Super-Module instead of
-    /// `M` micro-modules.
-    fn select_best_super_pack(
-        updates: &[PlannedSlotUpdate],
-        current_pack: Option<&Arc<SuperJitPack>>,
-        engine: &Engine,
-        guest_va: Option<&SharedMemory>,
-    ) -> Option<Arc<SuperJitPack>> {
-        let mut candidates: Vec<Arc<SuperJitPack>> = Vec::with_capacity(3);
-        let push_unique = |list: &mut Vec<Arc<SuperJitPack>>, pack: Arc<SuperJitPack>| {
-            if super_pack_compatible(&pack, engine, guest_va)
-                && !list.iter().any(|existing| Arc::ptr_eq(existing, &pack))
-            {
-                list.push(pack);
-            }
-        };
-
-        if let Some(cur) = current_pack {
-            push_unique(&mut candidates, Arc::clone(cur));
-        }
-        for u in updates {
-            if let Some(JitSlotTarget::Super(pack, _)) = &u.target {
-                push_unique(&mut candidates, Arc::clone(pack));
-            }
-        }
-        if let Some(builder) = super_jit_builder_for(engine, guest_va.is_some())
-            && builder.generation() != 0
-            && let Some(pack) = builder.latest_pack()
-        {
-            push_unique(&mut candidates, pack);
-        }
-
-        if candidates.is_empty() {
-            return None;
-        }
-
-        let mut best: Option<(Arc<SuperJitPack>, usize, bool)> = None;
-        for cand in candidates {
-            let covered = updates
-                .iter()
-                .filter(|u| u.target.is_some() && cand.contains_hash(&u.wasm_hash))
-                .count();
-            if covered == 0 {
-                continue;
-            }
-            let is_current = current_pack.is_some_and(|cur| Arc::ptr_eq(cur, &cand));
-            let replace = match &best {
-                None => true,
-                Some((_, best_cov, best_is_cur)) => {
-                    covered > *best_cov || (covered == *best_cov && is_current && !*best_is_cur)
-                }
-            };
-            if replace {
-                best = Some((cand, covered, is_current));
-            }
-        }
-        best.map(|(pack, _, _)| pack)
-    }
-
-    /// Execute a batch of `updates` synchronously when EVERY pending `Install` is already present
-    /// in `task_jit.super_rt` and all other updates are `Clear`s.
+    /// Execute a batch of `updates` synchronously when every pending update is either a `Clear`
+    /// or a Wave-18 AOT binding (requiring zero Wasm `Instance` allocations).
     fn execute_inline_batch<T: 'static>(
         &self,
         mut store: impl AsContextMut<Data = T>,
@@ -2950,7 +2676,7 @@ impl SharedJitState {
     ) -> (usize, usize) {
         let table_size = table.size(&store);
         let mut updates = std::mem::take(&mut task_jit.update_scratch);
-        let mut installed_super = 0usize;
+        let mut installed_inline = 0usize;
         let mut cleared = 0usize;
 
         for u in updates.drain(..) {
@@ -2960,7 +2686,6 @@ impl SharedJitState {
                 continue;
             }
             if u.target.is_none() || u.delta.op == SlotDeltaOp::Clear {
-                self.clear_super_slot(&mut store, task_jit, slot);
                 if let Some(orig) = task_jit.saved_originals.remove(&slot) {
                     let _ = table.set(&mut store, idx, orig);
                 }
@@ -2970,7 +2695,6 @@ impl SharedJitState {
                 });
                 cleared += 1;
             } else if let Some(JitSlotTarget::Wave18Aot(ref binding)) = u.target {
-                self.clear_super_slot(&mut store, task_jit, slot);
                 if binding.is_invalidated() {
                     if let Some(orig) = task_jit.saved_originals.remove(&slot) {
                         let _ = table.set(&mut store, idx, orig);
@@ -2989,34 +2713,21 @@ impl SharedJitState {
                     }
                     if table.set(&mut store, idx, Ref::Func(Some(func))).is_ok() {
                         task_jit.cursor.apply_delta_slot(u.delta);
-                        installed_super += 1;
+                        installed_inline += 1;
                     }
                 }
-            } else if let Some((_, _, retired)) = task_jit.install_from_resident_super_rts(
-                &mut store,
-                &table,
-                slot,
-                &u.wasm_hash,
-                None,
-            ) {
-                self.release_retired_super_instances(task_jit, retired);
-                task_jit.cursor.apply_delta_slot(u.delta);
-                installed_super += 1;
-            } else {
-                self.clear_super_slot(&mut store, task_jit, slot);
-                if let Some(orig) = task_jit.saved_originals.remove(&slot) {
-                    let _ = table.set(&mut store, idx, orig);
-                }
+            } else if let Some(orig) = task_jit.saved_originals.remove(&slot) {
+                let _ = table.set(&mut store, idx, orig);
             }
         }
 
         task_jit.update_scratch = updates;
         task_jit.cursor.commit_gen(target_epoch);
-        if installed_super > 0 {
+        if installed_inline > 0 {
             self.core
                 .sync_metrics
-                .super_slots_coalesced
-                .fetch_add(installed_super as u64, Ordering::Relaxed);
+                .inline_slots_installed
+                .fetch_add(installed_inline as u64, Ordering::Relaxed);
         }
         if cleared > 0 {
             self.core
@@ -3024,15 +2735,14 @@ impl SharedJitState {
                 .slots_cleared
                 .fetch_add(cleared as u64, Ordering::Relaxed);
         }
-        (installed_super, cleared)
+        (installed_inline, cleared)
     }
 
     /// Zero-`Box::pin` synchronous fast path for task JIT synchronization.
     ///
     /// - Returns [`InlineSyncOutcome::UpToDate`] in ~1 ns when `synced_epoch == global_epoch`.
     /// - Returns [`InlineSyncOutcome::CompletedInline`] when all pending slot updates are `Clear`s
-    ///   or Super-Module members already present in `task_jit.super_rt`, executing them inline
-    ///   with **0 `Box::pin(ColdJitSyncFuture)`** and **0 `Instance::new_async`**!
+    ///   or Wave-18 AOT slots, executing them inline with **0 `Box::pin`** and **0 `Instance::new_async`**.
     /// - Returns [`InlineSyncOutcome::NeedsAsyncInstantiation`] only when a new Wasm `Instance`
     ///   must actually be created via [`Self::sync_task_async`].
     #[allow(dead_code)]
@@ -3059,7 +2769,7 @@ impl SharedJitState {
                 .sync_inline_completed
                 .fetch_add(1, Ordering::Relaxed);
             return InlineSyncOutcome::CompletedInline {
-                installed_super: 0,
+                installed_inline: 0,
                 cleared: 0,
             };
         };
@@ -3067,314 +2777,28 @@ impl SharedJitState {
         let target_epoch = self.plan_slot_updates_into(task_jit);
         let mut pending_instances = 0usize;
         for u in &task_jit.update_scratch {
-            if u.target.is_some() && u.delta.op == SlotDeltaOp::Install {
-                let is_wave18 = matches!(u.target, Some(JitSlotTarget::Wave18Aot(_)));
-                let already_in_super = task_jit.has_super_member(&u.wasm_hash);
-                if !is_wave18 && !already_in_super {
-                    pending_instances += 1;
-                }
+            if u.target.is_some()
+                && u.delta.op == SlotDeltaOp::Install
+                && !matches!(u.target, Some(JitSlotTarget::Wave18Aot(_)))
+            {
+                pending_instances += 1;
             }
         }
 
         if pending_instances == 0 {
-            let (installed_super, cleared) =
+            let (installed_inline, cleared) =
                 self.execute_inline_batch(&mut store, table, task_jit, target_epoch);
             self.core
                 .sync_metrics
                 .sync_inline_completed
                 .fetch_add(1, Ordering::Relaxed);
             return InlineSyncOutcome::CompletedInline {
-                installed_super,
+                installed_inline,
                 cleared,
             };
         }
 
         InlineSyncOutcome::NeedsAsyncInstantiation { pending_instances }
-    }
-
-    fn release_retired_super_instances(&self, task_jit: &mut TaskJitState, count: usize) {
-        if count == 0 {
-            return;
-        }
-        let release = count.min(task_jit.live_instances);
-        if release > 0 {
-            task_jit.live_instances -= release;
-            task_jit.retired_store_instances =
-                task_jit.retired_store_instances.saturating_add(release);
-            lock_or_recover(&self.core.budget).release_instances(release);
-        }
-    }
-
-    fn clear_super_slot<T>(
-        &self,
-        store: impl AsContextMut<Data = T>,
-        task_jit: &mut TaskJitState,
-        slot: u32,
-    ) {
-        let retired = task_jit.clear_super_slot_in_rts(store, slot);
-        self.release_retired_super_instances(task_jit, retired);
-    }
-
-    /// Migrate any active `(slot, member_hash)` bindings in `old_rt` that `new_rt` can serve
-    /// atomically into `new_rt` and `env.table`, clearing only migrated witness globals in
-    /// `old_rt`. Active slots NOT covered by `new_rt` remain untouched in `old_rt` so `env.table`
-    /// never points to a `SuperJitRuntime` whose `$slot` witness global has been zeroed.
-    fn migrate_super_slots<T>(
-        mut store: impl AsContextMut<Data = T>,
-        table: &Table,
-        old_rt: &mut SuperJitRuntime,
-        new_rt: &mut SuperJitRuntime,
-    ) {
-        let table_size = table.size(&store);
-        for (slot, member_hash) in old_rt.active_slot_hashes() {
-            if u64::from(slot) >= table_size || new_rt.lookup(&member_hash).is_none() {
-                continue;
-            }
-            if matches!(
-                new_rt.install_member_in_slot(&mut store, table, slot, &member_hash),
-                Ok(Some(_))
-            ) {
-                old_rt.clear_slot(&mut store, slot);
-            }
-        }
-    }
-
-    /// Activate `pack` as `task_jit.super_rt` without ever zeroing active `$slot` globals still
-    /// referenced by `env.table` and without leaking `JitBudget` instance permits:
-    ///
-    /// 1. Instantiates `pack` BEFORE touching the previous `super_rt` (rollback-safe on failure).
-    /// 2. Atomically migrates every active slot covered by `new_rt` into `new_rt` + `env.table`.
-    /// 3. Immediately retires `old_rt` and releases its `JitBudget` instance permit once all of
-    ///    its active slots have been migrated/cleared (`active_slot_count() == 0`).
-    /// 4. If `old_rt` still owns active `env.table` slots absent from `new_rt` (e.g. a warm
-    ///    disk-loaded pack alongside a newly built supplemental pack), retains `old_rt` intact
-    ///    in the bounded `retained_super_rts` ring until its remaining slots are overwritten or
-    ///    freed. If the ring cap is exceeded, restores `env.table` fallback stubs BEFORE clearing
-    ///    the evicted runtime's witness globals and releasing its budget permit.
-    #[allow(clippy::too_many_arguments)]
-    async fn activate_super_pack_async<T: Send + 'static>(
-        &self,
-        mut store: impl AsContextMut<Data = T> + Send,
-        memory: &SharedMemory,
-        guest_va: Option<&SharedMemory>,
-        table: Table,
-        task_jit: &mut TaskJitState,
-        pack: Arc<SuperJitPack>,
-        new_gen: Option<u64>,
-    ) -> bool {
-        if task_jit
-            .super_pack
-            .as_ref()
-            .is_some_and(|cur| Arc::ptr_eq(cur, &pack) || cur.pack_key == pack.pack_key)
-        {
-            if let Some(g) = new_gen {
-                task_jit.super_gen = g;
-            }
-            return true;
-        }
-
-        // Fast path: if `pack` is already live in `retained_super_rts`, promote it back without
-        // creating another Wasmtime `Instance`!
-        if let Some(pos) = task_jit
-            .retained_super_rts
-            .iter()
-            .position(|(_, p)| Arc::ptr_eq(p, &pack) || p.pack_key == pack.pack_key)
-            && let Some((mut promoted_rt, promoted_pack)) = task_jit.retained_super_rts.remove(pos)
-        {
-            let mut retired = 0usize;
-            if let (Some(mut old_rt), Some(old_pack)) =
-                (task_jit.super_rt.take(), task_jit.super_pack.take())
-            {
-                Self::migrate_super_slots(&mut store, &table, &mut old_rt, &mut promoted_rt);
-                if old_rt.active_slot_count() == 0 {
-                    retired += 1;
-                } else {
-                    task_jit.retained_super_rts.push_back((old_rt, old_pack));
-                }
-            }
-            task_jit.super_rt = Some(promoted_rt);
-            task_jit.super_pack = Some(promoted_pack);
-            if let Some(g) = new_gen {
-                task_jit.super_gen = g;
-            }
-            self.release_retired_super_instances(task_jit, retired);
-            return true;
-        }
-
-        let store_engine = store.as_context().engine().clone();
-        if !super_pack_compatible(&pack, &store_engine, guest_va) {
-            return false;
-        }
-        if !lock_or_recover(&self.core.budget).take_instance() {
-            return false;
-        }
-
-        let mut new_rt = match SuperJitRuntime::instantiate_async(
-            &mut store,
-            &pack,
-            Some(memory.clone().into()),
-            guest_va.map(|g| g.clone().into()),
-            Some(table),
-        )
-        .await
-        {
-            Ok(rt) => rt,
-            Err(_) => {
-                lock_or_recover(&self.core.budget).release_instances(1);
-                if let Some(g) = new_gen {
-                    task_jit.super_gen = g;
-                }
-                return false;
-            }
-        };
-
-        task_jit.live_instances += 1;
-        let mut retired = 0usize;
-
-        // Migrate any matching active slots from the previous `super_rt` into `new_rt`.
-        if let (Some(mut old_rt), Some(old_pack)) =
-            (task_jit.super_rt.take(), task_jit.super_pack.take())
-        {
-            Self::migrate_super_slots(&mut store, &table, &mut old_rt, &mut new_rt);
-            if old_rt.active_slot_count() == 0 {
-                retired += 1;
-            } else {
-                task_jit.retained_super_rts.push_back((old_rt, old_pack));
-            }
-        }
-
-        // Also migrate any matching active slots from older retained runtimes into `new_rt`,
-        // immediately retiring any retained runtime whose active slots drop to zero.
-        let mut i = 0usize;
-        while i < task_jit.retained_super_rts.len() {
-            Self::migrate_super_slots(
-                &mut store,
-                &table,
-                &mut task_jit.retained_super_rts[i].0,
-                &mut new_rt,
-            );
-            if task_jit.retained_super_rts[i].0.active_slot_count() == 0 {
-                task_jit.retained_super_rts.remove(i);
-                retired += 1;
-            } else {
-                i += 1;
-            }
-        }
-
-        // Enforce bounded retained ring cap. If eviction is ever needed, restore `env.table`
-        // fallback stubs BEFORE clearing the evicted runtime's witness globals.
-        while task_jit.retained_super_rts.len() > MAX_RETAINED_SUPER_RTS {
-            if let Some((mut evicted_rt, _)) = task_jit.retained_super_rts.pop_front() {
-                let table_size = table.size(&store);
-                for active_slot in evicted_rt.active_slots() {
-                    if u64::from(active_slot) < table_size
-                        && let Some(orig) = task_jit.saved_originals.remove(&active_slot)
-                    {
-                        let _ = table.set(&mut store, u64::from(active_slot), orig);
-                    }
-                }
-                evicted_rt.clear_all_slots(&mut store);
-                retired += 1;
-            }
-        }
-
-        task_jit.super_rt = Some(new_rt);
-        task_jit.super_pack = Some(pack);
-        if let Some(g) = new_gen {
-            task_jit.super_gen = g;
-        }
-        self.release_retired_super_instances(task_jit, retired);
-        true
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn try_install_from_super_builder_async<T: Send + 'static>(
-        &self,
-        mut store: impl AsContextMut<Data = T> + Send,
-        engine: &Engine,
-        memory: &SharedMemory,
-        guest_va: Option<&SharedMemory>,
-        table: Table,
-        task_jit: &mut TaskJitState,
-        slot: u32,
-        wasm_hash: &[u8; 32],
-        canonical_hash: Option<&[u8; 32]>,
-    ) -> Option<(Arc<SuperJitPack>, [u8; 32])> {
-        let builder = super_jit_builder_for(engine, guest_va.is_some())?;
-        let builder_gen = builder.generation();
-        if builder_gen == 0 {
-            return None;
-        }
-
-        let needs_gen_check = task_jit.super_gen != builder_gen;
-        let already_resident = task_jit.has_any_super_member(wasm_hash, canonical_hash);
-        if (needs_gen_check || !already_resident)
-            && let Some(pack) = builder.find_pack_for_hash(wasm_hash, canonical_hash)
-            && super_pack_compatible(&pack, engine, guest_va)
-        {
-            let _ = self
-                .activate_super_pack_async(
-                    &mut store,
-                    memory,
-                    guest_va,
-                    table,
-                    task_jit,
-                    pack,
-                    Some(builder_gen),
-                )
-                .await;
-        }
-
-        let (pack, member_key, retired) = task_jit.install_from_resident_super_rts(
-            &mut store,
-            &table,
-            slot,
-            wasm_hash,
-            canonical_hash,
-        )?;
-        self.release_retired_super_instances(task_jit, retired);
-        Some((pack, member_key))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn install_super_slot_for_sync_async<T: Send + 'static>(
-        &self,
-        mut store: impl AsContextMut<Data = T> + Send,
-        memory: &SharedMemory,
-        guest_va: Option<&SharedMemory>,
-        table: Table,
-        task_jit: &mut TaskJitState,
-        slot: u32,
-        pack: &Arc<SuperJitPack>,
-        wasm_hash: &[u8; 32],
-    ) -> bool {
-        if let Some((_, _, retired)) = task_jit.install_from_resident_super_rts(
-            &mut store, &table, slot, wasm_hash, None,
-        ) {
-            self.release_retired_super_instances(task_jit, retired);
-            return true;
-        }
-        if !self
-            .activate_super_pack_async(
-                &mut store,
-                memory,
-                guest_va,
-                table,
-                task_jit,
-                Arc::clone(pack),
-                None,
-            )
-            .await
-        {
-            return false;
-        }
-        if let Some((_, _, retired)) = task_jit.install_from_resident_super_rts(
-            &mut store, &table, slot, wasm_hash, None,
-        ) {
-            self.release_retired_super_instances(task_jit, retired);
-            return true;
-        }
-        false
     }
 
     #[cfg(test)]
@@ -3476,7 +2900,6 @@ impl SharedJitState {
             u.target.is_none()
                 || u.delta.op == SlotDeltaOp::Clear
                 || matches!(u.target, Some(JitSlotTarget::Wave18Aot(_)))
-                || task_jit.has_super_member(&u.wasm_hash)
         });
         if all_inline {
             let _ = self.execute_inline_batch(&mut store, table, task_jit, target_epoch);
@@ -3492,67 +2915,28 @@ impl SharedJitState {
             .sync_async_executed
             .fetch_add(1, Ordering::Relaxed);
 
-        // Coalesce all Super-Module-covered slots into at most ONE `SuperJitRuntime` instance,
-        // migrating existing active slots cleanly without zeroing live `$slot` globals.
-        let store_engine = store.as_context().engine().clone();
-        if let Some(best_pack) = Self::select_best_super_pack(
-            &task_jit.update_scratch,
-            task_jit.super_pack.as_ref(),
-            &store_engine,
-            guest_va,
-        ) && task_jit
-            .super_pack
-            .as_ref()
-            .is_none_or(|cur| !Arc::ptr_eq(cur, &best_pack) && cur.pack_key != best_pack.pack_key)
-        {
-            let before_created = task_jit.store_instance_footprint();
-            self.core
-                .sync_metrics
-                .budget_lock_acquisitions
-                .fetch_add(1, Ordering::Relaxed);
-            if self
-                .activate_super_pack_async(
-                    &mut store,
-                    memory,
-                    guest_va,
-                    table,
-                    task_jit,
-                    best_pack,
-                    None,
-                )
-                .await
-                && task_jit.store_instance_footprint() > before_created
-            {
-                self.core
-                    .sync_metrics
-                    .super_instances_created
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
         let table_size = table.size(&store);
         let mut updates = std::mem::take(&mut task_jit.update_scratch);
 
-        // Reserve budget permits for any remaining uncovered `Single` micro-modules in ONE lock!
-        let uncovered_singles = updates
+        // Reserve budget permits for pending `Single` micro-modules in ONE lock.
+        let pending_singles = updates
             .iter()
             .filter(|u| {
                 u64::from(u.delta.slot) < table_size
                     && matches!(u.target, Some(JitSlotTarget::Single(..)))
-                    && !task_jit.has_super_member(&u.wasm_hash)
             })
             .count();
-        let mut reserved_permits = if uncovered_singles > 0 {
+        let mut reserved_permits = if pending_singles > 0 {
             self.core
                 .sync_metrics
                 .budget_lock_acquisitions
                 .fetch_add(1, Ordering::Relaxed);
-            lock_or_recover(&self.core.budget).take_instances_up_to(uncovered_singles)
+            lock_or_recover(&self.core.budget).take_instances_up_to(pending_singles)
         } else {
             0
         };
         let mut unused_permits = 0usize;
-        let mut super_coalesced = 0u64;
+        let mut inline_installed = 0u64;
         let mut single_created = 0u64;
         let mut slots_cleared = 0u64;
 
@@ -3563,7 +2947,6 @@ impl SharedJitState {
                 continue;
             }
             if u.target.is_none() || u.delta.op == SlotDeltaOp::Clear {
-                self.clear_super_slot(&mut store, task_jit, slot);
                 if let Some(orig) = task_jit.saved_originals.remove(&slot) {
                     let _ = table.set(&mut store, idx, orig);
                 }
@@ -3575,22 +2958,8 @@ impl SharedJitState {
                 continue;
             }
 
-            if let Some((_, _, retired)) = task_jit.install_from_resident_super_rts(
-                &mut store,
-                &table,
-                slot,
-                &u.wasm_hash,
-                None,
-            ) {
-                self.release_retired_super_instances(task_jit, retired);
-                task_jit.cursor.apply_delta_slot(u.delta);
-                super_coalesced += 1;
-                continue;
-            }
-
             match u.target {
                 Some(JitSlotTarget::Wave18Aot(binding)) => {
-                    self.clear_super_slot(&mut store, task_jit, slot);
                     if binding.is_invalidated() {
                         if let Some(orig) = task_jit.saved_originals.remove(&slot) {
                             let _ = table.set(&mut store, idx, orig);
@@ -3609,25 +2978,11 @@ impl SharedJitState {
                         }
                         if table.set(&mut store, idx, Ref::Func(Some(func))).is_ok() {
                             task_jit.cursor.apply_delta_slot(u.delta);
-                            super_coalesced += 1;
+                            inline_installed += 1;
                         }
                     }
                 }
-                Some(JitSlotTarget::Super(pack, wasm_hash)) => {
-                    if self
-                        .install_super_slot_for_sync_async(
-                            &mut store, memory, guest_va, table, task_jit, slot, &pack, &wasm_hash,
-                        )
-                        .await
-                    {
-                        task_jit.cursor.apply_delta_slot(u.delta);
-                        super_coalesced += 1;
-                    } else if let Some(orig) = task_jit.saved_originals.remove(&slot) {
-                        let _ = table.set(&mut store, idx, orig);
-                    }
-                }
                 Some(JitSlotTarget::Single(module, import_layout)) => {
-                    self.clear_super_slot(&mut store, task_jit, slot);
                     if reserved_permits > 0 {
                         reserved_permits -= 1;
                         match instantiate_jit_module_async(
@@ -3676,11 +3031,11 @@ impl SharedJitState {
         task_jit.update_scratch = updates;
         task_jit.cursor.commit_gen(target_epoch);
 
-        if super_coalesced > 0 {
+        if inline_installed > 0 {
             self.core
                 .sync_metrics
-                .super_slots_coalesced
-                .fetch_add(super_coalesced, Ordering::Relaxed);
+                .inline_slots_installed
+                .fetch_add(inline_installed, Ordering::Relaxed);
         }
         if single_created > 0 {
             self.core
@@ -3808,34 +3163,6 @@ impl SharedJitState {
                     .duplicate_compiles_avoided
                     .fetch_add(1, Ordering::Relaxed);
                 match hit.target {
-                    CrossVcpuTarget::Super(pack, hash) => {
-                        if self
-                            .install_super_slot_for_sync_async(
-                                &mut store, memory, guest_va, table, task_jit, slot, &pack, &hash,
-                            )
-                            .await
-                        {
-                            reserved_input_bytes = 0;
-                            reserved_slot = false;
-                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                            self.record_installed_slot(
-                                task_jit,
-                                slot,
-                                hash,
-                                hit.semantic_hash,
-                                JitTier::Tier1,
-                                JitSlotTarget::Super(pack, hash),
-                                wasm_bytes.len(),
-                                0,
-                                ms,
-                                CompileSource::MemoryHit {
-                                    tier: JitTier::Tier1,
-                                    semantic_dedup: false,
-                                },
-                            );
-                            return Ok(());
-                        }
-                    }
                     CrossVcpuTarget::Single(module, import_layout) => {
                         {
                             let mut budget = lock_or_recover(&self.core.budget);
@@ -3853,7 +3180,6 @@ impl SharedJitState {
                             import_layout,
                         )
                         .await?;
-                        self.clear_super_slot(&mut store, task_jit, slot);
                         if !task_jit.saved_originals.contains_key(&slot)
                             && let Some(orig) = table.get(&mut store, idx)
                         {
@@ -3900,72 +3226,6 @@ impl SharedJitState {
 
             let wasm_hash: [u8; 32] = Sha256::digest(wasm_bytes).into();
             let canonical_hash = canonical_codegen_wasm_hash(wasm_bytes);
-            let semantic_hash = canonical_hash.unwrap_or(wasm_hash);
-
-            // Fast path: O(1) Super-Module lookup/install (zero single-block compile or
-            // per-block instantiation; hot internal edges run via direct Wasm `return_call`).
-            if let Some((pack, member_key)) = self
-                .try_install_from_super_builder_async(
-                    &mut store,
-                    engine,
-                    memory,
-                    guest_va,
-                    table,
-                    task_jit,
-                    slot,
-                    &wasm_hash,
-                    canonical_hash.as_ref(),
-                )
-                .await
-            {
-                let shared_entry = CrossVcpuCompiledSlot {
-                    wasm_hash: member_key,
-                    semantic_hash,
-                    target: CrossVcpuTarget::Super(Arc::clone(&pack), member_key),
-                    tier: JitTier::Tier1,
-                    native_bytes: 0,
-                    compiled_by_vcpu: self.core.vcpu_id,
-                    code_epoch: pc_key.map_or(0, |k| k.code_epoch),
-                };
-                if let Some(key) = pc_key {
-                    self.core.cross_vcpu_index.insert_pc(key, shared_entry);
-                } else {
-                    self.core
-                        .cross_vcpu_index
-                        .insert_hash(semantic_hash, shared_entry);
-                }
-                reserved_input_bytes = 0;
-                reserved_slot = false;
-                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                let super_semantic_dedup = member_key != wasm_hash;
-                self.core
-                    .dual_speed_metrics
-                    .tier3_cwasm_hits
-                    .fetch_add(1, Ordering::Relaxed);
-                GLOBAL_DUAL_SPEED_TELEMETRY
-                    .tier3_cwasm_hits
-                    .fetch_add(1, Ordering::Relaxed);
-                if super_semantic_dedup {
-                    GLOBAL_DUAL_SPEED_TELEMETRY
-                        .semantic_dedup_hits
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                self.record_installed_slot(
-                    task_jit,
-                    slot,
-                    member_key,
-                    semantic_hash,
-                    JitTier::Tier1,
-                    JitSlotTarget::Super(pack, member_key),
-                    wasm_bytes.len(),
-                    0,
-                    ms,
-                    CompileSource::DiskHit {
-                        semantic_dedup: super_semantic_dedup,
-                    },
-                );
-                return Ok(());
-            }
 
             let compile_t0 = Instant::now();
             let ResolvedJitModule {
@@ -4021,12 +3281,6 @@ impl SharedJitState {
                         .dual_speed_metrics
                         .single_speed_total_compile_us
                         .fetch_add(compile_us, Ordering::Relaxed);
-                    // Feed single-speed optimized blocks into SuperJitBuilder so persistent
-                    // `.super.cwasm` packs still coalesce even when `DUAL_SPEED_JIT=0`.
-                    if let Some(builder) = super_jit_builder_for(engine, guest_va.is_some()) {
-                        let norm_bytes = tier1_wasm.as_deref().unwrap_or(wasm_bytes);
-                        builder.record_fragment_or_block(wasm_hash, norm_bytes);
-                    }
                 }
                 CompileSource::DiskHit { .. } => {
                     self.core
@@ -4075,8 +3329,6 @@ impl SharedJitState {
             )
             .await?;
 
-            // SMC safety: clear any previous super-module witness bound to `slot`.
-            self.clear_super_slot(&mut store, task_jit, slot);
             if !task_jit.saved_originals.contains_key(&slot)
                 && let Some(orig) = table.get(&mut store, idx)
             {
@@ -4174,7 +3426,6 @@ impl SharedJitState {
             budget.live_slots += 1;
         }
         let func = wrap_wave18_slot_func(&mut store, &binding);
-        self.clear_super_slot(&mut store, task_jit, slot);
         if !task_jit.saved_originals.contains_key(&slot)
             && let Some(orig) = table.get(&mut store, idx)
         {
@@ -4265,8 +3516,7 @@ impl SharedJitState {
         cleared_slots
     }
 
-    /// Free `slot`, clearing any Super-Module SMC witness global, restoring the saved fallback
-    /// table entry, and broadcasting the generation bump.
+    /// Free `slot`, restoring the saved fallback table entry and broadcasting the generation bump.
     pub(crate) fn free<T: 'static>(
         &self,
         mut store: impl AsContextMut<Data = T>,
@@ -4276,7 +3526,6 @@ impl SharedJitState {
         if !self.core.enabled {
             return;
         }
-        self.clear_super_slot(&mut store, task_jit, slot);
         if let Some(table) = task_jit.table
             && let Some(orig) = task_jit.saved_originals.remove(&slot)
         {
@@ -4293,7 +3542,6 @@ impl SharedJitState {
                 let (prev_ep, next_ep) = self.core.tracker.clear_slot(slot);
                 let input_bytes = std::mem::take(&mut entry.input_bytes);
                 let native_bytes = std::mem::take(&mut entry.charged_native_bytes);
-                let prev_wh = entry.wasm_hash;
                 let prev_sh = entry.semantic_hash;
                 entry.target = None;
                 entry.epoch = next_ep;
@@ -4301,18 +3549,15 @@ impl SharedJitState {
                 inner.stats.freed += 1;
                 inner.stats.live = inner.live_slots as u64;
                 task_jit.cursor.record_local_clear(slot, prev_ep, next_ep);
-                Some((input_bytes, native_bytes, prev_wh, prev_sh))
+                Some((input_bytes, native_bytes, prev_sh))
             } else {
                 None
             }
         };
-        if let Some((input_bytes, native_bytes, prev_wh, prev_sh)) = freed {
+        if let Some((input_bytes, native_bytes, prev_sh)) = freed {
             lock_or_recover(&self.core.budget).release_slot(input_bytes, native_bytes);
             if let Some(dispatcher) = tier1_dispatcher_if_init() {
                 dispatcher.cancel_slot(&self.core, slot, prev_sh);
-            }
-            if prev_wh != [0u8; 32] {
-                discard_unbuilt_block_in_active_builders(&prev_wh);
             }
         }
     }

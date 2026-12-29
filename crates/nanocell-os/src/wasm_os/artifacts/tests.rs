@@ -751,7 +751,7 @@ fn inproc_memory_trim_fallback_and_ultra_low_mem_deserialize_into_shared_engine(
     assert_eq!(run_test_adder(&shared, &m_ultra, 10, 32), 42);
 
     // Direct smoke call of platform memory-trim hook.
-    trim_process_memory_after_aot();
+    reclaim_host_allocator_arenas();
 }
 
 #[test]
