@@ -117,14 +117,17 @@ fn no_warm_enabled() -> bool {
     parse_env_bool(std::env::var("NANOCELL_OS_NO_WARM").ok().as_deref(), true)
 }
 
-/// Opt-out / tuning env var for Dual-Speed Cranelift Dynamic JIT Compilation (`0|1`, default ON).
+/// Opt-in / tuning env var for Dual-Speed Cranelift Dynamic JIT Compilation (`0|1`, default OFF).
 ///
-/// When enabled (`1`, default), cold first-compile uses fast Tier-0 baseline (`OptLevel::None` +
-/// `SinglePass` regalloc + `Inlining::No` + `branch_hinting(false)` + no alias analysis/LICM) for
-/// minimal cold compile stalls, while hot blocks/regions upgrade asynchronously on the background
-/// Tier-2 optimizing pool (`OptLevel::Speed` + `Backtracking` regalloc) and persist to Tier-3
-/// file-backed `.cwasm` / `.super.cwasm` disk caches. When disabled (`0`), compiles synchronously
-/// on first encounter using the optimizing Tier-2 engine (single-speed mode).
+/// By default (`0`, single-round optimized mode), each hot block emitted by `kwemu` is compiled
+/// **once** directly with the optimizing Tier-2 Cranelift engine (`OptLevel::Speed` +
+/// `Backtracking` regalloc) and persisted directly to the file-backed `.cwasm` cache in a single
+/// `Module::deserialize_open_file` pass—eliminating duplicate Tier-0 → Tier-2 recompilations,
+/// background Cranelift CPU burn, and bimodal Tier-0 latency spikes.
+///
+/// When explicitly opted in (`1`), cold first-compile uses fast Tier-0 baseline (`OptLevel::None` +
+/// `SinglePass` regalloc + `Inlining::No` + `branch_hinting(false)` + no alias analysis/LICM),
+/// while hot blocks/regions upgrade asynchronously on the background Tier-2 optimizing pool.
 pub const ENV_DUAL_SPEED_JIT: &str = "NANOCELL_OS_DUAL_SPEED_JIT";
 /// Optional minimum Wasm byte size for immediate Tier-2 hot promotion on first compile
 /// (`NANOCELL_OS_TIER2_MIN_BYTES`, default `512`). Smaller single-block modules stay at fast
@@ -133,7 +136,7 @@ pub const ENV_TIER2_MIN_BYTES: &str = "NANOCELL_OS_TIER2_MIN_BYTES";
 pub(crate) const DEFAULT_TIER2_IMMEDIATE_MIN_BYTES: usize = 512;
 
 fn parse_dual_speed_jit_flag(val: Option<&str>) -> bool {
-    parse_env_bool(val, true)
+    parse_env_bool(val, false)
 }
 
 fn dual_speed_jit_enabled() -> bool {
@@ -1068,15 +1071,18 @@ fn precompile_tier2_hot(engine: &Engine, wasm_bytes: &[u8]) -> Result<Vec<u8>> {
     engine.precompile_module(wasm_bytes)
 }
 
+enum FirstTierCompile {
+    Loaded { module: Module, tier: JitTier },
+    PrecompiledTier2 { precompiled: Vec<u8> },
+}
+
 /// Fast-first vs single-speed compilation entrypoint respecting `NANOCELL_OS_DUAL_SPEED_JIT`.
 ///
-/// For single-speed (`JitTier::Tier1`) compiles, returns the already-precompiled `.cwasm`
-/// payload alongside the [`Module`] so callers can persist it directly to disk without
-/// running Cranelift twice.
-fn compile_first_tier(
-    engine: &Engine,
-    wasm_bytes: &[u8],
-) -> Result<(Module, Option<Vec<u8>>, JitTier, u64)> {
+/// For single-speed (`JitTier::Tier1`) compiles, returns the raw precompiled `.cwasm` bytes
+/// WITHOUT eagerly calling `Module::deserialize` so [`resolve_or_compile_jit_module`] can
+/// persist and map the file-backed `.cwasm` in **one** `Module::deserialize_open_file` pass
+/// (eliminating double `mmap` + `mprotect(PROT_EXEC)` + icache flush on every cold compile).
+fn compile_first_tier(engine: &Engine, wasm_bytes: &[u8]) -> Result<(FirstTierCompile, u64)> {
     let started = Instant::now();
     if current_dual_speed_mode() {
         let (module, tier) = compile_tier0(engine, wasm_bytes)?;
@@ -1096,14 +1102,13 @@ fn compile_first_tier(
                 .single_speed_total_compile_us
                 .fetch_add(us, Ordering::Relaxed);
         }
-        return Ok((module, None, tier, us));
+        return Ok((FirstTierCompile::Loaded { module, tier }, us));
     }
 
-    // Single-speed mode (`NANOCELL_OS_DUAL_SPEED_JIT=0`): compile directly with full Tier-2
-    // optimizations once and reuse the precompiled bytes for disk cache persistence.
+    // Single-speed mode (`NANOCELL_OS_DUAL_SPEED_JIT=0`, default): compile directly with full
+    // Tier-2 optimizations once and hand the `.cwasm` payload to the caller for single-pass
+    // file-backed or in-memory deserialization.
     let precompiled = precompile_tier2_hot(engine, wasm_bytes)?;
-    // SAFETY: `precompiled` was just produced in-process by `precompile_tier2_hot`.
-    let module = unsafe { Module::deserialize(engine, &precompiled)? };
     let us = started.elapsed().as_micros() as u64;
     GLOBAL_DUAL_SPEED_TELEMETRY
         .single_speed_compiles
@@ -1111,7 +1116,7 @@ fn compile_first_tier(
     GLOBAL_DUAL_SPEED_TELEMETRY
         .single_speed_total_compile_us
         .fetch_add(us, Ordering::Relaxed);
-    Ok((module, Some(precompiled), JitTier::Tier1, us))
+    Ok((FirstTierCompile::PrecompiledTier2 { precompiled }, us))
 }
 
 
@@ -1372,6 +1377,60 @@ impl Tier1Dispatcher {
 
         self.tier1_queue_depth.fetch_add(1, Ordering::Relaxed);
         self.state.1.notify_one();
+    }
+
+    /// Cancel a pending queued background Tier-2 compile for `(core, slot, semantic_hash)`
+    /// when `kwemu` frees or overwrites the slot (e.g. region-growth intermediate `.wasm`).
+    ///
+    /// Removes `(core, slot)` from `in_flight` waiters; if no waiters remain and the job has
+    /// not yet been dequeued by a worker, drops the job from the queue so Cranelift never
+    /// wastes CPU compiling superseded intermediate code.
+    fn cancel_slot(&self, core: &Arc<SharedJitCore>, slot: u32, semantic_hash: [u8; 32]) -> bool {
+        let mut st = lock_or_recover(&self.state.0);
+        if st.in_flight.is_empty() {
+            return false;
+        }
+        let matching_keys: Vec<(u64, [u8; 32])> = st
+            .in_flight
+            .keys()
+            .filter(|(_, h)| *h == semantic_hash)
+            .copied()
+            .collect();
+        let mut cancelled_job = false;
+        for key in matching_keys {
+            let remove_entry = if let Some(waiters) = st.in_flight.get_mut(&key) {
+                waiters.retain(|(w, s)| !(*s == slot && w.upgrade().is_some_and(|c| Arc::ptr_eq(&c, core))));
+                waiters.is_empty()
+            } else {
+                false
+            };
+            if remove_entry {
+                // Only drop from `in_flight` if still queued (if already dequeued, the worker
+                // will remove the key on completion).
+                let mut dropped_from_queue = false;
+                if let Some(pos) = st
+                    .hot_queue
+                    .iter()
+                    .position(|j| j.engine_id == key.0 && j.semantic_hash == key.1)
+                {
+                    st.hot_queue.remove(pos);
+                    dropped_from_queue = true;
+                } else if let Some(pos) = st
+                    .normal_queue
+                    .iter()
+                    .position(|j| j.engine_id == key.0 && j.semantic_hash == key.1)
+                {
+                    st.normal_queue.remove(pos);
+                    dropped_from_queue = true;
+                }
+                if dropped_from_queue {
+                    st.in_flight.remove(&key);
+                    self.tier1_queue_depth.fetch_sub(1, Ordering::Relaxed);
+                    cancelled_job = true;
+                }
+            }
+        }
+        cancelled_job
     }
 
     fn queue_depth(&self) -> u64 {
@@ -1718,41 +1777,59 @@ fn resolve_or_compile_jit_module(
         }
     };
 
-    // 3. Fast Tier-0 baseline compile (`NANOCELL_OS_DUAL_SPEED_JIT=1`) or direct Tier-2
-    //    optimizing compile (`NANOCELL_OS_DUAL_SPEED_JIT=0` / custom engine fallback).
+    // 3. Direct single-round Tier-2 optimizing compile (`NANOCELL_OS_DUAL_SPEED_JIT=0`, default)
+    //    or fast Tier-0 baseline compile (`NANOCELL_OS_DUAL_SPEED_JIT=1`).
     //    Original `wasm_bytes` (with branch hints intact!) is preserved for compilation.
-    let (module, precompiled_tier2, tier, _compile_us) =
-        match compile_first_tier(engine, &normalized) {
-            Ok(res) => res,
-            Err(err) => {
-                lock_or_recover(global_jit_cache()).record_failure(wasm_hash);
-                return Err(err);
+    let (first_tier, _compile_us) = match compile_first_tier(engine, &normalized) {
+        Ok(res) => res,
+        Err(err) => {
+            lock_or_recover(global_jit_cache()).record_failure(wasm_hash);
+            return Err(err);
+        }
+    };
+    let (module, tier, file_backed) = match first_tier {
+        FirstTierCompile::PrecompiledTier2 { precompiled } => {
+            // Single-pass load: prefer file-backed `.cwasm` directly without a throwaway
+            // anonymous `Module::deserialize` beforehand.
+            if let Some(fb) =
+                persist_and_load_file_backed_cwasm(engine, &semantic_hash, &precompiled)
+            {
+                (fb, JitTier::Tier1, true)
+            } else {
+                // SAFETY: `precompiled` was just produced in-process by `precompile_tier2_hot`.
+                match unsafe { Module::deserialize(engine, &precompiled) } {
+                    Ok(m) => (m, JitTier::Tier1, false),
+                    Err(err) => {
+                        lock_or_recover(global_jit_cache()).record_failure(wasm_hash);
+                        return Err(err);
+                    }
+                }
             }
-        };
+        }
+        FirstTierCompile::Loaded {
+            module,
+            tier: JitTier::Tier1,
+        } => {
+            if let Ok(precompiled) = precompile_tier2_hot(engine, &normalized)
+                && let Some(fb) =
+                    persist_and_load_file_backed_cwasm(engine, &semantic_hash, &precompiled)
+            {
+                (fb, JitTier::Tier1, true)
+            } else {
+                (module, JitTier::Tier1, false)
+            }
+        }
+        FirstTierCompile::Loaded {
+            module,
+            tier: JitTier::Tier0,
+        } => (module, JitTier::Tier0, false),
+    };
     let import_layout = match inspect_jit_import_layout(&module) {
         Ok(layout) => layout,
         Err(err) => {
             lock_or_recover(global_jit_cache()).record_failure(wasm_hash);
             return Err(err);
         }
-    };
-    let (module, file_backed) = if tier == JitTier::Tier1 {
-        let precompiled_buf = match precompiled_tier2 {
-            Some(buf) => Some(buf),
-            None => precompile_tier2_hot(engine, &normalized).ok(),
-        };
-        if let Some(ref precompiled) = precompiled_buf
-            && let Some(fb) =
-                persist_and_load_file_backed_cwasm(engine, &semantic_hash, precompiled)
-        {
-            // Persist single-speed / fallback Tier-1/2 compilations directly as file-backed `.cwasm`
-            // and prefer the zero-copy file-backed `Module::deserialize_open_file` mapping.
-            (fb, true)
-        } else {
-            (module, false)
-        }
-    } else {
-        (module, false)
     };
     let bytes = accounted_module_native_bytes(&module, file_backed);
     {
@@ -2528,14 +2605,17 @@ impl SharedJitState {
             let mut inner = lock_or_recover(&self.core.inner);
             let (prev_ep, next_ep) = self.core.tracker.publish_slot(slot);
             let prev_live = inner.slots.get(&slot).and_then(|prev| {
-                prev.target
-                    .is_some()
-                    .then_some((prev.input_bytes, prev.charged_native_bytes))
+                prev.target.is_some().then_some((
+                    prev.input_bytes,
+                    prev.charged_native_bytes,
+                    prev.wasm_hash,
+                    prev.semantic_hash,
+                ))
             });
             let replaced = match prev_live {
-                Some((in_bytes, nat_bytes)) => {
+                Some((in_bytes, nat_bytes, prev_wh, prev_sh)) => {
                     inner.stats.freed += 1;
-                    Some((in_bytes, nat_bytes))
+                    Some((in_bytes, nat_bytes, prev_wh, prev_sh))
                 }
                 None => {
                     inner.live_slots += 1;
@@ -2594,8 +2674,16 @@ impl SharedJitState {
             }
             (prev_ep, next_ep, replaced)
         };
-        if let Some((prev_in, prev_nat)) = replaced {
+        if let Some((prev_in, prev_nat, prev_wh, prev_sh)) = replaced {
             lock_or_recover(&self.core.budget).release_slot(prev_in, prev_nat);
+            if prev_sh != semantic_hash {
+                if let Some(dispatcher) = tier1_dispatcher_if_init() {
+                    dispatcher.cancel_slot(&self.core, slot, prev_sh);
+                }
+                if prev_wh != [0u8; 32] {
+                    discard_unbuilt_block_in_active_builders(&prev_wh);
+                }
+            }
         }
         task_jit
             .cursor
@@ -4041,19 +4129,27 @@ impl SharedJitState {
                 let (prev_ep, next_ep) = self.core.tracker.clear_slot(slot);
                 let input_bytes = std::mem::take(&mut entry.input_bytes);
                 let native_bytes = std::mem::take(&mut entry.charged_native_bytes);
+                let prev_wh = entry.wasm_hash;
+                let prev_sh = entry.semantic_hash;
                 entry.target = None;
                 entry.epoch = next_ep;
                 inner.live_slots = inner.live_slots.saturating_sub(1);
                 inner.stats.freed += 1;
                 inner.stats.live = inner.live_slots as u64;
                 task_jit.cursor.record_local_clear(slot, prev_ep, next_ep);
-                Some((input_bytes, native_bytes))
+                Some((input_bytes, native_bytes, prev_wh, prev_sh))
             } else {
                 None
             }
         };
-        if let Some((input_bytes, native_bytes)) = freed {
+        if let Some((input_bytes, native_bytes, prev_wh, prev_sh)) = freed {
             lock_or_recover(&self.core.budget).release_slot(input_bytes, native_bytes);
+            if let Some(dispatcher) = tier1_dispatcher_if_init() {
+                dispatcher.cancel_slot(&self.core, slot, prev_sh);
+            }
+            if prev_wh != [0u8; 32] {
+                discard_unbuilt_block_in_active_builders(&prev_wh);
+            }
         }
     }
 }

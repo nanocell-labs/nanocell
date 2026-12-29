@@ -60,19 +60,63 @@ pub(super) fn disk_jit_cache_manager() -> &'static Mutex<DiskJitCacheManager> {
     MGR.get_or_init(|| Mutex::new(DiskJitCacheManager::default()))
 }
 
+pub(super) fn parse_super_jit_flag(val: Option<&str>) -> bool {
+    // Default OFF: per-block Tier-3 file-backed `.cwasm` caching already provides 0-compile warm
+    // restarts without multi-round background Super-Module recompilation CPU/RSS overhead.
+    // Opt-in via `NANOCELL_SUPER_JIT=1` (e.g. for cross-fragment function stitching or AOT seeding).
+    parse_env_bool(val, false)
+}
+
+#[cfg(test)]
+static TEST_SUPER_JIT_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// RAII test guard enabling `super_jit_enabled()` across both the test thread and background
+/// Tier-1 worker threads (callers hold `GLOBAL_DISK_CACHE_TEST_LOCK`).
+#[cfg(test)]
+pub(super) struct TestSuperJitGuard(u8);
+
+#[cfg(test)]
+impl TestSuperJitGuard {
+    pub(super) fn enable() -> Self {
+        let prev = TEST_SUPER_JIT_OVERRIDE.swap(2, Ordering::SeqCst);
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestSuperJitGuard {
+    fn drop(&mut self) {
+        TEST_SUPER_JIT_OVERRIDE.store(self.0, Ordering::SeqCst);
+    }
+}
+
 pub(super) fn super_jit_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_SUPER_JIT_OVERRIDE.load(Ordering::SeqCst) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("NANOCELL_SUPER_JIT")
-            .map(|v| {
-                let t = v.trim();
-                !(t.eq_ignore_ascii_case("0")
-                    || t.eq_ignore_ascii_case("off")
-                    || t.eq_ignore_ascii_case("false")
-                    || t.eq_ignore_ascii_case("none"))
-            })
-            .unwrap_or(true)
+        parse_super_jit_flag(std::env::var("NANOCELL_SUPER_JIT").ok().as_deref())
     })
+}
+
+/// Remove a superseded/freed `kwemu` region-growth intermediate block from any already-active
+/// [`SuperJitBuilder`] without spawning a new builder.
+pub(super) fn discard_unbuilt_block_in_active_builders(wasm_hash: &[u8; 32]) {
+    let builders: Vec<Arc<SuperJitBuilder>> = {
+        let mgr = lock_or_recover(disk_jit_cache_manager());
+        if mgr.super_builders.is_empty() {
+            return;
+        }
+        mgr.super_builders.values().cloned().collect()
+    };
+    for builder in builders {
+        builder.discard_unbuilt_block(wasm_hash);
+    }
 }
 
 pub(super) fn super_jit_caps(has_hw_mmu: bool) -> u32 {

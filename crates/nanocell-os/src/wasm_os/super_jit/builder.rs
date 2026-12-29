@@ -422,16 +422,20 @@ impl SuperJitBuilder {
         let max_cache_bytes = config.max_cache_bytes.max(1);
         let memory_coordinator = config.memory_coordinator.clone();
 
-        // Warm startup discovery: zero-copy `Module::deserialize_file` of the best cached pack.
-        let warm_pack = SuperJitPack::load_best_matching(
+        // Warm startup discovery: zero-copy `Module::deserialize_file` of retained immutable
+        // chunk packs (up to `max_packs_on_disk`), inserting smaller chunks first so the largest
+        // pack becomes `latest_pack`.
+        let warm_packs: Vec<Arc<SuperJitPack>> = SuperJitPack::load_all_matching(
             &config.cache_dir,
             &engine,
             config.caps,
             config.verify_sha256_on_load,
+            config.max_packs_on_disk.max(1),
         )
-        .ok()
-        .flatten()
-        .map(Arc::new);
+        .unwrap_or_default()
+        .into_iter()
+        .map(Arc::new)
+        .collect();
 
         let mut initial_stats = SuperJitBuilderStats {
             cache_budget_bytes: max_cache_bytes,
@@ -459,13 +463,16 @@ impl SuperJitBuilder {
             stats: SuperJitBuilderStats::default(),
         };
 
-        let initial_gen = if let Some(pack) = warm_pack {
+        let initial_gen = if !warm_packs.is_empty() {
             initial_stats.warm_pack_loaded = true;
-            initial_stats.file_backed_loads = 1;
-            initial_stats.last_pack_members = pack.member_count();
-            initial_stats.last_pack_cwasm_bytes = pack.manifest.cwasm_bytes;
+            initial_stats.file_backed_loads = warm_packs.len() as u64;
+            initial_stats.last_pack_members = warm_packs[0].member_count();
+            initial_stats.last_pack_cwasm_bytes = warm_packs[0].manifest.cwasm_bytes;
             state.stats = initial_stats;
-            state.insert_pack(pack);
+            // Insert oldest/smaller packs first so `warm_packs[0]` (largest) is `latest_pack`.
+            for pack in warm_packs.into_iter().rev() {
+                state.insert_pack(pack);
+            }
             if state.latest_pack.is_some() {
                 // Start rebuild cooldown when a warm pack is already serving this workload so
                 // short warm commands do not immediately launch a mid-command monolithic rebuild.
@@ -694,6 +701,37 @@ impl SuperJitBuilder {
                 self.shared.1.notify_all();
             }
         }
+        true
+    }
+
+    /// Discard an unbuilt block (e.g. a superseded `kwemu` region-growth intermediate freed
+    /// before coalescing) so it is never linked or compiled into a `.super.cwasm` pack.
+    ///
+    /// Leaves seeded AOT modules and already-published packs untouched. Returns `true` if a
+    /// pending unbuilt block was removed.
+    pub fn discard_unbuilt_block(&self, wasm_hash: &[u8; 32]) -> bool {
+        let mut st = lock_or_recover(&self.shared.0);
+        if st.any_cached_pack_contains(wasm_hash, None) {
+            return false;
+        }
+        let Some(pos) = st
+            .accumulated
+            .iter()
+            .position(|entry| !entry.module.is_aot_seed && entry.module.sha256 == *wasm_hash)
+        else {
+            return false;
+        };
+        let removed = st.accumulated.remove(pos);
+        st.accumulated_bytes = st
+            .accumulated_bytes
+            .saturating_sub(removed.module.wasm_bytes.len());
+        st.seen_hashes.remove(wasm_hash);
+        st.pending_new_blocks = st
+            .pending_new_blocks
+            .saturating_sub(1)
+            .min(st.accumulated.len());
+        st.stats.pending_blocks = st.pending_new_blocks;
+        st.sync_cached_bytes_stat();
         true
     }
 
@@ -948,6 +986,7 @@ pub(super) fn run_super_jit_worker(
         };
 
         // 3. Link + reassemble fragments + precompile + atomically save + zero-copy deserialize OUTSIDE the lock!
+        let built_hashes: HashSet<[u8; 32]> = snapshot.iter().map(|m| m.sha256).collect();
         let build_res = SuperJitPack::build_and_save(
             &config.cache_dir,
             &engine,
@@ -966,17 +1005,65 @@ pub(super) fn run_super_jit_worker(
                     st.stats.file_backed_loads += 1;
                     st.stats.total_link_ms += pack.manifest.stats.link_ms;
                     st.stats.total_precompile_ms += precompile_ms;
-                    st.stats.last_pack_members = pack.member_count();
+                    st.stats.last_pack_members = pack.manifest.hashes.len();
                     st.stats.last_pack_cwasm_bytes = pack.manifest.cwasm_bytes;
-                    st.stats.fn_groups_detected = pack.manifest.stats.fn_groups_detected;
-                    st.stats.fragments_reassembled = pack.manifest.stats.fragments_reassembled;
-                    st.stats.functions_stitched = pack.manifest.stats.functions_stitched;
-                    st.stats.hot_cold_outlined_fns = pack.manifest.stats.hot_cold_outlined_fns;
-                    st.stats.intra_fn_hops_eliminated = pack.manifest.stats.intra_fn_hops_eliminated;
-                    st.stats.aot_seeded_modules = pack.manifest.stats.aot_seeded_modules as u64;
+                    st.stats.fn_groups_detected = st
+                        .stats
+                        .fn_groups_detected
+                        .max(pack.manifest.stats.fn_groups_detected);
+                    st.stats.fragments_reassembled = st
+                        .stats
+                        .fragments_reassembled
+                        .max(pack.manifest.stats.fragments_reassembled);
+                    st.stats.functions_stitched = st
+                        .stats
+                        .functions_stitched
+                        .max(pack.manifest.stats.functions_stitched);
+                    st.stats.hot_cold_outlined_fns = st
+                        .stats
+                        .hot_cold_outlined_fns
+                        .max(pack.manifest.stats.hot_cold_outlined_fns);
+                    st.stats.intra_fn_hops_eliminated = st
+                        .stats
+                        .intra_fn_hops_eliminated
+                        .max(pack.manifest.stats.intra_fn_hops_eliminated);
+                    st.stats.aot_seeded_modules = st
+                        .stats
+                        .aot_seeded_modules
+                        .max(pack.manifest.stats.aot_seeded_modules as u64);
                     st.fn_registry.mark_epoch_published();
                     let arc_pack = Arc::new(pack);
                     st.insert_pack(Arc::clone(&arc_pack));
+
+                    // Immutable chunked packs: evict already-published blocks (including built AOT
+                    // seeds) from `accumulated` so future epochs only compile NEW blocks (`O(N)`
+                    // instead of `O(N^2)` full-history recompilation). Keep `seen_hashes` +
+                    // `pack_lru` so duplicates are still deduped and `find_pack_for_hash` resolves
+                    // every chunk. Retain only incomplete `fn_group` fragments so arriving sibling
+                    // fragments can still trigger whole-function re-stitching.
+                    let retain_incomplete_fn: HashSet<[u8; 32]> = st
+                        .fn_registry
+                        .groups
+                        .values()
+                        .filter(|g| !g.complete)
+                        .flat_map(|g| g.fragment_hashes.iter().copied())
+                        .collect();
+                    st.accumulated.retain(|entry| {
+                        !built_hashes.contains(&entry.module.sha256)
+                            || retain_incomplete_fn.contains(&entry.module.sha256)
+                    });
+                    st.aot_seeded_count = st
+                        .accumulated
+                        .iter()
+                        .filter(|entry| entry.module.is_aot_seed)
+                        .count();
+                    st.accumulated_bytes = st
+                        .accumulated
+                        .iter()
+                        .map(|entry| entry.module.wasm_bytes.len())
+                        .sum();
+                    st.sync_cached_bytes_stat();
+
                     generation.fetch_add(1, Ordering::Release);
                     st.latest_pack.clone()
                 }

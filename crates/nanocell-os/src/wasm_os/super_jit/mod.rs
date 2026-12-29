@@ -1126,19 +1126,23 @@ impl SuperJitPack {
     }
 
     /// Scan `cache_dir` for all persisted packs matching `(engine_compat_tag, caps)` and load
-    /// the largest (tie-broken by newest `created_unix_ms`) valid pack via zero-copy
-    /// `Module::deserialize_file`.
-    pub fn load_best_matching(
+    /// up to `max_packs` valid packs (ordered largest-first, tie-broken by newest timestamp)
+    /// via zero-copy `Module::deserialize_file`.
+    pub fn load_all_matching(
         cache_dir: &Path,
         engine: &Engine,
         caps: u32,
         verify_sha256: bool,
-    ) -> Result<Option<Self>> {
+        max_packs: usize,
+    ) -> Result<Vec<Self>> {
+        if max_packs == 0 {
+            return Ok(Vec::new());
+        }
         let compat_tag = super_engine_compat_tag(engine);
         let prefix = format!("{SUPER_FILE_PREFIX}{compat_tag}-{caps:x}-");
         let entries = match fs::read_dir(cache_dir) {
             Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
 
@@ -1177,10 +1181,14 @@ impl SuperJitPack {
             ));
         }
 
-        // Prefer pack covering the most blocks, then most recently built.
+        // Prefer packs covering the most blocks, then most recently built.
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
+        let mut loaded = Vec::new();
         for (_, _, manifest_path, cwasm_path) in candidates {
+            if loaded.len() >= max_packs {
+                break;
+            }
             if let Ok(Some(pack)) = Self::load_pair(
                 &manifest_path,
                 &cwasm_path,
@@ -1189,10 +1197,24 @@ impl SuperJitPack {
                 caps,
                 verify_sha256,
             ) {
-                return Ok(Some(pack));
+                loaded.push(pack);
             }
         }
-        Ok(None)
+        Ok(loaded)
+    }
+
+    /// Scan `cache_dir` for all persisted packs matching `(engine_compat_tag, caps)` and load
+    /// the largest (tie-broken by newest `created_unix_ms`) valid pack via zero-copy
+    /// `Module::deserialize_file`.
+    pub fn load_best_matching(
+        cache_dir: &Path,
+        engine: &Engine,
+        caps: u32,
+        verify_sha256: bool,
+    ) -> Result<Option<Self>> {
+        Ok(Self::load_all_matching(cache_dir, engine, caps, verify_sha256, 1)?
+            .into_iter()
+            .next())
     }
 
     /// Prune excess `.super.{cwasm,json}` packs for `(compat_tag, caps)` beyond `keep_max`,

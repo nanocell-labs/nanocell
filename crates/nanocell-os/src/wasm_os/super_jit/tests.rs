@@ -2346,25 +2346,44 @@ fn test_super_jit_builder_rebuild_throttling_and_multi_pack_lookup() {
         "min_rebuild_interval cooldown must suppress immediate back-to-back rebuilds"
     );
 
-    // Explicit `flush_and_wait` must bypass cooldown immediately and publish all 26 blocks.
+    // Explicit `flush_and_wait` must bypass cooldown immediately and publish ONLY the 8 NEW
+    // blocks as an immutable incremental chunk (O(N) instead of O(N^2) recompiling the 18
+    // already-published blocks!), while `find_pack_for_hash` resolves ALL 26 blocks across chunks.
     let flushed = builder
         .flush_and_wait(Duration::from_secs(10))
         .expect("explicit flush_and_wait must bypass cooldown");
-    assert_eq!(flushed.member_count(), 26);
+    assert_eq!(flushed.member_count(), 8);
     assert_eq!(builder.stats().builds_started, 2);
+    for h in &all_hashes {
+        assert!(
+            builder
+                .find_pack_for_hash(h, None)
+                .is_some_and(|p| p.contains_hash(h)),
+            "find_pack_for_hash must resolve every block across immutable chunks"
+        );
+    }
     drop(builder);
 
-    // 2. Warm reload: proportional growth threshold (`26 / 4 = 6 > min_blocks=4`) + cooldown
-    //    suppresses unnecessary rebuilds when only a handful of new blocks arrive, AND
-    //    `find_pack_for_hash` still finds warm-pack blocks even after a supplemental pack builds!
+    // 2. Warm reload: `load_all_matching` restores BOTH persisted chunks (18 + 8 = 26 blocks),
+    //    largest chunk (18) becomes `latest_pack`, proportional growth threshold
+    //    (`18 / 4 = 4`) / cooldown suppresses tiny rebuilds, and `find_pack_for_hash` resolves
+    //    all 26 warm blocks PLUS any newly flushed supplemental chunk!
     let warm_builder = SuperJitBuilder::spawn(engine, cfg, None).unwrap();
     assert_eq!(warm_builder.generation(), 1);
     let warm_pack = warm_builder.latest_pack().expect("warm pack loaded");
-    assert_eq!(warm_pack.member_count(), 26);
+    assert_eq!(warm_pack.member_count(), 18);
+    for h in &all_hashes {
+        assert!(
+            warm_builder
+                .find_pack_for_hash(h, None)
+                .is_some_and(|p| p.contains_hash(h)),
+            "warm reload must restore all immutable chunks into pack_lru"
+        );
+    }
 
-    // Record 4 new blocks (< 26/4 = 6): must NOT trigger an automatic rebuild even after wait.
+    // Record 3 new blocks (< 18/4 = 4): must NOT trigger an automatic rebuild even after wait.
     let mut new_hashes = Vec::new();
-    for j in 0..4u64 {
+    for j in 0..3u64 {
         let b = make_block(200 + j);
         let h = sha256_raw(&b);
         new_hashes.push(h);
@@ -2377,12 +2396,12 @@ fn test_super_jit_builder_rebuild_throttling_and_multi_pack_lookup() {
         "proportional growth threshold must suppress tiny supplemental rebuilds over warm pack"
     );
 
-    // Explicit flush publishes the 4-block supplemental pack as `latest_pack`, while
+    // Explicit flush publishes the 3-block supplemental pack as `latest_pack`, while
     // `find_pack_for_hash` MUST still resolve BOTH new blocks AND all 26 warm-pack blocks!
     let supp = warm_builder
         .flush_and_wait(Duration::from_secs(10))
         .expect("explicit flush builds supplemental pack");
-    assert_eq!(supp.member_count(), 4);
+    assert_eq!(supp.member_count(), 3);
     assert!(
         warm_builder
             .find_pack_for_hash(&new_hashes[0], None)
@@ -2393,5 +2412,11 @@ fn test_super_jit_builder_rebuild_throttling_and_multi_pack_lookup() {
             .find_pack_for_hash(&all_hashes[0], None)
             .is_some_and(|p| p.contains_hash(&all_hashes[0])),
         "find_pack_for_hash must still discover warm-loaded pack members in pack_lru"
+    );
+    assert!(
+        warm_builder
+            .find_pack_for_hash(&all_hashes[25], None)
+            .is_some_and(|p| p.contains_hash(&all_hashes[25])),
+        "find_pack_for_hash must discover members from earlier warm-loaded chunks"
     );
 }
