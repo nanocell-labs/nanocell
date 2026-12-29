@@ -338,16 +338,21 @@ impl CodeSlab {
         }
 
         // Ensure current chunk has space; otherwise push a new 32 MiB slab chunk.
-        let need_new = {
-            let last = self.chunks.last().unwrap();
-            let slack = 65_536; // conservative page alignment slack
-            last.used + total_padded + slack > last.len
+        let need_new = match self.chunks.last() {
+            Some(last) => {
+                let slack = 65_536; // conservative page alignment slack
+                last.used + total_padded + slack > last.len
+            }
+            None => true,
         };
         if need_new {
             self.chunks.push(SlabChunk::new(SLAB_RESERVE_BYTES)?);
         }
 
-        let chunk = self.chunks.last_mut().unwrap();
+        let chunk = self
+            .chunks
+            .last_mut()
+            .ok_or_else(|| SidecarError::Alloc("missing slab chunk".into()))?;
         let base_ptr = chunk.alloc_and_write(total_padded, |base| {
             let mut fn_addrs = Vec::with_capacity(funcs.len());
             for (i, f) in funcs.iter().enumerate() {
@@ -1260,7 +1265,10 @@ impl<'a, 'b> FuncTranslator<'a, 'b> {
                         return Ok(());
                     }
                     // Matching `Else` for the active `If` frame whose `then` branch ended unreachable!
-                    let frame = self.frames.last_mut().unwrap();
+                    let frame = self
+                        .frames
+                        .last_mut()
+                        .ok_or_else(|| SidecarError::Codegen("else with empty frame stack".into()))?;
                     if frame.kind != FrameKind::If {
                         return Err(SidecarError::Codegen("else outside if".into()));
                     }
@@ -1291,7 +1299,9 @@ impl<'a, 'b> FuncTranslator<'a, 'b> {
             Operator::Nop => {}
             Operator::Unreachable => {
                 self.builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
-                self.frames.last_mut().unwrap().unreachable = true;
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                }
             }
             Operator::Drop => {
                 let _ = self.pop()?;
@@ -1405,7 +1415,9 @@ impl<'a, 'b> FuncTranslator<'a, 'b> {
                     .collect();
                 self.builder.ins().jump(target, &args);
                 self.mark_target_reachable(relative_depth);
-                self.frames.last_mut().unwrap().unreachable = true;
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                }
             }
             Operator::BrIf { relative_depth } => {
                 let cond = self.pop()?;
@@ -1450,13 +1462,17 @@ impl<'a, 'b> FuncTranslator<'a, 'b> {
                     .builder
                     .create_jump_table(JumpTableData::new(def_call, &jt_targets));
                 self.builder.ins().br_table(idx, jt);
-                self.frames.last_mut().unwrap().unreachable = true;
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                }
             }
             Operator::Return => {
                 let arity = self.frames[0].result_types.len();
                 let vals = self.pop_n(arity)?;
                 self.builder.ins().return_(&vals);
-                self.frames.last_mut().unwrap().unreachable = true;
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                }
             }
 
             // ---- Calls ----------------------------------------------------------------
@@ -1493,7 +1509,9 @@ impl<'a, 'b> FuncTranslator<'a, 'b> {
                 call_args.extend(wasm_args);
                 let fr = self.get_local_func_ref(function_index)?;
                 self.builder.ins().return_call(fr, &call_args);
-                self.frames.last_mut().unwrap().unreachable = true;
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                }
             }
             Operator::CallIndirect {
                 type_index,
@@ -1611,7 +1629,9 @@ impl<'a, 'b> FuncTranslator<'a, 'b> {
                 let chain_ret = self.builder.ins().bor_imm_u(jl_shl, KWEMU_CODE_CHAIN);
                 self.builder.ins().return_(&[chain_ret]);
 
-                self.frames.last_mut().unwrap().unreachable = true;
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                }
             }
 
             // ---- Locals ---------------------------------------------------------------
@@ -2803,8 +2823,8 @@ impl<'a, 'b> FuncTranslator<'a, 'b> {
             for p in params {
                 self.push(p);
             }
-        } else {
-            self.frames.last_mut().unwrap().unreachable = true;
+        } else if let Some(frame) = self.frames.last_mut() {
+            frame.unreachable = true;
         }
         Ok(())
     }
