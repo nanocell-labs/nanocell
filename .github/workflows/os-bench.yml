@@ -254,8 +254,24 @@ jobs:
           docker start -a "$container"
           mkdir /tmp/bench/rootfs
           docker export "$container" | sudo tar -xf - -C /tmp/bench/rootfs
-          sudo mkdir -p /tmp/bench/rootfs/usr/lib
+          sudo mkdir -p /tmp/bench/rootfs/usr/lib /tmp/bench/rootfs/usr/local/sbin
           printf 'debian\n' | sudo tee /tmp/bench/rootfs/usr/lib/kw-distro >/dev/null
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+            '/usr/lib/kw/rc' \
+            '/usr/bin/kwbox tty serve </dev/null &' \
+            'action=' \
+            'trap '\''action=poweroff'\'' USR1' \
+            'trap '\''action=reboot'\'' USR2' \
+            'while [ -z "$action" ]; do wait || true; done' \
+            'kill -TERM -1 2>/dev/null || true' \
+            'sleep 0.1' \
+            'kill -KILL -1 2>/dev/null || true' \
+            '/usr/lib/kw/shutdown 2>/dev/null || true' \
+            'exec /run/kw-lower/bin/busybox "$action" -f' \
+            | sudo tee /tmp/bench/rootfs/usr/local/sbin/kw-init >/dev/null
+          sudo chmod 0755 /tmp/bench/rootfs/usr/local/sbin/kw-init
           sudo mkfs.erofs -L kwroot "$EROFS" /tmp/bench/rootfs
           cp crates/nanocell-os/examples/os_app_bench.rs /tmp/bench/base-wt/crates/nanocell-os/examples/
           if (cd /tmp/bench/base-wt && cargo build --release -p nanocell-os --example os_app_bench); then

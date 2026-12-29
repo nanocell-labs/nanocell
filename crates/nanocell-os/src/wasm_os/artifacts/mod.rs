@@ -44,31 +44,33 @@ use crate::wasm_os::mem_pressure::{
 use crate::wasm_os::sync_util::{bytes_to_hex, fill_random_best_effort, lock_or_recover};
 
 /// Pinned `@nanocell/unkernel` release verified with Nanocell's pure-Rust host ABI.
-/// Built with `kwemu v0.3.2` (modular `opexec` dispatch, bit-exact `FPSR.IXC == 0` FMA
-/// fast path, JIT zero-init cleanup), plain `-O2` kernel lowering without PGO reordering,
-/// expanded inline fast syscalls, lazy coarse-host `HW_MMU`, embedded `headless-smp`
-/// `kwpatch` in `unkernel-headless.wasm`, and Wasm 3.0 stack-switching in
-/// `unkernel-headless-cont.wasm`.
-pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261228-487e74e";
+/// Built with `kwemu v0.4.0` (relocatable PIE zero-heap-offset Wasm, size-budgeted
+/// small-function V2 batching, runtime `CAP_UP` single-vCPU atomic/epoch elision,
+/// exact `FPSR.IXC == 0` FP fast paths, JIT data-structure/algorithm speedups,
+/// relocatable region closing, and `KV > 0` `optimizeFnBody`), plain `-O2` kernel
+/// lowering, expanded inline fast syscalls, lazy coarse-host `HW_MMU`, embedded
+/// `headless-smp` `kwpatch` in `unkernel-headless.wasm`, and Wasm 3.0 stack-switching
+/// in `unkernel-headless-cont.wasm`.
+pub const DEFAULT_UNKERNEL_VERSION: &str = "0.4.0-261229-b3da8be";
 
 /// Verified SHA-256 digest of `unkernel-headless.wasm` (default variant, UP + embedded SMP patch)
 /// for [`DEFAULT_UNKERNEL_VERSION`].
 pub const DEFAULT_HEADLESS_BUNDLE_SHA256: &str =
-    "bb42b45f1bb07b31ca1dcfa3213c0b9c207f8c60229ccad08e88de01aaed111d";
+    "87caeb348696957fe2f52ca1197b263c86ee260039c0b71e0fd3214b8f028f6a";
 
 /// Verified SHA-256 digest of `unkernel-headless-cont.wasm` (Wasm 3.0 stack-switching SMP variant)
 /// for [`DEFAULT_UNKERNEL_VERSION`].
 pub const DEFAULT_HEADLESS_CONT_BUNDLE_SHA256: &str =
-    "bf35cccbe217780b7d2a82d2fee9591e312bda85db183461ab43dfdd290cca6d";
+    "6c5969981ee75cbf8fc1c6157dd35f2f510990ae7a42d6d63607f4949644e6e1";
 
 /// Verified SHA-256 digest of `unkernel-micro.wasm` for [`DEFAULT_UNKERNEL_VERSION`].
 pub const DEFAULT_MICRO_BUNDLE_SHA256: &str =
-    "a3a26ad19e5e98283b7fc649780c7da56228b805896369d49cced6793f3e4daa";
+    "97cd3f39e3e4ff4c063c3cb882c1e5a170327c6ce00fe0e1554beccd5e875177";
 
 /// Verified SHA-256 digest of `unkernel.wasm` (full variant, UP + embedded SMP patch)
 /// for [`DEFAULT_UNKERNEL_VERSION`].
 pub const DEFAULT_FULL_BUNDLE_SHA256: &str =
-    "0ef434cbbb1e404c444685ccc3d5008cb5e2082cb9e2d893f0efcc1cf67db2dd";
+    "e530e504cae79785384bc912e8b4a4409e43e671a6d9e9b26737612eb785afed";
 
 /// Verified SHA-256 digest of the default kernel bundle (`unkernel-headless.wasm`) for [`DEFAULT_UNKERNEL_VERSION`].
 pub const DEFAULT_BUNDLE_SHA256: &str = DEFAULT_HEADLESS_BUNDLE_SHA256;

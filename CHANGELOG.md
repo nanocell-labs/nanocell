@@ -6,6 +6,23 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-30
+
+### Added
+
+- **Stock-Cranelift Sidecar JIT backend & flat `.scbin` disk cache (`NANOCELL_OS_SIDECAR_JIT=1`, Phase 1, `crates/nanocell-os`)**:
+  - Added an opt-in single-pass Wasm → CLIF Sidecar JIT (`wasm_os/jit/sidecar.rs`) built directly on the stock `cranelift-* 0.139.1` crates already in `Cargo.lock` with **zero modifications to `wasmtime`**, bypassing `wasmparser::Validator`, ELF `.cwasm` serialization, and Wasmtime `Instance::new` overhead.
+  - Compiles `kwemu` modules under native Cranelift `CallConv::Tail` (`(ctx, mem_base, ...params) -> i64`) with W^X executable slabs (`MAP_JIT` on macOS ARM64, page-carved `mprotect(RW→RX)` on Linux x86_64/ARM64), PC-relative intra-module `bl`/`b`, 1-cycle cross-module `fn_table[slot]` native tail dispatch, and a compact flat-binary `.scbin` persistent disk cache (~4.3–4.6× smaller on disk than `.cwasm`).
+- **Heavy Python 3 & SQLite E2E application benchmark suite in `os-bench` CI (`.github/workflows/os-bench.yml`, `crates/nanocell-os/examples/os_app_bench.rs`, `scripts/os-apps.json`, `scripts/os-bench-report.mjs`)**:
+  - Added `os_app_bench` provisioning an ARM64 Debian EROFS image (`-L kwroot`, `/usr/local/sbin/kw-init`) with `python3` and `sqlite3` to measure Python 3 module imports, 10k JSON + SHA-256, 100k regex, and 100k-row SQLite insert/index/join on native Linux, baseline, and PR head.
+
+### Changed
+
+- **Bump `@nanocell/unkernel` to `0.4.0-261229-b3da8be` (`kwemu v0.4.0`, `crates/nanocell-os`)**:
+  - Updated pinned `@nanocell/unkernel` artifacts (`unkernel-headless.wasm`, `unkernel-headless-cont.wasm`, `unkernel-micro.wasm`, `unkernel.wasm`) to `0.4.0-261229-b3da8be` built with `kwemu v0.4.0`: relocatable PIE zero-heap-offset Wasm, size-budgeted small-function V2 batching, runtime `CAP_UP` single-vCPU atomic/epoch elision, exact `FPSR.IXC == 0` scalar/SIMD FP fast paths (`dgemm` 6.4–6.7× faster), JIT data-structure/algorithm speedups (ring peephole decoder, 48 B `Block` + +256 KiB FIFO ring nursery, 128 B `decode.route` LUT, `O(1)` clobber-frontier IR opt, `PoolEntry` bitsets), relocatable region closing, and `KV > 0` `optimizeFnBody`.
+- **Wasmtime JIT tuning, memory reclamation & `kwemu.abi` v1 fast inliner (`crates/nanocell-os`)**:
+  - Enabled `parallel_compilation`, async `.cwasm` disk persistence, zero-epoch default with IRQ shutdown fallback, Tier-2 branch-hinting off, `CAP_UP` / `CAP_NO_GROW` / `CAP_NO_BRANCH_HINT` / `CAP_NO_WARM` / decoupled `CAP_RO_ZERO_SMC` JIT caps, CoW snapshot chunk release and arena trimming, removal of the deprecated `super_jit` coalescer, and a lightweight `kwemu.abi` v1 cross-module GPR-local fast inliner.
+
 ## [0.4.1] - 2026-12-28
 
 ### Changed
