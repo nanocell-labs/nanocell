@@ -62,8 +62,8 @@ jobs:
           echo "rounds=${ROUNDS}" >> "$GITHUB_OUTPUT"
           echo "Comparing base ${BASE_REF} (${BASE_SHA}) vs head (${HEAD_SHA}) with rounds=${ROUNDS}"
 
-      - name: Install build tools (lld, gcc)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq lld gcc
+      - name: Install build tools (lld, gcc, sqlite3)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lld gcc sqlite3
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -122,15 +122,16 @@ jobs:
           echo "base_sha256=${BASE_SHA256}" >> "$GITHUB_OUTPUT"
           echo "Bundles: base=${BASE_VER} head=${HEAD_VER}"
 
-      - name: Cache unkernel-headless.wasm bundles
+      - name: Cache unkernel-headless.wasm and debian.erofs bundles
         uses: actions/cache@v4
         with:
           path: /tmp/bench/bundles
-          key: os-bench-unkernel-${{ steps.bundles.outputs.base_ver }}-${{ steps.bundles.outputs.head_ver }}
+          key: os-bench-unkernel-debian-v1-${{ steps.bundles.outputs.base_ver }}-${{ steps.bundles.outputs.head_ver }}
           restore-keys: |
+            os-bench-unkernel-debian-v1-
             os-bench-unkernel-
 
-      - name: Download pinned unkernel-headless.wasm bundle(s)
+      - name: Download pinned unkernel-headless.wasm and debian.erofs bundle(s)
         shell: bash
         run: |
           set -euo pipefail
@@ -162,7 +163,26 @@ jobs:
             echo "ERROR: Failed to download verified unkernel-headless.wasm (${ver})" >&2
             return 1
           }
+          fetch_debian() {
+            local ver="$1"
+            local out="/tmp/bench/bundles/debian-${ver}.erofs"
+            if [ -s "$out" ]; then
+              echo "Cached debian.erofs present: $out"
+              return 0
+            fi
+            local url="https://github.com/nanocell-labs/unkernel/releases/download/v${ver}/debian.erofs"
+            echo "Downloading ${url}..."
+            if curl -fsSL --retry 3 --retry-delay 2 -o "${out}.tmp" "$url"; then
+              mv "${out}.tmp" "$out"
+              ls -lh "$out"
+              return 0
+            fi
+            rm -f "${out}.tmp"
+            echo "::warning::Failed to download debian.erofs (${ver}); Debian E2E workloads will be skipped."
+            return 0
+          }
           fetch_bundle "${{ steps.bundles.outputs.head_ver }}" "${{ steps.bundles.outputs.head_sha256 }}"
+          fetch_debian "${{ steps.bundles.outputs.head_ver }}"
           if [ "${{ steps.bundles.outputs.base_ver }}" != "${{ steps.bundles.outputs.head_ver }}" ]; then
             fetch_bundle "${{ steps.bundles.outputs.base_ver }}" "${{ steps.bundles.outputs.base_sha256 }}"
           fi
@@ -193,10 +213,14 @@ jobs:
           fi
           rm -rf /tmp/bench/cache-base
           mkdir -p /tmp/bench/cache-base
+          DEBIAN_ARGS=(--skip-debian)
+          if [ -s "/tmp/bench/bundles/debian-${{ steps.bundles.outputs.head_ver }}.erofs" ]; then
+            DEBIAN_ARGS=(--distro-path "/tmp/bench/bundles/debian-${{ steps.bundles.outputs.head_ver }}.erofs")
+          fi
           /tmp/bench/os_e2e_bench-base \
             --bundle "/tmp/bench/bundles/unkernel-headless-${{ steps.bundles.outputs.base_ver }}.wasm" \
             --cache-dir /tmp/bench/cache-base \
-            --skip-debian \
+            "${DEBIAN_ARGS[@]}" \
             --rounds "${{ steps.refs.outputs.rounds }}" \
             --json-out /tmp/bench/results/base.json \
             --json-only > /dev/null
@@ -208,10 +232,14 @@ jobs:
           set -euo pipefail
           rm -rf /tmp/bench/cache-head
           mkdir -p /tmp/bench/cache-head
+          DEBIAN_ARGS=(--skip-debian)
+          if [ -s "/tmp/bench/bundles/debian-${{ steps.bundles.outputs.head_ver }}.erofs" ]; then
+            DEBIAN_ARGS=(--distro-path "/tmp/bench/bundles/debian-${{ steps.bundles.outputs.head_ver }}.erofs")
+          fi
           /tmp/bench/os_e2e_bench-head \
             --bundle "/tmp/bench/bundles/unkernel-headless-${{ steps.bundles.outputs.head_ver }}.wasm" \
             --cache-dir /tmp/bench/cache-head \
-            --skip-debian \
+            "${DEBIAN_ARGS[@]}" \
             --rounds "${{ steps.refs.outputs.rounds }}" \
             --json-out /tmp/bench/results/head.json \
             --json-only > /dev/null

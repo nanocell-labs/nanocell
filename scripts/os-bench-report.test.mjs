@@ -93,3 +93,36 @@ test("computeDelta and computePctOfNative handle edge cases cleanly", () => {
   assert.equal(computePctOfNative(100, 400, true), 25);
   assert.equal(computePctOfNative(0, 10, false), null);
 });
+
+test("generateReport renders Heavy Debian E2E python3/sqlite3/git rows and handles sqlite3(py)", () => {
+  const base = {
+    sqlite_cow_disk: { debian_boot_ms: 1200.0 },
+    real_world_workloads: {
+      debian_dev_tools: [
+        { tool: "python3", status: "ok", wall_ms: 1000.0 },
+        { tool: "sqlite3(py)", status: "ok", wall_ms: 500.0 },
+        { tool: "git", status: "ok", wall_ms: 800.0 },
+      ],
+    },
+  };
+  const head = {
+    sqlite_cow_disk: { debian_boot_ms: 1000.0 },
+    real_world_workloads: {
+      debian_dev_tools: [
+        { tool: "python3", status: "ok", wall_ms: 800.0 },
+        { tool: "sqlite3", status: "ok", wall_ms: 400.0 },
+        { tool: "git", status: "ok", wall_ms: 780.0 },
+      ],
+    },
+  };
+  const native = {
+    debian_python3_ms: 40.0,
+    debian_sqlite3_ms: 20.0,
+    debian_git_ms: 100.0,
+  };
+  const md = generateReport({ base, head, native });
+  assert.match(md, /6\. Heavy Debian E2E Workloads/);
+  assert.match(md, /Debian `python3` \(2k JSON \+ SHA-256\) \| 1000\.0 ms \| 800\.0 ms \(-20\.0%\) ✅ \| 40\.00 ms \(5\.00%\)/);
+  assert.match(md, /Debian `sqlite3` \(2k insert \+ index \+ query\) \| 500\.0 ms \| 400\.0 ms \(-20\.0%\) ✅ \| 20\.00 ms \(5\.00%\)/);
+  assert.match(md, /Debian `git` \(100-file repo \+ diff \+ commit\) \| 800\.0 ms \| 780\.0 ms \(-2\.5%\) \| 100\.0 ms \(12\.8%\)/);
+});
