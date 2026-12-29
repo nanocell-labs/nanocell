@@ -1028,6 +1028,75 @@ fn tier0_jit_engine() -> Result<Engine> {
     cached.clone().map_err(|e| format_err!("{e}"))
 }
 
+fn fast_inline_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_env_bool(
+            std::env::var("NANOCELL_OS_FAST_INLINE").ok().as_deref(),
+            true,
+        )
+    })
+}
+
+fn global_fast_inline_registry() -> &'static Mutex<fast_inline::FastInlineRegistry> {
+    static REG: OnceLock<Mutex<fast_inline::FastInlineRegistry>> = OnceLock::new();
+    static SHEDDER: OnceLock<ShedderId> = OnceLock::new();
+    let reg = REG.get_or_init(|| {
+        let min_hits = std::env::var("NANOCELL_OS_FAST_INLINE_HITS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(fast_inline::FastInlineRegistry::DEFAULT_MIN_EDGE_HITS);
+        Mutex::new(fast_inline::FastInlineRegistry::new(
+            fast_inline::FastInlineRegistry::DEFAULT_MAX_RAW_BYTES,
+            min_hits,
+        ))
+    });
+    let _ = SHEDDER.get_or_init(|| {
+        let shedder = Arc::new(FnShedder::new(
+            STAGE_HOST_CACHES,
+            "fast_inline_ro_wasm_cache",
+            |_target_bytes| lock_or_recover(reg).clear(),
+        ));
+        global_memory_coordinator().register_shedder(shedder)
+    });
+    reg
+}
+
+/// Fast byte-substring prefilter before invoking `wasmparser` for `"kwemu.abi"`.
+#[inline]
+fn may_contain_kwemu_abi(wasm_bytes: &[u8]) -> bool {
+    wasm_bytes
+        .windows(kwemu_meta::KWEMU_ABI_SECTION_NAME.len())
+        .any(|w| w == kwemu_meta::KWEMU_ABI_SECTION_NAME.as_bytes())
+}
+
+/// Attempt to fast-inline a hot cross-module edge `(caller_pc -> callee_pc)` using registered
+/// RO-sealed `"kwemu.abi"` modules, compiling and caching the merged module through the
+/// standard Tier-2 + file-backed `.cwasm` pipeline.
+#[allow(dead_code)]
+pub(crate) fn try_fast_inline_hot_edge(
+    engine: &Engine,
+    caller_pc: u64,
+    callee_pc: u64,
+) -> Option<(Module, JitImportLayout, fast_inline::FastInlineOutput)> {
+    if !fast_inline_enabled() {
+        return None;
+    }
+    let merged = lock_or_recover(global_fast_inline_registry()).note_hot_edge(caller_pc, callee_pc)?;
+    let wasm_hash: [u8; 32] = Sha256::digest(&merged.merged_wasm).into();
+    let canonical_hash = canonical_codegen_wasm_hash(&merged.merged_wasm);
+    let resolved = resolve_or_compile_jit_module(
+        engine,
+        wasm_hash,
+        canonical_hash,
+        canonical_hash.unwrap_or(wasm_hash),
+        &merged.merged_wasm,
+    )
+    .ok()?;
+    Some((resolved.module, resolved.import_layout, merged))
+}
+
 fn parallel_jit_compile_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1259,6 +1328,7 @@ fn compile_first_tier(engine: &Engine, wasm_bytes: &[u8]) -> Result<(FirstTierCo
 
 mod cross_vcpu;
 mod disk_cache;
+pub(crate) mod fast_inline;
 pub(crate) mod kwemu_meta;
 mod probes;
 
@@ -3355,6 +3425,12 @@ impl SharedJitState {
                 ms,
                 source,
             );
+
+            if fast_inline_enabled() && may_contain_kwemu_abi(wasm_bytes) {
+                let norm_bytes = tier1_wasm.as_deref().unwrap_or(wasm_bytes);
+                lock_or_recover(global_fast_inline_registry())
+                    .register_ro_module(wasm_hash, norm_bytes);
+            }
 
             if tier == JitTier::Tier0 {
                 let t1_bytes = tier1_wasm.as_deref().unwrap_or(wasm_bytes);
