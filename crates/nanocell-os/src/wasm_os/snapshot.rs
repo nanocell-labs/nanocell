@@ -88,6 +88,7 @@ impl VmSnapshot {
 
     /// Clone metadata and populated chunk indices while dropping the multi-MiB `chunks`
     /// payloads once a `.raw` CoW backing file is materialized on disk.
+    #[cfg(unix)]
     pub(crate) fn to_cow_metadata_only(&self) -> Self {
         let populated_chunk_indices = if !self.populated_chunk_indices.is_empty() {
             self.populated_chunk_indices.clone()
@@ -679,7 +680,9 @@ pub(crate) fn load_warm_snapshot(cache_root: &Path, key: &str) -> Option<Arc<VmS
     };
     #[cfg(unix)]
     let snap = if raw_ok {
-        snap.into_cow_metadata_only()
+        let stripped = snap.into_cow_metadata_only();
+        crate::wasm_os::artifacts::reclaim_host_allocator_arenas();
+        stripped
     } else {
         snap
     };
@@ -712,7 +715,10 @@ pub(crate) fn store_warm_snapshot(
             .is_some_and(|m| m.len() == snap.memory_bytes as u64);
     #[cfg(unix)]
     let cached = if raw_ok && !snap.chunks.is_empty() {
-        Arc::new(snap.to_cow_metadata_only())
+        let stripped = Arc::new(snap.to_cow_metadata_only());
+        drop(snap);
+        crate::wasm_os::artifacts::reclaim_host_allocator_arenas();
+        stripped
     } else {
         snap
     };
