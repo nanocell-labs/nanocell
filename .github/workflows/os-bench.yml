@@ -254,7 +254,9 @@ jobs:
           docker start -a "$container"
           mkdir /tmp/bench/rootfs
           docker export "$container" | sudo tar -xf - -C /tmp/bench/rootfs
-          sudo mkfs.erofs "$EROFS" /tmp/bench/rootfs
+          sudo mkdir -p /tmp/bench/rootfs/usr/lib
+          printf 'debian\n' | sudo tee /tmp/bench/rootfs/usr/lib/kw-distro >/dev/null
+          sudo mkfs.erofs -L kwroot "$EROFS" /tmp/bench/rootfs
           cp crates/nanocell-os/examples/os_app_bench.rs /tmp/bench/base-wt/crates/nanocell-os/examples/
           if (cd /tmp/bench/base-wt && cargo build --release -p nanocell-os --example os_app_bench); then
             cp "$CARGO_TARGET_DIR/release/examples/os_app_bench" /tmp/bench/apps-base

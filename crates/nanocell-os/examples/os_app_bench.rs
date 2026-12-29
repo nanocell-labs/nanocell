@@ -99,8 +99,21 @@ fn main() {
             );
             let start = Instant::now();
             let ok = if let Some(sb) = &sandbox {
-                sb.exec(make_req(OsCommand::Shell(cmd)), None)
-                    .is_ok_and(|out| out.exit_code == 0)
+                match sb.exec(make_req(OsCommand::Shell(cmd)), None) {
+                    Ok(out) if out.exit_code == 0 => true,
+                    Ok(out) => {
+                        eprintln!(
+                            "Failed application workload {name} (exit={}): {}",
+                            out.exit_code,
+                            String::from_utf8_lossy(&out.stderr_bytes).trim()
+                        );
+                        false
+                    }
+                    Err(err) => {
+                        eprintln!("Failed application workload {name} (err): {err}");
+                        false
+                    }
+                }
             } else {
                 Command::new("sh")
                     .arg("-c")
@@ -110,7 +123,6 @@ fn main() {
                     .success()
             };
             if !ok {
-                eprintln!("Failed application workload {name}");
                 break;
             }
             times.push(start.elapsed().as_secs_f64() * 1000.0);
