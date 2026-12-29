@@ -76,6 +76,10 @@ const CAP_FAST_FP: i32 = 1 << 17; // 131072
 const CAP_RO_ZERO_SMC: i32 = 1 << 18; // 262144
 /// Exact hardware-MMU mode with wider dominator spans & R+W hoist merging (default ON with `CAP_HW_MMU`).
 const CAP_HW_MMU_EXACT: i32 = 1 << 19; // 524288
+/// Host compiles eagerly (Wasmtime/Cranelift) and never calls `f(x, 0, irqp, jl)` to warm
+/// up a lazy compiler: omit the dead `if (cpu == 0) return 0;` warmup shim from `func 0`
+/// and private v2 cluster functions (`kwemu v0.3.2+`; opt-out via `NANOCELL_OS_NO_WARM=0`).
+const CAP_NO_WARM: i32 = 1 << 20; // 1048576
 #[cfg(test)]
 const WARM_FLAG: i32 = 1;
 
@@ -107,6 +111,10 @@ fn hw_mmu_exact_enabled() -> bool {
 
 fn no_budget_enabled() -> bool {
     parse_env_bool(std::env::var("NANOCELL_OS_NO_BUDGET").ok().as_deref(), false)
+}
+
+fn no_warm_enabled() -> bool {
+    parse_env_bool(std::env::var("NANOCELL_OS_NO_WARM").ok().as_deref(), true)
 }
 
 /// Opt-out / tuning env var for Dual-Speed Cranelift Dynamic JIT Compilation (`0|1`, default ON).
@@ -460,6 +468,9 @@ pub(super) fn compute_jit_caps(memory64: bool, has_hw_mmu: bool) -> i32 {
     }
     if ro_zero_smc_enabled() {
         caps |= CAP_RO_ZERO_SMC;
+    }
+    if no_warm_enabled() {
+        caps |= CAP_NO_WARM;
     }
     if no_budget_enabled() {
         caps |= CAP_NO_BUDGET;
