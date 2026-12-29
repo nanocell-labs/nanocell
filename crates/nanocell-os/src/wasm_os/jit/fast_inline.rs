@@ -341,6 +341,112 @@ fn emit_remapped_callee_core(
     Ok(())
 }
 
+/// Recognized `mem32` pointer-wrap locals (`local.get p; i32.wrap_i64; local.set L`) and all
+/// locals written inside a function's prologue `[0..prologue_end]`.
+#[derive(Default)]
+struct PrologueScan {
+    x32: Option<u32>,
+    cpu32: Option<u32>,
+    irq32: Option<u32>,
+    written_locals: Vec<u32>,
+}
+
+fn scan_prologue(prologue: &[u8], l_x: u16, l_cpu: u16, l_irq: u16) -> Result<PrologueScan> {
+    let mut reader = wasmparser::OperatorsReader::new(wasmparser::BinaryReader::new(prologue, 0));
+    let mut ops: Vec<Operator<'_>> = Vec::new();
+    while !reader.eof() {
+        ops.push(
+            reader
+                .read()
+                .map_err(|e| format_err!("fast_inline prologue scan error: {e}"))?,
+        );
+    }
+    let mut scan = PrologueScan::default();
+    for (i, op) in ops.iter().enumerate() {
+        match *op {
+            Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
+                if !scan.written_locals.contains(&local_index) {
+                    scan.written_locals.push(local_index);
+                }
+                if i >= 2
+                    && matches!(ops[i - 1], Operator::I32WrapI64)
+                    && let Operator::LocalGet {
+                        local_index: src_local,
+                    } = ops[i - 2]
+                {
+                    if l_x != KWEMU_ABI_LOCAL_UNUSED && src_local == u32::from(l_x) {
+                        scan.x32 = Some(local_index);
+                    } else if l_cpu != KWEMU_ABI_LOCAL_UNUSED && src_local == u32::from(l_cpu) {
+                        scan.cpu32 = Some(local_index);
+                    } else if l_irq != KWEMU_ABI_LOCAL_UNUSED && src_local == u32::from(l_irq) {
+                        scan.irq32 = Some(local_index);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(scan)
+}
+
+/// Collect every local index read via `local.get` inside `slice`.
+fn collect_read_locals(slice: &[u8]) -> Result<Vec<u32>> {
+    let mut reader = wasmparser::OperatorsReader::new(wasmparser::BinaryReader::new(slice, 0));
+    let mut reads = Vec::new();
+    while !reader.eof() {
+        let op = reader
+            .read()
+            .map_err(|e| format_err!("fast_inline local read scan error: {e}"))?;
+        if let Operator::LocalGet { local_index } = op
+            && !reads.contains(&local_index)
+        {
+            reads.push(local_index);
+        }
+    }
+    Ok(reads)
+}
+
+/// True iff `insns[start..end]` is a single balanced `block (void) ... end` whose opening `block`
+/// is only closed by the final `end` byte at `end - 1` (kwemu's `block $exit ... end` layout).
+fn slice_is_single_void_block(insns: &[u8], start: usize, end: usize) -> Result<bool> {
+    if end.saturating_sub(start) < 3 {
+        return Ok(false);
+    }
+    if insns.get(start..start + 2) != Some(&[0x02, 0x40]) || insns.get(end - 1) != Some(&0x0b) {
+        return Ok(false);
+    }
+    let slice = &insns[start..end];
+    let mut reader = wasmparser::OperatorsReader::new(wasmparser::BinaryReader::new(slice, 0));
+    let mut depth = 0u32;
+    let mut saw_first = false;
+    while !reader.eof() {
+        let op = reader
+            .read()
+            .map_err(|e| format_err!("fast_inline block scan error: {e}"))?;
+        let at_end = reader.eof();
+        match op {
+            Operator::Block { .. } | Operator::Loop { .. } | Operator::If { .. } => {
+                depth += 1;
+                saw_first = true;
+            }
+            Operator::End => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| format_err!("fast_inline: block scan underflow"))?;
+                if depth == 0 && !at_end {
+                    return Ok(false);
+                }
+            }
+            _ => {
+                if !saw_first {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(saw_first && depth == 0)
+}
+
 /// Compute the Wasm structured-control nesting depth at a given byte offset `target_off` inside
 /// `caller_insns` (starting from 0 at byte 0 of func 0's body instructions).
 fn nesting_depth_at(insns: &[u8], target_off: usize) -> Result<u32> {
@@ -419,6 +525,9 @@ pub(crate) fn fast_inline_merge(
     }
     if caller.abi.l_x == KWEMU_ABI_LOCAL_UNUSED {
         bail!("fast_inline: caller missing l_x local");
+    }
+    if callee.abi.vreg_locals.is_some() {
+        bail!("fast_inline: callee with SIMD vreg_locals is not supported yet");
     }
 
     let c_pro_end = caller.abi.prologue_end as usize;
@@ -566,6 +675,64 @@ pub(crate) fn fast_inline_merge(
         }
     }
 
+    // 2b. Share or re-initialize `mem32` pointer-wrap locals (`l_x32`, `l_cpu32`, `l_irq32`)
+    //     defined by `kwemu`'s `initPtrs` in the stripped prologue, and reject any callee core
+    //     that reads an unknown prologue-initialized local (e.g. `l_perm32` or hoisted state).
+    let caller_pro_scan = scan_prologue(
+        &caller.insns[..c_pro_end],
+        caller.abi.l_x,
+        caller.abi.l_cpu,
+        caller.abi.l_irq,
+    )?;
+    let callee_pro_scan = scan_prologue(
+        &callee.insns[..k_pro_end],
+        callee.abi.l_x,
+        callee.abi.l_cpu,
+        callee.abi.l_irq,
+    )?;
+    let mut extra_ptr_inits: Vec<(u32, u32)> = Vec::new(); // (src_i64_param_local, dst_i32_local)
+    for (k_ptr, c_ptr, c_src_param) in [
+        (callee_pro_scan.x32, caller_pro_scan.x32, caller.abi.l_x),
+        (callee_pro_scan.cpu32, caller_pro_scan.cpu32, caller.abi.l_cpu),
+        (callee_pro_scan.irq32, caller_pro_scan.irq32, caller.abi.l_irq),
+    ] {
+        let Some(k_l) = k_ptr else { continue };
+        let k_idx = k_l as usize;
+        if callee_local_map.get(k_idx).copied().flatten().is_some() {
+            continue;
+        }
+        if callee.all_locals.get(k_idx) != Some(&ValType::I32) {
+            bail!("fast_inline: callee ptr32 local {k_l} is not i32");
+        }
+        if let Some(c_l) = c_ptr
+            && caller.all_locals.get(c_l as usize) == Some(&ValType::I32)
+        {
+            callee_local_map[k_idx] = Some(c_l);
+        } else {
+            if c_src_param == KWEMU_ABI_LOCAL_UNUSED
+                || caller.all_locals.get(c_src_param as usize) != Some(&ValType::I64)
+            {
+                bail!("fast_inline: caller missing i64 base param for callee ptr32 local {k_l}");
+            }
+            let fresh = alloc_local(ValType::I32, &mut merged_declared_locals)?;
+            callee_local_map[k_idx] = Some(fresh);
+            extra_ptr_inits.push((u32::from(c_src_param), fresh));
+        }
+    }
+
+    let callee_core = &callee.insns[k_pro_end..k_epi_start];
+    let callee_core_reads = collect_read_locals(callee_core)?;
+    for &k_l in &callee_pro_scan.written_locals {
+        let k_idx = k_l as usize;
+        if callee_local_map.get(k_idx).copied().flatten().is_none()
+            && callee_core_reads.contains(&k_l)
+        {
+            bail!(
+                "fast_inline: callee core reads unmapped prologue-initialized local {k_l}"
+            );
+        }
+    }
+
     // 3. Allocate fresh non-colliding locals for any remaining callee scratch / temp locals.
     let mut added_scratch_locals = 0usize;
     for (k_idx, slot) in callee_local_map.iter_mut().enumerate() {
@@ -599,13 +766,22 @@ pub(crate) fn fast_inline_merge(
 
     // Determine caller's outer exit-block nesting depth at each exit site so tail/early-exit
     // branches target caller's exact epilogue block!
+    // In real `kwemu` modules, `prologue_end` points at `block $exit` (`02 40`) and
+    // `epilogue_start` points right after its matching `end` (`0b`), so the exit block lives at
+    // `caller_core_base_depth + 1`. Synthetic tests that open `block $exit` before `prologue_end`
+    // have `caller_core_base_depth >= 1` directly.
     let caller_core_base_depth = nesting_depth_at(caller.insns, c_pro_end)?;
+    let exit_block_depth = if slice_is_single_void_block(caller.insns, c_pro_end, c_epi_start)? {
+        caller_core_base_depth + 1
+    } else {
+        caller_core_base_depth
+    };
     let mut site_depths = Vec::with_capacity(matching_sites.len());
     for site in &matching_sites {
         let d = nesting_depth_at(caller.insns, site.site_off as usize)?;
-        if d < caller_core_base_depth {
+        if d < exit_block_depth {
             bail!(
-                "fast_inline: exit site at {} has depth {d} < core base depth {caller_core_base_depth}",
+                "fast_inline: exit site at {} has depth {d} < exit block depth {exit_block_depth}",
                 site.site_off
             );
         }
@@ -627,10 +803,16 @@ pub(crate) fn fast_inline_merge(
     let l_x = u32::from(caller.abi.l_x);
     let l_x_ty = caller.all_locals[l_x as usize];
     let is_mem32 = caller.abi.is_mem32();
-    let callee_core = &callee.insns[k_pro_end..k_epi_start];
 
     // (a) Caller's original prologue `[0..c_pro_end]`
     emit_verbatim_slice(&mut func, &caller.insns[..c_pro_end]);
+
+    // (a2) Initialize any `mem32` pointer-wrap locals required by callee that caller lacked.
+    for &(src_i64, dst_i32) in &extra_ptr_inits {
+        func.instruction(&Instruction::LocalGet(src_i64));
+        func.instruction(&Instruction::I32WrapI64);
+        func.instruction(&Instruction::LocalSet(dst_i32));
+    }
 
     // (b) Extra union prologue loads (only GPRs newly required by callee)
     for (r, &loc) in merged_gpr_locals.iter().enumerate() {
@@ -677,8 +859,8 @@ pub(crate) fn fast_inline_merge(
         //   a structured exit block `caller_core_base_depth > 0`).
         match site.site_kind {
             ABI_EXIT_KIND_DIRECT_BL_CALL => {
-                if caller.abi.l_code != KWEMU_ABI_LOCAL_UNUSED && caller_core_base_depth > 0 {
-                    let exit_br_depth = site_depth - caller_core_base_depth;
+                if caller.abi.l_code != KWEMU_ABI_LOCAL_UNUSED && exit_block_depth > 0 {
+                    let exit_br_depth = site_depth - exit_block_depth;
                     func.instruction(&Instruction::LocalGet(u32::from(caller.abi.l_code)));
                     func.instruction(&Instruction::I64Const(KWEMU_CODE_DONE));
                     func.instruction(&Instruction::I64Ne);
@@ -686,8 +868,8 @@ pub(crate) fn fast_inline_merge(
                 }
             }
             ABI_EXIT_KIND_TAIL_CALL | ABI_EXIT_KIND_CHAIN_BRANCH => {
-                if caller_core_base_depth > 0 {
-                    let exit_br_depth = site_depth - caller_core_base_depth;
+                if exit_block_depth > 0 {
+                    let exit_br_depth = site_depth - exit_block_depth;
                     func.instruction(&Instruction::Br(exit_br_depth));
                 }
             }
@@ -1459,5 +1641,297 @@ mod tests {
         assert_eq!(ret_ok, KWEMU_CODE_DONE);
         assert_eq!(read_u64(0), 56);
         assert_eq!(read_u64(24), 777);
+    }
+
+    #[test]
+    fn fast_inline_handles_kwemu_block_exit_and_mem32_ptr_locals() {
+        // Real kwemu layout:
+        // - `prologue_end` points AT `block $exit` (`02 40`), `epilogue_start` points right after
+        //   its closing `end` (`0b`).
+        // - Both caller and callee initialize `l_x32 = i32.wrap_i64(l_x)` and
+        //   `l_cpu32 = i32.wrap_i64(l_cpu)` in their prologues (`initPtrs`).
+        // - Callee reads `mem0[l_cpu32 + 256]` inside its core body!
+        let caller_pc = 0x5000u64;
+        let callee_pc = 0x6000u64;
+
+        let func_insn_len = |f: &Function, empty: &Function| -> u32 {
+            let blen = |x: &Function| -> usize {
+                let mut cs = CodeSection::new();
+                cs.function(x);
+                let mut m = EncModule::new();
+                m.section(&cs);
+                m.finish().len()
+            };
+            (blen(f) - blen(empty)) as u32
+        };
+        let build_single_fn_wasm = |f: Function| -> Vec<u8> {
+            let mut m = EncModule::new();
+            let mut types = TypeSection::new();
+            types.ty().function([ValType::I64; 4], [ValType::I64]);
+            m.section(&types);
+            let mut imports = ImportSection::new();
+            imports.import(
+                "env",
+                "memory",
+                EntityType::Memory(MemoryType {
+                    minimum: 1,
+                    maximum: Some(1),
+                    memory64: false,
+                    shared: true,
+                    page_size_log2: None,
+                }),
+            );
+            m.section(&imports);
+            let mut funcs = FunctionSection::new();
+            funcs.function(0);
+            m.section(&funcs);
+            let mut exports = ExportSection::new();
+            exports.export("f", ExportKind::Func, 0);
+            m.section(&exports);
+            let mut code = CodeSection::new();
+            code.function(&f);
+            m.section(&code);
+            m.finish()
+        };
+
+        // Caller locals: params 0..4 (x, cpu, irq, jl), 4=npc, 5=code, 6=x0, 7=x32 (i32), 8=cpu32 (i32)
+        let cf_empty = Function::new([(3, ValType::I64), (2, ValType::I32)]);
+        let mut cf = Function::new([(3, ValType::I64), (2, ValType::I32)]);
+        // initPtrs: x32 = wrap(x), cpu32 = wrap(cpu)
+        cf.instruction(&Instruction::LocalGet(0));
+        cf.instruction(&Instruction::I32WrapI64);
+        cf.instruction(&Instruction::LocalSet(7));
+        cf.instruction(&Instruction::LocalGet(1));
+        cf.instruction(&Instruction::I32WrapI64);
+        cf.instruction(&Instruction::LocalSet(8));
+        // load x0
+        cf.instruction(&Instruction::LocalGet(7));
+        cf.instruction(&Instruction::I64Load(MemArg {
+            offset: 0,
+            align: 3,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        }));
+        cf.instruction(&Instruction::LocalSet(6));
+        let c_pro_end = func_insn_len(&cf, &cf_empty);
+        // block $exit
+        cf.instruction(&Instruction::Block(BlockType::Empty));
+        // x0 += 7
+        cf.instruction(&Instruction::LocalGet(6));
+        cf.instruction(&Instruction::I64Const(7));
+        cf.instruction(&Instruction::I64Add);
+        cf.instruction(&Instruction::LocalSet(6));
+        // exit site: tail-chain to callee_pc
+        let site_off = func_insn_len(&cf, &cf_empty);
+        cf.instruction(&Instruction::I64Const(callee_pc as i64));
+        cf.instruction(&Instruction::LocalSet(4));
+        cf.instruction(&Instruction::I64Const(KWEMU_CODE_DONE));
+        cf.instruction(&Instruction::LocalSet(5));
+        cf.instruction(&Instruction::Br(0));
+        let site_len = (func_insn_len(&cf, &cf_empty) - site_off) as u16;
+        // unreachable after tail-chain unless exit_block_depth was wrong!
+        cf.instruction(&Instruction::I64Const(99999));
+        cf.instruction(&Instruction::LocalSet(6));
+        cf.instruction(&Instruction::End); // end $exit
+        let c_epi_start = func_insn_len(&cf, &cf_empty);
+        // store x0
+        cf.instruction(&Instruction::LocalGet(7));
+        cf.instruction(&Instruction::LocalGet(6));
+        cf.instruction(&Instruction::I64Store(MemArg {
+            offset: 0,
+            align: 3,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        }));
+        cf.instruction(&Instruction::LocalGet(5));
+        cf.instruction(&Instruction::End);
+
+        let mut c_gprs = [KWEMU_ABI_LOCAL_UNUSED; 32];
+        c_gprs[0] = 6;
+        let caller_raw = build_single_fn_wasm(cf);
+        let caller = append_abi_meta_section(
+            &caller_raw,
+            &KwemuAbiMeta {
+                version: KWEMU_ABI_VERSION,
+                flags: ABI_FLAG_MEM32 | ABI_FLAG_RO_SEALED,
+                entry_pc: caller_pc,
+                gpr_live_in: 1 << 0,
+                gpr_dirty: 1 << 0,
+                prologue_end: c_pro_end,
+                epilogue_start: c_epi_start,
+                l_x: 0,
+                l_cpu: 1,
+                l_irq: 2,
+                l_jl: 3,
+                l_npc: 4,
+                l_code: 5,
+                l_nzcv: KWEMU_ABI_LOCAL_UNUSED,
+                l_tpidr: KWEMU_ABI_LOCAL_UNUSED,
+                gpr_locals: c_gprs,
+                vreg_locals: None,
+                exit_sites: vec![KwemuAbiExitSite {
+                    target_pc: callee_pc,
+                    site_off,
+                    site_len,
+                    site_kind: ABI_EXIT_KIND_CHAIN_BRANCH,
+                    site_flags: ABI_EXIT_FLAG_RO_TARGET,
+                }],
+            },
+        )
+        .unwrap();
+
+        // Callee locals: params 0..4, 4=npc, 5=code, 6=x0, 7=cpu32 (DIFFERENT index from caller's 8!)
+        let kf_empty = Function::new([(3, ValType::I64), (1, ValType::I32)]);
+        let mut kf = Function::new([(3, ValType::I64), (1, ValType::I32)]);
+        kf.instruction(&Instruction::LocalGet(1));
+        kf.instruction(&Instruction::I32WrapI64);
+        kf.instruction(&Instruction::LocalSet(7));
+        kf.instruction(&Instruction::LocalGet(0));
+        kf.instruction(&Instruction::I32WrapI64);
+        kf.instruction(&Instruction::I64Load(MemArg {
+            offset: 0,
+            align: 3,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        }));
+        kf.instruction(&Instruction::LocalSet(6));
+        let k_pro_end = func_insn_len(&kf, &kf_empty);
+        kf.instruction(&Instruction::Block(BlockType::Empty));
+        // x0 += mem0[cpu32 + 256]
+        kf.instruction(&Instruction::LocalGet(6));
+        kf.instruction(&Instruction::LocalGet(7));
+        kf.instruction(&Instruction::I64Load(MemArg {
+            offset: 256,
+            align: 3,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        }));
+        kf.instruction(&Instruction::I64Add);
+        kf.instruction(&Instruction::LocalSet(6));
+        kf.instruction(&Instruction::I64Const(KWEMU_CODE_DONE));
+        kf.instruction(&Instruction::LocalSet(5));
+        kf.instruction(&Instruction::Br(0));
+        kf.instruction(&Instruction::End);
+        let k_epi_start = func_insn_len(&kf, &kf_empty);
+        kf.instruction(&Instruction::LocalGet(0));
+        kf.instruction(&Instruction::I32WrapI64);
+        kf.instruction(&Instruction::LocalGet(6));
+        kf.instruction(&Instruction::I64Store(MemArg {
+            offset: 0,
+            align: 3,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        }));
+        kf.instruction(&Instruction::LocalGet(5));
+        kf.instruction(&Instruction::End);
+
+        let mut k_gprs = [KWEMU_ABI_LOCAL_UNUSED; 32];
+        k_gprs[0] = 6;
+        let callee_raw = build_single_fn_wasm(kf);
+        let callee = append_abi_meta_section(
+            &callee_raw,
+            &KwemuAbiMeta {
+                version: KWEMU_ABI_VERSION,
+                flags: ABI_FLAG_MEM32 | ABI_FLAG_RO_SEALED | ABI_FLAG_INLINEABLE_CALLEE,
+                entry_pc: callee_pc,
+                gpr_live_in: 1 << 0,
+                gpr_dirty: 1 << 0,
+                prologue_end: k_pro_end,
+                epilogue_start: k_epi_start,
+                l_x: 0,
+                l_cpu: 1,
+                l_irq: 2,
+                l_jl: 3,
+                l_npc: 4,
+                l_code: 5,
+                l_nzcv: KWEMU_ABI_LOCAL_UNUSED,
+                l_tpidr: KWEMU_ABI_LOCAL_UNUSED,
+                gpr_locals: k_gprs,
+                vreg_locals: None,
+                exit_sites: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let merged = fast_inline_merge(&caller, &callee, callee_pc).unwrap();
+        let mut cfg = wasmtime::Config::new();
+        cfg.wasm_threads(true);
+        cfg.shared_memory(true);
+        let engine = Engine::new(&cfg).unwrap();
+        let module = Module::new(&engine, &merged.merged_wasm).unwrap();
+        let mem = SharedMemory::new(&engine, WtMemType::shared(1, 1).unwrap()).unwrap();
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[Extern::SharedMemory(mem.clone())]).unwrap();
+        let f = inst
+            .get_typed_func::<(i64, i64, i64, i64), i64>(&mut store, "f")
+            .unwrap();
+
+        let write_u64 = |off: usize, val: u64| {
+            let data = mem.data();
+            for (i, &b) in val.to_le_bytes().iter().enumerate() {
+                unsafe {
+                    *data[off + i].get() = b;
+                }
+            }
+        };
+        let read_u64 = |off: usize| -> u64 {
+            let mut bytes = [0u8; 8];
+            let data = mem.data();
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = unsafe { *data[off + i].get() };
+            }
+            u64::from_le_bytes(bytes)
+        };
+
+        // x base = 0, cpu base = 512 -> mem0[512 + 256] = 1000; x0 starts at 3 -> 3 + 7 + 1000 = 1010
+        write_u64(0, 3);
+        write_u64(512 + 256, 1000);
+        let ret = f.call(&mut store, (0, 512, 0, 100)).unwrap();
+        assert_eq!(ret, KWEMU_CODE_DONE);
+        assert_eq!(read_u64(0), 1010, "cpu32 remapping and exit_block_depth must both hold");
+
+        // Now verify rejection when callee core reads an unknown prologue-initialized local!
+        let mut bad_kf = Function::new([(3, ValType::I64), (1, ValType::I32)]);
+        bad_kf.instruction(&Instruction::I32Const(42));
+        bad_kf.instruction(&Instruction::LocalSet(7)); // unknown hoisted local!
+        let bad_pro_end = func_insn_len(&bad_kf, &kf_empty);
+        bad_kf.instruction(&Instruction::Block(BlockType::Empty));
+        bad_kf.instruction(&Instruction::LocalGet(7));
+        bad_kf.instruction(&Instruction::Drop);
+        bad_kf.instruction(&Instruction::End);
+        let bad_epi_start = func_insn_len(&bad_kf, &kf_empty);
+        bad_kf.instruction(&Instruction::I64Const(KWEMU_CODE_DONE));
+        bad_kf.instruction(&Instruction::End);
+        let bad_raw = build_single_fn_wasm(bad_kf);
+        let bad_callee = append_abi_meta_section(
+            &bad_raw,
+            &KwemuAbiMeta {
+                version: KWEMU_ABI_VERSION,
+                flags: ABI_FLAG_MEM32 | ABI_FLAG_RO_SEALED | ABI_FLAG_INLINEABLE_CALLEE,
+                entry_pc: callee_pc,
+                gpr_live_in: 0,
+                gpr_dirty: 0,
+                prologue_end: bad_pro_end,
+                epilogue_start: bad_epi_start,
+                l_x: 0,
+                l_cpu: 1,
+                l_irq: 2,
+                l_jl: 3,
+                l_npc: 4,
+                l_code: 5,
+                l_nzcv: KWEMU_ABI_LOCAL_UNUSED,
+                l_tpidr: KWEMU_ABI_LOCAL_UNUSED,
+                gpr_locals: [KWEMU_ABI_LOCAL_UNUSED; 32],
+                vreg_locals: None,
+                exit_sites: Vec::new(),
+            },
+        )
+        .unwrap();
+        let err = fast_inline_merge(&caller, &bad_callee, callee_pc)
+            .expect_err("must reject callee reading unknown prologue-initialized local");
+        assert!(
+            err.to_string().contains("unmapped prologue-initialized local"),
+            "unexpected error: {err:#}"
+        );
     }
 }
