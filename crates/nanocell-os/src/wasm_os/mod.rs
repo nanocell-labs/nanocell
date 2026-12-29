@@ -951,6 +951,7 @@ impl WasmOsSandbox {
         if let Some(swap) = swap_opt {
             swap.close();
         }
+        jit::flush_pending_async_cwasm_writes();
         Ok(())
     }
 

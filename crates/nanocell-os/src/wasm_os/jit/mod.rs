@@ -1002,11 +1002,34 @@ fn tier0_jit_engine() -> Result<Engine> {
     cached.clone().map_err(|e| format_err!("{e}"))
 }
 
-/// Optimized Tier-2 background Cranelift [`Engine`] using `OptLevel::Speed` +
-/// `RegallocAlgorithm::Backtracking` + full alias analysis / LICM / branch hinting +
-/// spectre mitigations off, probing `Inlining::Yes` compatibility against `shared_engine()`
-/// and falling back cleanly to `Inlining::No` whenever the runtime engine mandates matching
-/// inlining mode.
+fn parallel_jit_compile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_env_bool(
+            std::env::var("NANOCELL_OS_PARALLEL_JIT_COMPILE")
+                .ok()
+                .as_deref(),
+            true,
+        )
+    })
+}
+
+fn async_cwasm_persist_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_env_bool(
+            std::env::var("NANOCELL_OS_ASYNC_CWASM_PERSIST")
+                .ok()
+                .as_deref(),
+            true,
+        )
+    })
+}
+
+/// Optimized Tier-2 Cranelift [`Engine`] using `OptLevel::Speed` +
+/// `RegallocAlgorithm::Backtracking` + `parallel_compilation(true)` (opt-out via
+/// `NANOCELL_OS_PARALLEL_JIT_COMPILE=0`) + full alias analysis / LICM / branch hinting +
+/// spectre mitigations off, probing `Inlining::Yes` compatibility against `shared_engine()`.
 fn tier2_hot_jit_engine_with_info() -> Result<(Engine, bool)> {
     static ENGINE: OnceLock<std::result::Result<(Engine, bool), String>> = OnceLock::new();
     let cached = ENGINE.get_or_init(|| {
@@ -1015,9 +1038,10 @@ fn tier2_hot_jit_engine_with_info() -> Result<(Engine, bool)> {
             0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00, 0x0a, 0x04, 0x01,
             0x02, 0x00, 0x0b,
         ];
+        let parallel = parallel_jit_compile_enabled();
         let build_cfg = |inlining: Inlining| {
             let mut cfg = crate::wasm_os::vm::base_vm_config();
-            cfg.parallel_compilation(false);
+            cfg.parallel_compilation(parallel);
             cfg.cranelift_opt_level(OptLevel::Speed);
             cfg.cranelift_regalloc_algorithm(RegallocAlgorithm::Backtracking);
             cfg.compiler_inlining(inlining);
@@ -1059,8 +1083,8 @@ fn tier2_hot_inlining_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Precompile `wasm_bytes` using the optimized Tier-2 hot engine when compatible with `engine`,
-/// falling back to `engine.precompile_module` for custom test engines.
+/// Precompile `wasm_bytes` using the optimized parallel Tier-2 hot engine when compatible with
+/// `engine`, falling back to `engine.precompile_module` for custom test engines.
 fn precompile_tier2_hot(engine: &Engine, wasm_bytes: &[u8]) -> Result<Vec<u8>> {
     if let Ok((tier2, _)) = tier2_hot_jit_engine_with_info()
         && engine_compat_tag(&tier2) == engine_compat_tag(engine)
@@ -1132,8 +1156,9 @@ pub(crate) use cross_vcpu::{
 #[allow(unused_imports)]
 pub(crate) use disk_cache::{
     ENV_JIT_DISK_CACHE_MAX_BYTES, aot_pack_registry, aot_pack_stats, configure_aot_pack_registry,
-    configure_disk_jit_cache, lookup_aot_pack, register_aot_pack_shedder,
-    register_current_aot_pack_shedder, super_jit_stats, super_jit_stats_for,
+    configure_disk_jit_cache, flush_pending_async_cwasm_writes, lookup_aot_pack,
+    register_aot_pack_shedder, register_current_aot_pack_shedder, super_jit_stats,
+    super_jit_stats_for,
 };
 #[allow(unused_imports)]
 use cross_vcpu::*;
@@ -1789,9 +1814,21 @@ fn resolve_or_compile_jit_module(
     };
     let (module, tier, file_backed) = match first_tier {
         FirstTierCompile::PrecompiledTier2 { precompiled } => {
-            // Single-pass load: prefer file-backed `.cwasm` directly without a throwaway
-            // anonymous `Module::deserialize` beforehand.
-            if let Some(fb) =
+            if async_cwasm_persist_enabled() {
+                // Fast foreground path: deserialize directly in-memory with zero disk syscalls
+                // on the vCPU thread, and hand the precompiled bytes to the background disk
+                // writer so warm restarts get zero-compile file-backed `.cwasm` hits.
+                // SAFETY: `precompiled` was just produced in-process by `precompile_tier2_hot`.
+                let module = match unsafe { Module::deserialize(engine, &precompiled) } {
+                    Ok(m) => m,
+                    Err(err) => {
+                        lock_or_recover(global_jit_cache()).record_failure(wasm_hash);
+                        return Err(err);
+                    }
+                };
+                enqueue_async_cwasm_persist(engine, semantic_hash, precompiled);
+                (module, JitTier::Tier1, false)
+            } else if let Some(fb) =
                 persist_and_load_file_backed_cwasm(engine, &semantic_hash, &precompiled)
             {
                 (fb, JitTier::Tier1, true)
