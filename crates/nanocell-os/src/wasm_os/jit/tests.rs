@@ -9,6 +9,7 @@ struct ResetDiskCacheGuard;
 
 impl Drop for ResetDiskCacheGuard {
     fn drop(&mut self) {
+        flush_pending_async_cwasm_writes();
         let old_builders: Vec<Arc<SuperJitBuilder>> = {
             let mut mgr = lock_or_recover(disk_jit_cache_manager());
             mgr.configured_root = None;
@@ -5232,4 +5233,61 @@ fn free_cancels_queued_tier1_job_and_discards_unbuilt_super_jit_block() {
         "freed/superseded unbuilt intermediate block must NOT be compiled into .super.cwasm"
     );
     assert!(pack.contains_hash(&hash_keep));
+}
+
+#[test]
+fn async_cwasm_persist_upgrades_global_jit_cache_to_file_backed() {
+    let _guard = GLOBAL_DISK_CACHE_TEST_LOCK.lock().unwrap();
+    let _reset = ResetDiskCacheGuard;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, memory) = new_shared_test_jit_env();
+    configure_disk_jit_cache(dir.path(), &engine);
+
+    let pid = std::process::id() as i32;
+    let wasm = build_const_jit_wasm(pid.wrapping_mul(997) ^ 0x7777_1234, false);
+    let semantic_hash = canonical_codegen_wasm_hash(&wasm).unwrap_or_else(|| Sha256::digest(&wasm).into());
+
+    let budget = Arc::new(Mutex::new(JitBudget::default()));
+    let shared = SharedJitState::with_budget(true, Arc::clone(&budget));
+    let (mut store, mut task) = new_task_store_with_table(&engine, &budget);
+    assert_eq!(
+        shared.compile(&mut store, &engine, &memory, None, &mut task, &wasm, 1, 0),
+        0
+    );
+
+    // Wait for background `.cwasm` writer to persist and upgrade the cache entry in-place.
+    flush_pending_async_cwasm_writes();
+
+    let key = GlobalJitCacheKey {
+        engine_id: engine_id_for(&engine),
+        tier: JitTier::Tier1,
+        semantic_hash,
+    };
+    let gcache = lock_or_recover(global_jit_cache());
+    let entry = gcache
+        .map
+        .get(&key)
+        .expect("compiled block should remain in GLOBAL_JIT_CACHE");
+    let expected_fb_bytes = accounted_module_native_bytes(&entry.cached.module, true);
+    assert_eq!(
+        entry.cached.native_bytes, expected_fb_bytes,
+        "GLOBAL_JIT_CACHE entry should be upgraded to file-backed accounting after async persist"
+    );
+}
+
+#[test]
+fn select_jit_compile_rayon_threads_bounds_default_and_respects_env() {
+    // Default caps to 2 threads on multi-core hosts so we never spawn the 10-16 thread global pool.
+    assert_eq!(select_jit_compile_rayon_threads(None, None, 10), 2);
+    assert_eq!(select_jit_compile_rayon_threads(None, None, 32), 2);
+    assert_eq!(select_jit_compile_rayon_threads(None, None, 2), 2);
+    assert_eq!(select_jit_compile_rayon_threads(None, None, 1), 1);
+    // Explicit NANOCELL_OS_JIT_COMPILE_THREADS overrides RAYON_NUM_THREADS and default.
+    assert_eq!(select_jit_compile_rayon_threads(Some("4"), Some("8"), 10), 4);
+    assert_eq!(select_jit_compile_rayon_threads(Some("1"), None, 10), 1);
+    assert_eq!(select_jit_compile_rayon_threads(Some("64"), None, 10), 10);
+    // Fallback to RAYON_NUM_THREADS when NANOCELL_OS_JIT_COMPILE_THREADS is unset.
+    assert_eq!(select_jit_compile_rayon_threads(None, Some("3"), 10), 3);
+    assert_eq!(select_jit_compile_rayon_threads(None, Some("0"), 10), 2);
 }

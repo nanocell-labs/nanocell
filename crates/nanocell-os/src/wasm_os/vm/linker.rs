@@ -277,6 +277,7 @@ pub(super) fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
                 .unwrap_or((3, 65_536));
             let net_mac = vm.net.get().map(|n| n.mac());
             let fingerprint = lock_or_recover(&vm.fingerprint).clone();
+            let populated_chunk_indices = chunks.iter().map(|(i, _)| *i).collect();
             let snap = VmSnapshot {
                 fingerprint,
                 cpus: vm.cpus.len() as u32,
@@ -287,6 +288,7 @@ pub(super) fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
                 net_mac,
                 shell_path: String::new(),
                 chunks,
+                populated_chunk_indices,
             };
             let _ = waiter.send(Ok(snap));
             0

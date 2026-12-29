@@ -505,6 +505,7 @@ fn restore_snapshot_memory_overlays_cow_raw_image_into_shared_memory() {
         net_mac: None,
         shell_path: "/bin/sh".to_string(),
         chunks: vec![(0, chunk0)],
+        populated_chunk_indices: vec![0],
     };
 
     let dir = tempfile::tempdir().unwrap();

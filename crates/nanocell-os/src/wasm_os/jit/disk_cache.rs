@@ -961,6 +961,7 @@ pub(super) fn persist_and_load_file_backed_cwasm(
 const ASYNC_CWASM_WRITER_CAP: usize = 512;
 
 struct AsyncCwasmWriteJob {
+    engine: wasmtime::EngineWeak,
     root: PathBuf,
     tag: String,
     cache_key: [u8; 32],
@@ -987,22 +988,54 @@ fn async_cwasm_writer() -> Option<&'static AsyncCwasmWriter> {
                 .spawn(move || {
                     crate::wasm_os::sync_util::set_utility_qos_self();
                     while let Ok(job) = rx.recv() {
-                        let path = cwasm_file_path_for(&job.root, &job.tag, &job.cache_key);
+                        let AsyncCwasmWriteJob {
+                            engine: engine_weak,
+                            root,
+                            tag,
+                            cache_key,
+                            precompiled,
+                        } = job;
+                        let path = cwasm_file_path_for(&root, &tag, &cache_key);
                         let existed = open_private_read_file(&path).is_ok();
-                        if !existed && write_private_cwasm_atomic(&path, &job.precompiled).is_ok() {
+                        let written = if !existed {
+                            write_private_cwasm_atomic(&path, &precompiled).is_ok()
+                        } else {
+                            false
+                        };
+                        // Free serialized `.cwasm` heap payload before reopening the file-backed
+                        // mapping so peak RSS stays flat during background disk persistence.
+                        drop(precompiled);
+                        if written {
                             GLOBAL_DUAL_SPEED_TELEMETRY
                                 .tier3_cwasm_persisted
                                 .fetch_add(1, Ordering::Relaxed);
                             let writes =
                                 DISK_CWASM_WRITES_SINCE_PRUNE.fetch_add(1, Ordering::Relaxed) + 1;
                             if writes.is_multiple_of(DISK_CWASM_PRUNE_INTERVAL) {
-                                let dir = cwasm_dir_for(&job.root, &job.tag);
+                                let dir = cwasm_dir_for(&root, &tag);
                                 let _ = prune_disk_cwasm_dir_lru(
                                     &dir,
                                     disk_cwasm_max_bytes(),
                                     DEFAULT_DISK_CWASM_MAX_FILES,
                                 );
                             }
+                        }
+                        // Swap `GLOBAL_JIT_CACHE`'s anonymous private-mmap `Module` for an
+                        // OS-reclaimable file-backed `Module::deserialize_open_file` mapping
+                        // off the foreground vCPU critical path.
+                        if (existed || written)
+                            && let Some(engine) = engine_weak.upgrade()
+                            && let Ok(file) = open_private_read_file(&path)
+                            // SAFETY: `path` is a private `0600` `.cwasm` produced by this
+                            // compat-tagged engine inside our cache directory.
+                            && let Ok(fb_module) =
+                                unsafe { Module::deserialize_open_file(&engine, file) }
+                        {
+                            upgrade_global_jit_entry_to_file_backed(
+                                &engine,
+                                cache_key,
+                                fb_module,
+                            );
                         }
                         PENDING_ASYNC_DISK_WRITES.fetch_sub(1, Ordering::Release);
                         let mut count = lock_or_recover(&worker_pending.0);
@@ -1021,7 +1054,8 @@ fn async_cwasm_writer() -> Option<&'static AsyncCwasmWriter> {
 /// Non-blocking enqueue of a precompiled `.cwasm` artifact to the background disk writer.
 ///
 /// Moves `precompiled` off the foreground vCPU thread so cold compiles pay zero filesystem
-/// syscalls (`mkstemp`/`write`/`chmod`/`rename`/`open`) on the critical path.
+/// syscalls (`mkstemp`/`write`/`chmod`/`rename`/`open`) on the critical path, then upgrades
+/// the `GLOBAL_JIT_CACHE` entry in-place to a clean file-backed `.cwasm` mapping.
 pub(super) fn enqueue_async_cwasm_persist(
     engine: &Engine,
     cache_key: [u8; 32],
@@ -1041,6 +1075,7 @@ pub(super) fn enqueue_async_cwasm_persist(
     };
     let tag = engine_compat_tag(engine);
     let job = AsyncCwasmWriteJob {
+        engine: engine.weak(),
         root,
         tag,
         cache_key,
