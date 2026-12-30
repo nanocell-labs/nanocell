@@ -3,6 +3,7 @@ import {
   NativeDeviceRegistryAdapter,
   NativeVfsAdapter,
   NativeWasmEngine,
+  NativeWitPtcRegistry,
   execNativeMonty,
   execNativeQuickJs,
   getSharedNativeEngine,
@@ -11,6 +12,8 @@ import {
   type JsAotLoadStats,
   type JsEngineOptions,
   type JsRegisterWasmOptions,
+  type RegisterWitPtcOptions,
+  type RegisterWitPtcResult,
 } from '@nanocell/native';
 import {
   BrushRuntime,
@@ -31,6 +34,7 @@ import {
 import {
   HostCommandBus,
   MemoryAuditLog,
+  PtcReply,
   PtcToolBus,
   WasiHost,
   type AuditSink,
@@ -208,7 +212,7 @@ function parseOsConfig(
  * - Authority state: Rust `NativeVfsAdapter` (SQLite / CoW Overlay / MountVfs / virtual layers)
  * - Capability & microkernel layer: `@nanocell/wasi-host` (`PolicyVfs`, `HostCommandBus`, `PtcToolBus`, `AuditLog`)
  * - Core Sandbox: Rust QuickJS-NG + Oxc (`QuickJsRuntime`), Monty Python 3 (`MontyRuntime`), and
- *   Wasmtime 51 Brush Bash 5 + `@nanocell/toolbox` WASI 0.3 base tools (`BrushRuntime`) with direct Rust shell-to-interpreter bridges
+ *   Wasmtime 51 Brush Bash 5 + `@nanocell/toolbox` WASI 0.3 base tools (`BrushRuntime`) with direct Rust shell-to-interpreter & WIT PTC bridges
  * - OS Sandbox (optional fallback): `@nanocell/runtime-wasm-os` / `NativeOsSandboxRuntime` / `DockerRuntime`
  */
 export class Nanocell {
@@ -247,6 +251,15 @@ export class Nanocell {
     wasmPath: string;
     opts?: JsRegisterWasmOptions;
   }> = [];
+  private readonly registeredWasip3PtcFiles: Array<{
+    wasmPath: string;
+    opts?: RegisterWitPtcOptions;
+  }> = [];
+  private witPtcRegistry: NativeWitPtcRegistry | null = null;
+  private readonly witPtcConfig: {
+    readonly maxConcurrent?: number;
+    readonly defaultMaxBinaryInputBytes?: number;
+  };
   private readonly defaultEnv?: Readonly<Record<string, string>>;
   private readonly onMountRequest?: MountRequestHandler;
   private readonly maxOpenHandles?: number;
@@ -320,6 +333,10 @@ export class Nanocell {
     this.vfs = this.storage.vfs;
 
     this.commandBus = new HostCommandBus({ onAudit: this.auditSink });
+    this.witPtcConfig = {
+      maxConcurrent: opts.limits?.maxConcurrentPtc,
+      defaultMaxBinaryInputBytes: opts.limits?.maxPtcBinaryInputBytes,
+    };
     this.ptcBus = new PtcToolBus({
       onAudit: this.auditSink,
       maxConcurrent: opts.limits?.maxConcurrentPtc,
@@ -373,7 +390,12 @@ export class Nanocell {
     });
     this.devices = this.host.devices;
 
-    this.ptc = createPtcFacade(this.ptcBus, this.ptcToolsDir);
+    this.ptc = createPtcFacade(this.ptcBus, this.ptcToolsDir, {
+      registerWasip3File: (wasmPath, regOpts) => this.registerWasip3PtcFile(wasmPath, regOpts),
+      registerWasip3Bytes: (wasmBytes, regOpts) => this.registerWasip3PtcBytes(wasmBytes, regOpts),
+      unregisterWasip3Component: (componentName) => this.unregisterWasip3PtcComponent(componentName),
+      unregisterWasip3Namespace: (namespace) => this.unregisterWasip3PtcNamespace(namespace),
+    });
     this.plugins = createPluginsFacade(this, this.pluginRegistry);
     this.fs = createNanocellFs(this.workDir, this.vfs, this.host.vfs, (files, seedOpts) => {
       this.seedFiles(files, seedOpts);
@@ -452,6 +474,13 @@ export class Nanocell {
       fresh.registerWasip3File(entry.cmdName, entry.wasmPath, entry.opts);
     }
     this.isolatedNativeEngine = fresh;
+    if (this.witPtcRegistry && this.registeredWasip3PtcFiles.length > 0) {
+      this.witPtcRegistry.clear();
+      for (const entry of this.registeredWasip3PtcFiles) {
+        const res = this.witPtcRegistry.registerFile(fresh, entry.wasmPath, entry.opts);
+        this.bindWitPtcSpecsToBus(res.specs);
+      }
+    }
     this.refreshVirtualBin();
     return true;
   }
@@ -463,6 +492,14 @@ export class Nanocell {
   resetWasip3(): void {
     if (this.customNativeEngine) return;
     this.registeredWasip3Files.length = 0;
+    this.registeredWasip3PtcFiles.length = 0;
+    if (this.witPtcRegistry) {
+      const specs = this.witPtcRegistry.listSpecs();
+      this.witPtcRegistry.clear();
+      for (const spec of specs) {
+        this.ptcBus.unregister(spec.namespace ? `${spec.namespace}.${spec.name}` : spec.name);
+      }
+    }
     if (this.isolatedNativeEngine) {
       this.isolatedNativeEngine = undefined;
     }
@@ -510,6 +547,7 @@ export class Nanocell {
       nativeVfs: this.storage.nativeVfs,
       nativeExecVfs: this.nativeExecVfs,
       nativeDevices: this.nativeDevices,
+      getWitPtcRegistry: () => this.witPtcRegistry ?? undefined,
       getNativeEngine: () => this.getNativeEngine(),
       getBash: () => this.bash,
       execJs: (code, opts) => this.execJs(code, opts),
@@ -616,11 +654,12 @@ export class Nanocell {
         ...(opts.env ?? {}),
       },
       nativeVfs: this.nativeExecVfs ?? undefined,
+      witPtc: this.witPtcRegistry?.native,
       onAudit: this.auditSink,
     };
     try {
       const res =
-        this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine
+        this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine || this.witPtcRegistry
           ? await this.getNativeEngine().execJs(this.host, code, runOpts)
           : await execNativeQuickJs(this.host, code, runOpts);
       return { runtime: opts.language === 'js' ? 'js' : 'ts', ...res };
@@ -645,11 +684,12 @@ export class Nanocell {
         ...(opts.env ?? {}),
       },
       nativeVfs: this.nativeExecVfs ?? undefined,
+      witPtc: this.witPtcRegistry?.native,
       onAudit: this.auditSink,
     };
     try {
       const res =
-        this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine
+        this.nativeExecVfs || this.customNativeEngine || this.isolatedNativeEngine || this.witPtcRegistry
           ? await this.getNativeEngine().execPy(this.host, code, runOpts)
           : await execNativeMonty(this.host, code, runOpts);
       return { runtime: 'py', ...res };
@@ -778,6 +818,112 @@ export class Nanocell {
     );
     this.refreshVirtualBin();
     return stats;
+  }
+
+  private ensureWitPtcRegistry(): NativeWitPtcRegistry {
+    if (!this.witPtcRegistry) {
+      this.witPtcRegistry = new NativeWitPtcRegistry(this.witPtcConfig);
+    }
+    return this.witPtcRegistry;
+  }
+
+  private bindWitPtcSpecsToBus(specs: readonly import('@nanocell/wasi-host').PtcToolSpec[]): void {
+    const reg = this.witPtcRegistry;
+    if (!reg) return;
+    for (const spec of specs) {
+      const ns = spec.namespace ?? 'default';
+      const qualified = `${ns}.${spec.name}`;
+      this.ptcBus.register(spec, async (req) => {
+        const vfs = this.nativeExecVfs ?? this.storage.nativeVfs;
+        if (!vfs) {
+          return PtcReply.error(
+            `WIT PTC tool '${qualified}' requires a Rust-backed NativeVfs`
+          );
+        }
+        const out = await reg.invoke(
+          this.getNativeEngine(),
+          vfs,
+          {
+            tool: req.tool,
+            namespace: req.namespace ?? ns,
+            name: req.name ?? spec.name,
+            args: (req.args ?? {}) as Record<string, unknown>,
+          },
+          {
+            cwd: req.cwd,
+            binaryInput: req.binaryInput,
+            memoryLimitBytes: this.memoryLimitBytes,
+            allowNetwork: this.osState.runtimeOpts.network,
+            signal: req.signal,
+          }
+        );
+        return (
+          out ?? PtcReply.error(`WIT PTC tool '${qualified}' is no longer registered`)
+        );
+      });
+    }
+  }
+
+  /**
+   * Synchronously load, reflect, and register a WASI 0.3 WIT-exporting `.wasm` component
+   * into both the zero-JS-crossing Rust `NativeWitPtcRegistry` and `cell.ptc` catalog/stubs.
+   */
+  registerWasip3PtcFile(
+    wasmPath: string,
+    opts?: RegisterWitPtcOptions
+  ): RegisterWitPtcResult {
+    const engine = this.ensureMutableNativeEngine();
+    const reg = this.ensureWitPtcRegistry();
+    const res = reg.registerFile(engine, wasmPath, opts);
+    this.registeredWasip3PtcFiles.push({ wasmPath, opts });
+    this.bindWitPtcSpecsToBus(res.specs);
+    return res;
+  }
+
+  /**
+   * Asynchronously load, reflect, and register a WASI 0.3 WIT-exporting `.wasm` component
+   * from raw bytes into both Rust `NativeWitPtcRegistry` and `cell.ptc` catalog/stubs.
+   */
+  async registerWasip3PtcBytes(
+    wasmBytes: Uint8Array,
+    opts?: RegisterWitPtcOptions
+  ): Promise<RegisterWitPtcResult> {
+    const engine = this.ensureMutableNativeEngine();
+    const reg = this.ensureWitPtcRegistry();
+    const res = await reg.registerBytes(engine, wasmBytes, opts);
+    this.bindWitPtcSpecsToBus(res.specs);
+    return res;
+  }
+
+  /** Unregister all WIT PTC tools registered by `componentName`. */
+  unregisterWasip3PtcComponent(componentName: string): number {
+    if (!this.witPtcRegistry) return 0;
+    const before = this.witPtcRegistry.listSpecs();
+    const removed = this.witPtcRegistry.unregisterComponent(componentName);
+    if (removed > 0) {
+      const remaining = new Set(
+        this.witPtcRegistry
+          .listSpecs()
+          .map((s) => (s.namespace ? `${s.namespace}.${s.name}` : s.name))
+      );
+      for (const spec of before) {
+        const key = spec.namespace ? `${spec.namespace}.${spec.name}` : spec.name;
+        if (!remaining.has(key)) {
+          this.ptcBus.unregister(key);
+        }
+      }
+    }
+    return removed;
+  }
+
+  /** Unregister all WIT PTC tools belonging to `namespace`. */
+  unregisterWasip3PtcNamespace(namespace: string): number {
+    if (!this.witPtcRegistry) return 0;
+    const removed = this.witPtcRegistry.unregisterNamespace(namespace);
+    if (removed > 0) {
+      this.ptcBus.unregisterNamespace(namespace);
+    }
+    return removed;
   }
 
   /**

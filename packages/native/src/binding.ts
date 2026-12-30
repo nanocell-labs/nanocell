@@ -387,6 +387,56 @@ export interface NativeAbortHandleBinding {
   isAborted(): boolean;
 }
 
+export interface JsRegisterWitPtcOptions {
+  componentName?: string;
+  namespace?: string;
+  interfaceFilter?: string[];
+  witSource?: string;
+  preset?: boolean;
+  maxBinaryInputBytes?: number;
+}
+
+export interface JsRegisterWitPtcResult {
+  specs: JsPtcToolSpec[];
+  stats: JsAotLoadStats;
+}
+
+export interface JsInvokeWitPtcOptions {
+  cwd?: string;
+  binaryInput?: Buffer;
+  memoryLimitBytes?: number;
+  allowNetwork?: boolean;
+  networkPolicyJson?: string;
+}
+
+export interface NativeWitPtcRegistryHandle {
+  registerFile(
+    engine: NativeEngineHandle,
+    wasmPath: string,
+    opts?: JsRegisterWitPtcOptions
+  ): JsRegisterWitPtcResult;
+  registerBytes(
+    engine: NativeEngineHandle,
+    wasmBytes: Buffer,
+    opts?: JsRegisterWitPtcOptions
+  ): Promise<JsRegisterWitPtcResult>;
+  unregisterComponent(componentName: string): number;
+  unregisterNamespace(namespace: string): number;
+  clear(): number;
+  listSpecs(): JsPtcToolSpec[];
+  hasTool(tool: string, namespace: string, name: string): boolean;
+  invoke(
+    engine: NativeEngineHandle,
+    vfs: NativeVfsHandle,
+    tool: string,
+    namespace: string,
+    name: string,
+    argsJson?: string,
+    opts?: JsInvokeWitPtcOptions,
+    abortHandle?: NativeAbortHandleBinding
+  ): Promise<JsPtcToolResponse | null>;
+}
+
 export interface NativeEngineHandle {
   createAbortHandle(): NativeAbortHandleBinding;
   listCommands(): string[];
@@ -407,21 +457,24 @@ export interface NativeEngineHandle {
     opts?: JsExecOptions,
     devices?: NativeDeviceRegistryHandle,
     abortHandle?: NativeAbortHandleBinding,
-    nativePtc?: NativePtcRegistryHandle
+    nativePtc?: NativePtcRegistryHandle,
+    nativeWitPtc?: NativeWitPtcRegistryHandle
   ): Promise<JsExecResult>;
   execJs(
     code: string,
     opts?: JsQuickJsExecOptions,
     nativeVfs?: NativeVfsHandle,
     abortHandle?: NativeScriptAbortHandleBinding,
-    nativePtc?: NativePtcRegistryHandle
+    nativePtc?: NativePtcRegistryHandle,
+    nativeWitPtc?: NativeWitPtcRegistryHandle
   ): Promise<JsQuickJsExecResult>;
   execPy(
     code: string,
     opts?: JsMontyExecOptions,
     nativeVfs?: NativeVfsHandle,
     abortHandle?: NativeScriptAbortHandleBinding,
-    nativePtc?: NativePtcRegistryHandle
+    nativePtc?: NativePtcRegistryHandle,
+    nativeWitPtc?: NativeWitPtcRegistryHandle
   ): Promise<JsMontyExecResult>;
 }
 
@@ -572,6 +625,10 @@ export interface NativeAddonBinding {
     maxConcurrent?: number,
     defaultMaxBinaryInputBytes?: number
   ) => NativePtcRegistryHandle;
+  NativeWitPtcRegistry: new (
+    maxConcurrent?: number,
+    defaultMaxBinaryInputBytes?: number
+  ) => NativeWitPtcRegistryHandle;
   getToolboxMetadata(wasmDir?: string): JsToolboxMetadata;
   execQuickjs(
     code: string,

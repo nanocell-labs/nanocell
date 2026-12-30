@@ -97,6 +97,7 @@ export {
   NativeDeviceRegistryAdapter,
   NativeVfsAdapter,
   NativeWasmEngine,
+  NativeWitPtcRegistry,
   configureSharedNativeEngine,
   getSharedNativeEngine,
   getSharedNativeEngineOptions,
@@ -106,9 +107,12 @@ export {
   resolveBrushWasmPath,
   type HostMountInfo,
   type HostMountMode,
+  type InvokeWitPtcOptions,
   type MountHostDirOptions,
   type NativeBashExecOptions,
   type NativeBashExecResult,
+  type RegisterWitPtcOptions,
+  type RegisterWitPtcResult,
   type ToolboxMetadata,
 } from '@nanocell/native';
 export { WASM_DIR, resolveToolboxWasmPath } from '@nanocell/toolbox';

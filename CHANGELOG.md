@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Expose WASI 0.3 Typed WIT PTC Registry over N-API and Auto-Register ToolPack WIT Interfaces (`crates/nanocell-napi`, `@nanocell/native`, `@nanocell/core`)**:
+  - Added `NativeWitPtcRegistry` in `crates/nanocell-napi` and `@nanocell/native`, wired into `NativeEngine.execBash` / `execJs` / `execPy` for zero-JS-crossing Rust execution of WIT-exporting WASI 0.3 components (supporting `stream<u8>`, `stream<string>`, and `stream<list<string>>`), plus host `invoke` fallback for direct `PtcToolBus.dispatch` calls.
+  - Updated `Nanocell` (`registerWasip3PtcFile`, `registerWasip3PtcBytes`, `unregisterWasip3PtcComponent`, `unregisterWasip3PtcNamespace`, mirrored on `cell.ptc`) and `loadToolbox()` to automatically register components declaring `ptc.enabled = true` (including `extra_namespaces`, e.g. `nanocell:office/diagram@0.1.0` on `render.wasm`) into `cell.ptc` stubs, BM25 search, and `~/nanocell/tools/*.{d.ts,pyi}`.
+
 ## [0.4.2] - 2026-12-30
 
 ### Added

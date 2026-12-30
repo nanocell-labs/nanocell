@@ -7,6 +7,7 @@ pub mod monty;
 pub mod ptc;
 pub mod quickjs;
 pub mod vfs;
+pub mod wit_ptc;
 
 use nanocell_core::MontyTrackingAllocator;
 
@@ -48,4 +49,7 @@ pub use vfs::{
     JsCommitResult, JsDiffEntry, JsFsPolicyRule, JsGcResult, JsMkdirOptions, JsPolicyAuditEvent,
     JsRmOptions, JsSnapshotInfo, JsVfsChange, JsVfsDirent, JsVfsQuota, JsVfsStat,
     JsVirtualBinOptions, JsWriteFileOptions, NativeVfs,
+};
+pub use wit_ptc::{
+    JsInvokeWitPtcOptions, JsRegisterWitPtcOptions, JsRegisterWitPtcResult, NativeWitPtcRegistry,
 };

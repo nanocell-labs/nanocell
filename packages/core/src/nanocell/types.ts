@@ -1,4 +1,9 @@
-import type { HostMountMode, NativeWasmEngine } from '@nanocell/native';
+import type {
+  HostMountMode,
+  NativeWasmEngine,
+  RegisterWitPtcOptions,
+  RegisterWitPtcResult,
+} from '@nanocell/native';
 import type {
   MkdirOptions,
   RmOptions,
@@ -337,6 +342,17 @@ export interface NanocellPtc {
   schemas(opts?: PtcSchemaExportOptions): PtcToolSchemaEntry[];
   /** Return the built-in `search_tool` definition (max 8 results). */
   searchToolSchema(strict?: boolean): PtcToolSchemaEntry;
+  /** Load, reflect, and register a WASI 0.3 WIT-exporting `.wasm` component as native PTC tools. */
+  registerWasip3File?(wasmPath: string, opts?: RegisterWitPtcOptions): RegisterWitPtcResult;
+  /** Asynchronously load, reflect, and register a WASI 0.3 WIT-exporting `.wasm` component from bytes. */
+  registerWasip3Bytes?(
+    wasmBytes: Uint8Array,
+    opts?: RegisterWitPtcOptions
+  ): Promise<RegisterWitPtcResult>;
+  /** Unregister all WIT PTC bindings registered under `componentName`. */
+  unregisterWasip3Component?(componentName: string): number;
+  /** Unregister all WIT PTC bindings under `namespace`. */
+  unregisterWasip3Namespace?(namespace: string): number;
 }
 
 export interface NanocellPolicyExecOptions extends BrushExecOptions {

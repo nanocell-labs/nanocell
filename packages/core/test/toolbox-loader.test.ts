@@ -198,4 +198,108 @@ commands = ["escape"]
     },
     60_000
   );
+
+  it(
+    'auto-registers WASI 0.3 WIT PTC tools (including extra_namespaces and streams) into QuickJS, Monty, Bash bridges, and BM25 search',
+    async () => {
+      await using cell = createNanocell({ os: false });
+      const officeLoaded = cell.loadToolbox(OFFICE_PKG_DIR, {
+        include: ['pdf', 'chart', 'render'],
+      });
+      const typstLoaded = cell.loadToolbox(TYPST_PKG_DIR);
+
+      expect(officeLoaded.ptcNamespaces).toEqual(['chart', 'diagram', 'pdf', 'render']);
+      expect(typstLoaded.ptcNamespaces).toEqual(['typst']);
+      expect(cell.ptc.listNamespaces()).toEqual(
+        expect.arrayContaining(['chart', 'diagram', 'pdf', 'render', 'typst'])
+      );
+
+      // Generated stubs and BM25 search expose all reflected WIT functions
+      const hits = cell.ptc.search('mermaid');
+      expect(hits.some((h) => h.namespace === 'diagram')).toBe(true);
+      expect(cell.fs.readTextFile(`${cell.ptc.toolsDir}/pdf.d.ts`)).toContain('create_bytes');
+      expect(cell.fs.readTextFile(`${cell.ptc.toolsDir}/typst.pyi`)).toContain('compile_pdf');
+
+      // 1. QuickJS (TS): invoke `diagram` (extra_namespaces from render.wasm), `pdf` (stream<u8>), and `typst`
+      const tsRes = await cell.execJs(`
+        const svg = await ptc.diagram.render_mermaid_svg({ source: 'graph TD; A-->B;' });
+        const pdfBin = await ptc.pdf.create_pdf_stream({ markdown: '# Hello WIT PTC\\n\\nBody text', title: 'Test' });
+        const pdfInfo = await ptc.pdf.info_from_stream({}, pdfBin.binary);
+        const typstPages = await ptc.typst.compile_svg({ source: '= Hello Typst\\n$x^2 + y^2 = z^2$', font_dirs: [] });
+        const typstPdf = await ptc.typst.compile_pdf_stream({ source: '= Typst PDF', font_dirs: [] });
+        return {
+          svgOk: svg.ok === true && typeof svg.data === 'string' && svg.data.includes('<svg'),
+          pdfIsBinary: pdfBin.ok === true && pdfBin.binary instanceof Uint8Array && pdfBin.binary.byteLength > 100,
+          pdfHeader: pdfBin.binary ? String.fromCharCode(...pdfBin.binary.slice(0, 5)) : '',
+          pdfPages: pdfInfo.ok === true && pdfInfo.data ? pdfInfo.data.pages : null,
+          typstOk: typstPages.ok === true && Array.isArray(typstPages.data) && typstPages.data.length === 1 && String(typstPages.data[0]).includes('<svg'),
+          typstPdfHeader: typstPdf.ok === true && typstPdf.binary ? String.fromCharCode(...typstPdf.binary.slice(0, 5)) : '',
+        };
+      `);
+      expect(tsRes.exitCode, tsRes.error ?? tsRes.stderr).toBe(0);
+      expect(tsRes.value).toEqual({
+        svgOk: true,
+        pdfIsBinary: true,
+        pdfHeader: '%PDF-',
+        pdfPages: 1,
+        typstOk: true,
+        typstPdfHeader: '%PDF-',
+      });
+
+      // 2. Monty (Python 3): invoke `chart.render_svg`, `pdf.create_pdf_stream`, and zero-copy `binary_input` stream
+      const pyRes = await cell.execPy(`
+import ptc
+svg = await ptc.chart.render_svg(
+    kind='bar',
+    labels=['Q1', 'Q2'],
+    series=[{'name': 'Rev', 'values': [10.0, 25.0]}],
+    title='Sales',
+)
+pdf_res = await ptc.pdf.create_pdf_stream(markdown='# Py WIT\\n\\nLine 1', title='PyDoc')
+info = await ptc.call('pdf.info_from_stream', {}, binary_input=pdf_res['binary'])
+{
+    'svg_ok': bool(svg.get('ok')) and '<svg' in str(svg.get('data', '')),
+    'pdf_header': pdf_res.get('binary', b'')[:5].decode('ascii', errors='ignore'),
+    'pages': info.get('data', {}).get('pages') if isinstance(info.get('data'), dict) else None,
+}
+`);
+      expect(pyRes.exitCode, pyRes.error ?? pyRes.stderr).toBe(0);
+      expect(pyRes.value).toEqual({ svg_ok: true, pdf_header: '%PDF-', pages: 1 });
+
+      // 3. Bash shell-to-interpreter bridge (`node -e`) also executes WIT PTC zero-JS-crossing
+      const bashBridgeRes = await cell.exec(
+        `node -e 'const r = await ptc.diagram.render_mermaid_svg({ source: "graph LR; B-->W;" }); console.log(r.ok && String(r.data).includes("<svg") ? "BASH_WIT_OK" : "FAIL");'`,
+        { runtime: 'bash' }
+      );
+      expect(bashBridgeRes.exitCode, bashBridgeRes.stderr).toBe(0);
+      expect(bashBridgeRes.stdout.trim()).toBe('BASH_WIT_OK');
+
+      // 4. Direct host `ptcBus.dispatch` fallback also works
+      const hostRes = await cell.ptcBus.dispatch({
+        tool: 'diagram.render_mermaid_svg',
+        namespace: 'diagram',
+        name: 'render_mermaid_svg',
+        args: { source: 'graph LR; X-->Y;' },
+        cwd: cell.workDir,
+      });
+      expect(hostRes?.ok).toBe(true);
+      if (hostRes?.ok && hostRes.kind === 'json') {
+        expect(String(hostRes.data)).toContain('<svg');
+      }
+
+      // 5. Reload engine preserves WIT PTC registrations; reset clears them cleanly
+      expect(cell.reloadWasmEngine()).toBe(true);
+      const afterReload = await cell.execJs(`
+        const r = await ptc.diagram.render_mermaid_svg({ source: 'graph LR; R-->OK;' });
+        return typeof r.data === 'string' && r.data.includes('<svg');
+      `);
+      expect(afterReload.exitCode).toBe(0);
+      expect(afterReload.value).toBe(true);
+
+      cell.resetWasip3();
+      expect(cell.ptc.listNamespaces()).not.toContain('diagram');
+      expect(cell.ptc.listNamespaces()).not.toContain('typst');
+    },
+    120_000
+  );
 });

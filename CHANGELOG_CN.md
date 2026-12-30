@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- **通过 N-API 暴露 WASI 0.3 强类型 WIT PTC 注册表并在 `loadToolbox` 自动注册 ToolPack WIT 接口（`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/core`）**：
+  - 在 `crates/nanocell-napi` 与 `@nanocell/native` 新增 `NativeWitPtcRegistry`，接入 `NativeEngine.execBash` / `execJs` / `execPy` 实现零 JS 往返的 Rust 侧 WIT 组件直调（完整支持 `stream<u8>`、`stream<string>`、`stream<list<string>>`），并提供宿主机侧 `invoke` 回退以兼容 `PtcToolBus.dispatch`。
+  - 在 `Nanocell`（`registerWasip3PtcFile`、`registerWasip3PtcBytes`、`unregisterWasip3PtcComponent`、`unregisterWasip3PtcNamespace`，并同步挂载至 `cell.ptc`）与 `loadToolbox()` 中自动注册声明了 `ptc.enabled = true` 的 ToolPack 组件（含 `extra_namespaces`，如 `render.wasm` 的 `nanocell:office/diagram@0.1.0`），自动接入 `cell.ptc` 类型桩、BM25 检索与 `~/nanocell/tools/*.{d.ts,pyi}`。
+
 ## [0.4.2] - 2026-12-30
 
 ### Added

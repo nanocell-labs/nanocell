@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use nanocell_core::{
-    CoreExecutor, QuickJsExecOptions, QuickJsExecResult,
+    CoreExecutor, NetworkPolicy, QuickJsExecOptions, QuickJsExecResult,
     exec_quickjs_with_catalog as core_exec_quickjs_with_catalog,
 };
 
@@ -15,6 +16,7 @@ use crate::in_process::{
 };
 use crate::ptc::NativePtcRegistry;
 use crate::vfs::NativeVfs;
+use crate::wit_ptc::{NativeWitPtcRegistry, wrap_ptc_handler_with_wit};
 
 const DEFAULT_NAPI_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_NAPI_MAX_STACK_BYTES: usize = 512 * 1024;
@@ -54,6 +56,7 @@ pub struct JsQuickJsExecOptions {
 
 define_js_script_exec_result!(JsQuickJsExecResult, QuickJsExecResult);
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_quickjs_exec(
     executor: Option<&CoreExecutor>,
     code: String,
@@ -61,6 +64,7 @@ pub(crate) async fn run_quickjs_exec(
     native_vfs: Option<&NativeVfs>,
     abort_handle: Option<&NativeScriptAbortHandle>,
     native_ptc: Option<&NativePtcRegistry>,
+    native_wit_ptc: Option<&NativeWitPtcRegistry>,
 ) -> Result<JsQuickJsExecResult> {
     let opts = opts.unwrap_or_default();
 
@@ -68,7 +72,7 @@ pub(crate) async fn run_quickjs_exec(
     let filename = opts.filename.unwrap_or_else(|| "agent-tool.js".to_string());
     let (stdout_cb, stdout_batcher) = make_batched_chunk_callback(opts.on_stdout_chunk);
     let (stderr_cb, stderr_batcher) = make_batched_chunk_callback(opts.on_stderr_chunk);
-    let ptc_handler = make_ptc_handler(opts.ptc_handler);
+    let js_ptc_handler = make_ptc_handler(opts.ptc_handler);
     let display_dir =
         normalize_display_tools_dir(opts.ptc_tools_display_dir.as_deref()).to_string();
     let ptc = resolve_ptc_exec_inputs(
@@ -78,7 +82,23 @@ pub(crate) async fn run_quickjs_exec(
         opts.ptc_usage_json.as_deref(),
         &display_dir,
     )?;
+    let allow_network = opts.allow_network.unwrap_or(true);
     let network_policy = parse_network_policy_json(opts.network_policy_json.as_deref())?;
+    let eff_net = network_policy
+        .clone()
+        .unwrap_or_else(|| Arc::new(NetworkPolicy::from_legacy_allow(allow_network)));
+    // Do NOT pass QuickJS's small JS heap cap (default 16 MiB) as the WASI component store limit;
+    // leaving `None` lets `NanocellEngine` apply its WASI elastic pool budget (default 256 MiB).
+    let ptc_handler = wrap_ptc_handler_with_wit(
+        native_wit_ptc,
+        executor.map(|e| Arc::clone(e.engine())),
+        native_vfs.map(NativeVfs::shared),
+        native_vfs.and_then(NativeVfs::device_policy),
+        eff_net,
+        None,
+        js_ptc_handler,
+        ptc.usage.clone(),
+    );
 
     let exec_opts = QuickJsExecOptions {
         language: opts.language.unwrap_or_else(|| "js".to_string()),
@@ -109,7 +129,7 @@ pub(crate) async fn run_quickjs_exec(
         on_stderr_chunk: stderr_cb,
         ptc_handler,
         abort_handle: abort_handle.map(NativeScriptAbortHandle::inner),
-        allow_network: opts.allow_network.unwrap_or(true),
+        allow_network,
         network_policy,
         network_blocks: None,
         wrap_async_iife: opts.wrap_async_iife.unwrap_or(true),
@@ -135,5 +155,5 @@ pub async fn exec_quickjs(
     abort_handle: Option<&NativeScriptAbortHandle>,
     native_ptc: Option<&NativePtcRegistry>,
 ) -> Result<JsQuickJsExecResult> {
-    run_quickjs_exec(None, code, opts, native_vfs, abort_handle, native_ptc).await
+    run_quickjs_exec(None, code, opts, native_vfs, abort_handle, native_ptc, None).await
 }
