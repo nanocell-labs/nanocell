@@ -534,19 +534,22 @@ unsafe fn read_guest_a64_insn_safe(
     is_mem32: bool,
 ) -> Option<u32> {
     let end = guest_va.checked_add(4)?;
-    if !gva_ptr.is_null() && gva_len >= (1u64 << 32) && !hw_perm_ptr.is_null() {
-        if end <= gva_len && end <= hw_va_limit {
-            let first_vpn = (guest_va >> 12) as usize;
-            let last_vpn = ((end - 1) >> 12) as usize;
-            if first_vpn < HW_PERM_FULL_BYTES
-                && last_vpn < HW_PERM_FULL_BYTES
-                && (unsafe { *hw_perm_ptr.add(first_vpn) } & 0x01) != 0
-                && (unsafe { *hw_perm_ptr.add(last_vpn) } & 0x01) != 0
-            {
-                return Some(u32::from_le(unsafe {
-                    ptr::read_unaligned(gva_ptr.add(guest_va as usize) as *const u32)
-                }));
-            }
+    if !gva_ptr.is_null()
+        && gva_len >= (1u64 << 32)
+        && !hw_perm_ptr.is_null()
+        && end <= gva_len
+        && end <= hw_va_limit
+    {
+        let first_vpn = (guest_va >> 12) as usize;
+        let last_vpn = ((end - 1) >> 12) as usize;
+        if first_vpn < HW_PERM_FULL_BYTES
+            && last_vpn < HW_PERM_FULL_BYTES
+            && (unsafe { *hw_perm_ptr.add(first_vpn) } & 0x01) != 0
+            && (unsafe { *hw_perm_ptr.add(last_vpn) } & 0x01) != 0
+        {
+            return Some(u32::from_le(unsafe {
+                ptr::read_unaligned(gva_ptr.add(guest_va as usize) as *const u32)
+            }));
         }
     }
     if !tlb_r_ptr.is_null() && !mem0_ptr.is_null() && mem0_safe_limit > 0 {
@@ -1121,10 +1124,10 @@ fn tier1_enabled() -> bool {
                 return false;
             }
         }
-        if let Ok(opt) = std::env::var("NANOCELL_OS_KWIR_OPT") {
-            if matches!(opt.trim(), "speed" | "speed-licm") {
-                return false;
-            }
+        if let Ok(opt) = std::env::var("NANOCELL_OS_KWIR_OPT")
+            && matches!(opt.trim(), "speed" | "speed-licm")
+        {
+            return false;
         }
         true
     })
@@ -1200,10 +1203,12 @@ fn tier1_worker_tx() -> Option<&'static mpsc::SyncSender<Tier1Job>> {
     static WORKER: OnceLock<Option<mpsc::SyncSender<Tier1Job>>> = OnceLock::new();
     WORKER
         .get_or_init(|| {
-            let mut tuning = NativeJitTuning::default();
-            tuning.full_hw_perm = true;
-            tuning.va_limit_is_4gib = true;
-            tuning.v1_tail_links = v1_tail_links_enabled();
+            let tuning = NativeJitTuning {
+                full_hw_perm: true,
+                va_limit_is_4gib: true,
+                v1_tail_links: v1_tail_links_enabled(),
+                ..Default::default()
+            };
             let mut recompiler = SpeedRecompiler::new(tuning).ok()?;
             let (tx, rx) = mpsc::sync_channel::<Tier1Job>(TIER1_QUEUE_CAP);
             let spawn_res = std::thread::Builder::new()
@@ -1282,12 +1287,12 @@ pub(crate) fn is_kwir_stream(bytes: &[u8]) -> bool {
 #[inline]
 fn fast_wire_hash64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
-    let mut chunks = bytes.chunks_exact(8);
-    for c in &mut chunks {
-        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_le_bytes(c);
         h = (h ^ w).wrapping_mul(0x0100_0000_01b3);
     }
-    for &b in chunks.remainder() {
+    for &b in remainder {
         h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
     h ^ (h >> 33)
@@ -1948,13 +1953,15 @@ impl AtomicNativeSlot {
 struct SendNativeCompiler(NativeJitCompiler);
 unsafe impl Send for SendNativeCompiler {}
 
+type KwirCacheBucket = Vec<(Box<[u8]>, CompiledNativeBlock)>;
+
 struct KwirCompilerState {
     compiler: Option<SendNativeCompiler>,
     /// Cached ISA/ABI/tuning fingerprint from `NativeJitCompiler::isa_abi_fingerprint()`
     /// used as the `<isa_abi_tag>` directory segment for `.kwbin` disk persistence.
     isa_abi_tag: Option<String>,
     /// Bounded per-vCPU content-addressed KWIR compile deduplication cache with FIFO eviction.
-    cache: FxHashMap<u64, Vec<(Box<[u8]>, CompiledNativeBlock)>>,
+    cache: FxHashMap<u64, KwirCacheBucket>,
     cache_order: VecDeque<(u64, usize)>,
     cache_bytes: usize,
     cache_max_bytes: usize,
@@ -2605,10 +2612,12 @@ impl KwirEngine {
             (blk, true, false)
         } else {
             if st.compiler.is_none() {
-                let mut tuning = NativeJitTuning::default();
-                tuning.full_hw_perm = true;
-                tuning.va_limit_is_4gib = true;
-                tuning.v1_tail_links = v1_tail_links_enabled();
+                let mut tuning = NativeJitTuning {
+                    full_hw_perm: true,
+                    va_limit_is_4gib: true,
+                    v1_tail_links: v1_tail_links_enabled(),
+                    ..Default::default()
+                };
                 if let Ok(opt) = std::env::var("NANOCELL_OS_KWIR_OPT") {
                     match opt.trim() {
                         "speed" => {
@@ -2883,10 +2892,10 @@ impl KwirEngine {
             enqueue_async_kwbin_persist(isa_tag, canon_sha256, flags, artifact.to_bytes());
         }
 
-        if let Some(job) = tier1_job {
-            if let Some(tx) = tier1_worker_tx() {
-                let _ = tx.try_send(job);
-            }
+        if let Some(job) = tier1_job
+            && let Some(tx) = tier1_worker_tx()
+        {
+            let _ = tx.try_send(job);
             // If `tier1_worker_tx()` is None or `try_send` returned `Err(Full(job))`,
             // `job` drops cleanly here (with `self.compiler` unlocked) and releases `old_fn`.
         }
@@ -3275,7 +3284,7 @@ impl KwirEngine {
                             dtlb_opt.is_none_or(|d| d.is_mem32),
                         );
                     }
-                    return (jl << 8) | 0;
+                    return jl << 8;
                 }
 
                 let cpu_rem_len = data_len.saturating_sub(cpu_off);
@@ -3319,7 +3328,7 @@ impl KwirEngine {
                                 entry_slot_idx,
                             );
                         }
-                        return (jl << 8) | 0;
+                        return jl << 8;
                     }
                 }
 
@@ -3360,7 +3369,7 @@ impl KwirEngine {
                                 entry_slot_idx,
                             );
                         }
-                        return (jl << 8) | 0;
+                        return jl << 8;
                     };
                     let Some(c_off) = cpu_off
                         .checked_add(eff_cur_off)
@@ -3373,7 +3382,7 @@ impl KwirEngine {
                                 entry_slot_idx,
                             );
                         }
-                        return (jl << 8) | 0;
+                        return jl << 8;
                     };
                     let ce = unsafe {
                         u32::from_le(ptr::read_unaligned(data_ptr.add(ce_off) as *const u32))
@@ -3453,7 +3462,7 @@ impl KwirEngine {
                                 entry_slot_idx,
                             );
                         }
-                        return (jl << 8) | 0;
+                        return jl << 8;
                     }
                     let mut ctx = NativeCtx::new_fast(
                         x_ptr,
@@ -4370,7 +4379,7 @@ mod tests {
         let ret_ro = mem_func
             .call(&mut store, (x_off as i64, cpu_off as i64, 0, 80))
             .unwrap();
-        assert_eq!(ret_ro, (80 << 8) | 0);
+        assert_eq!(ret_ro, 80 << 8);
         assert_eq!(read_u64_shared(&gva, 0x1000), 0x1234);
 
         // 3. `free_slot` invalidates both `native_slots[slot]` and any incoming `TailLink`.
@@ -4464,7 +4473,7 @@ mod tests {
             assert_eq!(
                 func.call(&mut store, (x_off as i64, cpu_off as i64, 0, 40))
                     .unwrap(),
-                (40 << 8) | 0
+                40 << 8
             );
 
             // Register op 14: a = tlb_r_off | (tlb_w_off << 32), b = is_mem32 | (dtlb_len << 32).
@@ -4492,7 +4501,7 @@ mod tests {
             assert_eq!(
                 func.call(&mut store, (x_off as i64, cpu_off as i64, 0, 40))
                     .unwrap(),
-                (40 << 8) | 0
+                40 << 8
             );
 
             // 3. SMC code-page store (`code_flag = 1 << 63`) -> hands back at op 0 without writing!
@@ -4505,7 +4514,7 @@ mod tests {
             assert_eq!(
                 func.call(&mut store, (x_off as i64, cpu_off as i64, 0, 40))
                     .unwrap(),
-                (40 << 8) | 0
+                40 << 8
             );
             assert_eq!(read_u64_shared(&mem0, (smc_host + 0x40) as usize), 0);
 
@@ -4660,9 +4669,11 @@ mod tests {
         assert!(matches!(table2.get(&mut store2, 3), Some(Ref::Func(None))));
     }
 
+    type V2TestMember<'a> = (&'a [u64], &'a [TestInst], u64, u16, u16);
+
     fn encode_kwir_v2(
         flags: u16,
-        members: &[(&[u64], &[TestInst], u64, u16, u16)],
+        members: &[V2TestMember<'_>],
     ) -> Vec<u8> {
         use kwemu_clif::{KWIR_V2_HEADER_SIZE, KWIR_V2_MEMBER_SIZE, KWIR_VERSION_V2};
         let n_members = members.len();
@@ -4774,7 +4785,7 @@ mod tests {
         let mut incoming_link = Box::new(TailLink {
             target_fn: old_fn,
             target_pc: 0x4000_0000,
-            entry_and_ninsn: 0u64 | (2u64 << 32),
+            entry_and_ninsn: 2u64 << 32,
             slot_word: (11u64 << 16) | 0x800b,
         });
         let link_ptr = (&mut *incoming_link as *mut TailLink) as usize;
@@ -4972,12 +4983,14 @@ mod tests {
                 direct_fds: &raw const kwir.direct_fds,
                 is_mem32: true,
             };
-            let mut ctx = NativeCtx::default();
-            ctx.x_ptr = regs.as_mut_ptr() as *mut u8;
-            ctx.guest_va_ptr = gva.as_mut_ptr();
-            ctx.hw_perm_ptr = hw_perm.as_ptr();
-            ctx.hw_va_limit = 0x2000;
-            ctx.syscall_host_data = (&raw mut host_ctx) as *mut std::ffi::c_void;
+            let mut ctx = NativeCtx {
+                x_ptr: regs.as_mut_ptr() as *mut u8,
+                guest_va_ptr: gva.as_mut_ptr(),
+                hw_perm_ptr: hw_perm.as_ptr(),
+                hw_va_limit: 0x2000,
+                syscall_host_data: (&raw mut host_ctx) as *mut std::ffi::c_void,
+                ..Default::default()
+            };
 
             // Non-FD syscall (e.g. getpid = 172) ALWAYS falls back (0) in nanocell-os!
             regs[8] = 172;
@@ -5211,7 +5224,7 @@ mod tests {
         let nx_a = read_nx(idx_a);
         assert_eq!(nx_a.target_fn, cur_fn_a, "megamorphic PIC miss must populate native_xfer");
         assert_eq!(nx_a.target_pc, pc_a);
-        assert_eq!(nx_a.entry_and_ninsn, 0u64 | (2u64 << 32));
+        assert_eq!(nx_a.entry_and_ninsn, 2u64 << 32);
         assert_eq!(nx_a.slot_word, u64::from((13u32 << 16) | 0x800d));
 
         // 3. Remove `pc_a` from host `xfer` and call D(pc_a) again: must stay 100% native via `native_xfer`!
@@ -5564,7 +5577,7 @@ mod tests {
         assert_eq!(
             f_nr.call(&mut store, (x_off as i64, cpu_off as i64, 0, 200))
                 .unwrap(),
-            (200 << 8) | 0
+            200 << 8
         );
         assert!(KWIR_COUNTERS.handback_host_non_ro_setup_fail.load(Ordering::Relaxed) >= 1);
 
@@ -5573,7 +5586,7 @@ mod tests {
         //    Layout: sizeof_block=32, block_op_off=0, block_tgen_off=8, tlb_x_off=0x400,
         //            xtlb_sets=16, sizeof_xtlb=16, xtlb_gen_off=8.
         kwir.register_chain_4(
-            0u64 | (8u64 << 32),
+            8u64 << 32,
             0x400u64 | (16u64 << 32),
             32u64 | (16u64 << 16) | (8u64 << 32),
         );
@@ -5636,7 +5649,7 @@ mod tests {
         assert_eq!(
             f_ro.call(&mut store, (x_off as i64, oob_cpu, 0, 150))
                 .unwrap(),
-            (150 << 8) | 0
+            150 << 8
         );
         assert!(KWIR_COUNTERS.handback_host_cur_entry_oob.load(Ordering::Relaxed) >= 1);
 
@@ -5787,7 +5800,7 @@ mod tests {
             .unwrap();
         write_u64_shared(&mem0, x_off + 256, code_page + 0x200);
         write_u64_shared(&mem0, x_off, 0x0000_003f_0000_0000); // unmapped data VA
-        assert_eq!(f_mem.call(&mut store, (x_off as i64, cpu_off as i64, 0, 50)).unwrap(), (50 << 8) | 0);
+        assert_eq!(f_mem.call(&mut store, (x_off as i64, cpu_off as i64, 0, 50)).unwrap(), 50 << 8);
         assert!(KWIR_COUNTERS.handback_mem_miss.load(Ordering::Relaxed) >= 1);
         assert!(KWIR_COUNTERS.handback_code0_mem_miss.load(Ordering::Relaxed) >= 1);
 
@@ -5797,7 +5810,7 @@ mod tests {
             1u64 | ((SW_DTLB_LEN as u64) << 32),
             0,
         );
-        assert_eq!(f_mem.call(&mut store, (x_off as i64, cpu_off as i64, 0, 50)).unwrap(), (50 << 8) | 0);
+        assert_eq!(f_mem.call(&mut store, (x_off as i64, cpu_off as i64, 0, 50)).unwrap(), 50 << 8);
         assert!(KWIR_COUNTERS.handback_mem_miss.load(Ordering::Relaxed) >= 2);
 
         // 2. `partial_handback` at `handback_op = 0` (code 0) AND `handback_op = 3` (code 3)
@@ -5829,7 +5842,7 @@ mod tests {
             .typed::<(i64, i64, i64, i64), i64>(&store)
             .unwrap();
         write_u64_shared(&mem0, x_off + 256, code_page + 0x100);
-        assert_eq!(f_ph0.call(&mut store, (x_off as i64, cpu_off as i64, 0, 60)).unwrap(), (60 << 8) | 0);
+        assert_eq!(f_ph0.call(&mut store, (x_off as i64, cpu_off as i64, 0, 60)).unwrap(), 60 << 8);
 
         let ph3_wire = encode_kwir_v1_exact(
             &ph_insts,
@@ -6072,7 +6085,7 @@ mod tests {
 
         // 8. `target_not_ro_sealed_skip` (register op15 so slot 56 is allowed, then closed D -> non-ro slot 56)
         kwir.register_chain_4(
-            0u64 | (8u64 << 32),
+            8u64 << 32,
             0x400u64 | (16u64 << 32),
             32u64 | (16u64 << 16) | (8u64 << 32),
         );
@@ -6309,7 +6322,7 @@ mod tests {
         let ret = func.call(&mut store, (0x1000, 0x2000, 0, 77)).unwrap();
         assert_eq!(
             ret,
-            (77 << 8) | 0,
+            77 << 8,
             "chain_opt.is_some() && chain_setup.is_none() must hand back 0 without executing native code"
         );
         assert_eq!(
@@ -6396,7 +6409,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             ret_before,
-            (50 << 8) | 0,
+            50 << 8,
             "null SW D-TLB pointers must hand back 0 when a linked SW-DTLB target exists"
         );
 
@@ -6803,10 +6816,12 @@ mod tests {
             assert_ne!(fn_t1, fn_t0, "slot 30 must upgrade to Tier-1 speed code");
             flush_pending_async_kwbin_writes();
         } else {
-            let mut tuning = NativeJitTuning::default();
-            tuning.full_hw_perm = true;
-            tuning.va_limit_is_4gib = true;
-            tuning.v1_tail_links = v1_tail_links_enabled();
+            let tuning = NativeJitTuning {
+                full_hw_perm: true,
+                va_limit_is_4gib: true,
+                v1_tail_links: v1_tail_links_enabled(),
+                ..Default::default()
+            };
             let mut recompiler = SpeedRecompiler::new(tuning).expect("SpeedRecompiler");
             let artifact = recompiler
                 .recompile_relocatable(&wire_hot)
