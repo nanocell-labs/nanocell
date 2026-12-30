@@ -47,6 +47,8 @@ export interface WasiRunResult {
   stdoutTruncated: boolean;
   stderrTruncated: boolean;
   stats: WasiExecStats;
+  networkBlockedCount?: number;
+  networkBlockedTargets?: readonly string[];
 }
 
 /**

@@ -169,6 +169,12 @@ export async function execBashScript(
         stderrTruncated: res.stderrTruncated,
         durationMs: res.stats.durationMs,
         ...(res.escalationHint !== undefined ? { escalationHint: res.escalationHint } : {}),
+        ...(res.networkBlockedCount !== undefined
+          ? { networkBlockedCount: res.networkBlockedCount }
+          : {}),
+        ...(res.networkBlockedTargets !== undefined
+          ? { networkBlockedTargets: res.networkBlockedTargets }
+          : {}),
       };
     }
 
@@ -189,6 +195,12 @@ export async function execBashScript(
       stdoutTruncated: res.stdoutTruncated,
       stderrTruncated: res.stderrTruncated,
       durationMs: res.stats.durationMs,
+      ...(res.networkBlockedCount !== undefined
+        ? { networkBlockedCount: res.networkBlockedCount }
+        : {}),
+      ...(res.networkBlockedTargets !== undefined
+        ? { networkBlockedTargets: res.networkBlockedTargets }
+        : {}),
     };
   } finally {
     ctx.bumpVfsEpoch?.();
@@ -589,6 +601,12 @@ export function createPolicyView(
               stderrTruncated: res.stderrTruncated,
               durationMs: res.stats.durationMs,
               ...(res.escalationHint !== undefined ? { escalationHint: res.escalationHint } : {}),
+              ...(res.networkBlockedCount !== undefined
+                ? { networkBlockedCount: res.networkBlockedCount }
+                : {}),
+              ...(res.networkBlockedTargets !== undefined
+                ? { networkBlockedTargets: res.networkBlockedTargets }
+                : {}),
             };
           }
 
@@ -620,6 +638,12 @@ export function createPolicyView(
             stdoutTruncated: res.stdoutTruncated,
             stderrTruncated: res.stderrTruncated,
             durationMs: res.stats.durationMs,
+            ...(res.networkBlockedCount !== undefined
+              ? { networkBlockedCount: res.networkBlockedCount }
+              : {}),
+            ...(res.networkBlockedTargets !== undefined
+              ? { networkBlockedTargets: res.networkBlockedTargets }
+              : {}),
           };
         } finally {
           ctx.bumpVfsEpoch?.();
