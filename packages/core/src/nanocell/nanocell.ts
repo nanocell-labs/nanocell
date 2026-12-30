@@ -12,6 +12,7 @@ import {
   type JsAotLoadStats,
   type JsEngineOptions,
   type JsRegisterWasmOptions,
+  type OsSandboxStatus,
   type RegisterWitPtcOptions,
   type RegisterWitPtcResult,
 } from '@nanocell/native';
@@ -73,7 +74,6 @@ import {
 } from '../toolbox-loader.js';
 import {
   DEFAULT_OS_SANDBOX_BACKEND,
-  DEFAULT_OS_SANDBOX_MODULE,
   OsSandboxUnavailableError,
   isOsSandboxRuntimeInstance,
   loadOsSandboxRuntime,
@@ -125,7 +125,6 @@ import {
 interface ParsedOsState {
   disabled: boolean;
   available: boolean;
-  moduleSpecifier: string;
   factory?: OsSandboxRuntimeFactory;
   runtimeOpts: NanocellOsRuntimeOpts;
   ownsInstance: boolean;
@@ -140,7 +139,6 @@ function parseOsConfig(
     return {
       disabled: true,
       available: false,
-      moduleSpecifier: DEFAULT_OS_SANDBOX_MODULE,
       runtimeOpts: {},
       ownsInstance: false,
       initialInstance: null,
@@ -150,14 +148,12 @@ function parseOsConfig(
     return {
       disabled: false,
       available: true,
-      moduleSpecifier: DEFAULT_OS_SANDBOX_MODULE,
       runtimeOpts: {},
       ownsInstance: false,
       initialInstance: osCfg,
     };
   }
   const disabled = osCfg?.enabled === false;
-  const moduleSpecifier = osCfg?.moduleSpecifier ?? DEFAULT_OS_SANDBOX_MODULE;
   const factory = osCfg?.factory;
   const effectiveDistro =
     osCfg?.distro ?? process.env.NANOCELL_OS_DISTRO?.trim() ?? 'debian';
@@ -181,25 +177,32 @@ function parseOsConfig(
     backend: osCfg?.backend ?? DEFAULT_OS_SANDBOX_BACKEND,
     native: osCfg?.native,
     memoryMiB: osCfg?.memoryMiB,
+    cpus: osCfg?.cpus,
     distro: osCfg?.distro,
     distroCacheDir: defaultDistroCacheDir,
+    cacheDir: osCfg?.cacheDir ?? explicitStoragePaths?.cacheDir,
+    dataDir: osCfg?.dataDir ?? explicitStoragePaths?.dataDir,
+    bundlePath: osCfg?.bundlePath,
+    distroPath: osCfg?.distroPath,
+    artifactBaseUrl: osCfg?.artifactBaseUrl,
+    offline: osCfg?.offline,
     network: osCfg?.network,
+    networkPolicy: osCfg?.networkPolicy,
     persist: defaultPersist,
     jit: osCfg?.jit,
-    kernelOptions: osCfg?.kernelOptions,
+    swapMiB: osCfg?.swapMiB,
+    swapCacheDir: osCfg?.swapCacheDir,
   };
   const available =
     !disabled &&
     (Boolean(factory) ||
       resolveOsSandboxBackend(runtimeOpts.backend, {
-        moduleSpecifier,
         native: runtimeOpts.native,
       }) !== null);
 
   return {
     disabled,
     available,
-    moduleSpecifier,
     factory,
     runtimeOpts,
     ownsInstance: true,
@@ -212,8 +215,8 @@ function parseOsConfig(
  * - Authority state: Rust `NativeVfsAdapter` (SQLite / CoW Overlay / MountVfs / virtual layers)
  * - Capability & microkernel layer: `@nanocell/wasi-host` (`PolicyVfs`, `HostCommandBus`, `PtcToolBus`, `AuditLog`)
  * - Core Sandbox: Rust QuickJS-NG + Oxc (`QuickJsRuntime`), Monty Python 3 (`MontyRuntime`), and
- *   Wasmtime 51 Brush Bash 5 + `@nanocell/toolbox` WASI 0.3 base tools (`BrushRuntime`) with direct Rust shell-to-interpreter & WIT PTC bridges
- * - OS Sandbox (optional fallback): `@nanocell/runtime-wasm-os` / `NativeOsSandboxRuntime` / `DockerRuntime`
+ *   Wasmtime 52 Brush Bash 5 + `@nanocell/toolbox` WASI 0.3 base tools (`BrushRuntime`) with direct Rust shell-to-interpreter & WIT PTC bridges
+ * - OS Sandbox (optional fallback): Pure-Rust `crates/nanocell-os` (`NativeRustOsSandbox`) / `NativeOsSandboxRuntime` / `DockerRuntime`
  */
 export class Nanocell {
   /** Raw host-privileged VFS backing this sandbox (bypasses `PolicyVfs`). Prefer `cell.fs` for normal operations. */
@@ -301,6 +304,26 @@ export class Nanocell {
       available: this.osState.available,
       get booted(): boolean {
         return getBooted();
+      },
+      status: (): OsSandboxStatus | undefined => this._os?.status?.(),
+      boot: async (): Promise<OsSandboxStatus | undefined> => {
+        const rt = await this.resolveOsRuntime();
+        if (rt.boot) {
+          await rt.boot();
+        }
+        return rt.status?.();
+      },
+      warmup: async (): Promise<OsSandboxStatus | undefined> => {
+        const rt = await this.resolveOsRuntime();
+        if (rt.warmup) {
+          await rt.warmup();
+        }
+        return rt.status?.();
+      },
+      stop: async (): Promise<void> => {
+        if (this._os) {
+          await this._os.stop();
+        }
       },
       runtime: () => this.resolveOsRuntime(),
       exec: (commandOrArgv, execOpts) => this.execInOs(commandOrArgv, execOpts),
@@ -597,7 +620,7 @@ export class Nanocell {
 
   private async resolveOsRuntime(): Promise<OsSandboxRuntimeLike> {
     if (this.osState.disabled) {
-      throw new OsSandboxUnavailableError('disabled', this.osState.moduleSpecifier);
+      throw new OsSandboxUnavailableError('disabled');
     }
     if (this._os) {
       return this._os;
@@ -619,14 +642,13 @@ export class Nanocell {
         homeDir: this.homeDir,
         ...(Object.keys(extraMounts).length > 0 ? { extraMounts } : {}),
         resolveVfsMounts: () => this.storage.listAllVfsMounts(),
-        resolveVfsEpoch: () => this.storage.vfsEpoch,
         onAudit: this.auditSink,
         ...this.osState.runtimeOpts,
       };
       this._osLoading = (async () => {
         const instance = this.osState.factory
           ? await this.osState.factory(this.host, runtimeOpts)
-          : await loadOsSandboxRuntime(this.host, runtimeOpts, this.osState.moduleSpecifier);
+          : await loadOsSandboxRuntime(this.host, runtimeOpts);
         this._os = instance;
         return instance;
       })().finally(() => {

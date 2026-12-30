@@ -6,11 +6,19 @@
 
 ## [Unreleased]
 
+### BREAKINGCHANGE:
+
+- **BREAKINGCHANGE: 以纯 Rust N-API `crates/nanocell-os` 全面取代废弃的旧 JS `@nanocell/runtime-wasm-os`（`@nanocell/native`、`@nanocell/core`、`crates/nanocell-napi`）**：
+  - 移除废弃包 `packages/runtime-wasm-os`、相关导出（`DEFAULT_OS_SANDBOX_MODULE`、`isOsSandboxPackageAvailable`、`isWasmOsRuntimeSupported`、`loadDefaultOsSandboxRuntime`）、`os.moduleSpecifier`、`os.kernelOptions` 以及 CLI 的 Node.js 24+ JSPI 重启兼容逻辑。
+  - `loadOsSandboxRuntime` 与 `createNanocell({ os })` 的 `wasm-os` 后端现直接由 `@nanocell/native` 暴露的纯 Rust `NativeRustOsSandbox` 驱动（基于 Wasmtime 52 + Cranelift JIT 运行 `@nanocell/unkernel@0.4.0` / `kwemu v0.4.0`，9P2000.L 直连 `SharedVfs`/`PolicyVfs`，SLiRP NAT 直连 `NetworkPolicy`），在 Node.js 22.18+ 上免 JSPI 开箱即用。下游项目可直接从 `package.json` 移除 `@nanocell/runtime-wasm-os` 依赖。
+
 ### Added
 
 - **通过 N-API 暴露 WASI 0.3 强类型 WIT PTC 注册表并在 `loadToolbox` 自动注册 ToolPack WIT 接口（`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/core`）**：
   - 在 `crates/nanocell-napi` 与 `@nanocell/native` 新增 `NativeWitPtcRegistry`，接入 `NativeEngine.execBash` / `execJs` / `execPy` 实现零 JS 往返的 Rust 侧 WIT 组件直调（完整支持 `stream<u8>`、`stream<string>`、`stream<list<string>>`），并提供宿主机侧 `invoke` 回退以兼容 `PtcToolBus.dispatch`。
   - 在 `Nanocell`（`registerWasip3PtcFile`、`registerWasip3PtcBytes`、`unregisterWasip3PtcComponent`、`unregisterWasip3PtcNamespace`，并同步挂载至 `cell.ptc`）与 `loadToolbox()` 中自动注册声明了 `ptc.enabled = true` 的 ToolPack 组件（含 `extra_namespaces`，如 `render.wasm` 的 `nanocell:office/diagram@0.1.0`），自动接入 `cell.ptc` 类型桩、BM25 检索与 `~/nanocell/tools/*.{d.ts,pyi}`。
+- **向 `@nanocell/native` 与 `@nanocell/core` 暴露纯 Rust `crates/nanocell-os` 控制与能力查询接口**：
+  - 新增导出 `NativeRustOsSandbox`、`isWasmOsCompiled`、`detectOsCapabilities`、`detectNativeOsDriver`、`resolveNativeOsBackend`，并在 `cell.os` 新增 `status()`、`boot()`、`warmup()`、`stop()`。
 
 ## [0.4.2] - 2026-12-30
 

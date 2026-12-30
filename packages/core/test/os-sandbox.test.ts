@@ -5,10 +5,11 @@ import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import {
   HostTimeoutError,
+  NativeRustOsSandbox,
   OsSandboxUnavailableError,
   createNanocell,
-  isOsSandboxPackageAvailable,
-  isWasmOsRuntimeSupported,
+  detectOsCapabilities,
+  isWasmOsCompiled,
   resolveOsSandboxBackend,
 } from '../src/index.js';
 import {
@@ -197,11 +198,14 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
     };
     expect(resolveOsSandboxBackend('native', { native: unavailableNative })).toBeNull();
     expect(resolveOsSandboxBackend('auto', { native: unavailableNative })).toBe(
-      isWasmOsRuntimeSupported() && isOsSandboxPackageAvailable() ? 'wasm-os' : null
+      isWasmOsCompiled() ? 'wasm-os' : null
     );
-    expect(isWasmOsRuntimeSupported('22.18.0', { Suspending: () => {}, promising: () => {} })).toBe(false);
-    expect(isWasmOsRuntimeSupported('24.0.0', {})).toBe(false);
-    expect(isWasmOsRuntimeSupported('24.0.0', { Suspending: () => {}, promising: () => {} })).toBe(true);
+    const caps = detectOsCapabilities();
+    expect(Array.isArray(caps.backends)).toBe(true);
+    if (isWasmOsCompiled()) {
+      expect(caps.backends).toContain('wasm-os');
+      expect(resolveOsSandboxBackend('wasm-os')).toBe('wasm-os');
+    }
     if (seatbeltDetected) {
       expect(resolveOsSandboxBackend('native', { native: { driver: 'seatbelt' } })).toBe('native');
       expect(resolveOsSandboxBackend('auto', { native: { driver: 'seatbelt' } })).toBe('native');
@@ -219,6 +223,19 @@ describe('Native OS Sandbox Runtime (bwrap + Seatbelt)', () => {
       (await cell.os.runtime().catch((error: unknown) => error)) instanceof
         OsSandboxUnavailableError
     ).toBe(true);
+
+    if (isWasmOsCompiled()) {
+      await using wasmCell = createNanocell({
+        os: { backend: 'wasm-os', distro: 'busybox' },
+      });
+      expect(wasmCell.os.available).toBe(true);
+      expect(wasmCell.os.booted).toBe(false);
+      const rt = await wasmCell.os.runtime();
+      expect(rt).toBeInstanceOf(NativeRustOsSandbox);
+      const st = wasmCell.os.status();
+      expect(st?.backend).toBe('wasm-os');
+      expect(st?.booted).toBe(false);
+    }
   });
 
   it.runIf(seatbeltDetected)(

@@ -4,6 +4,7 @@ pub mod devices;
 pub mod engine;
 pub mod in_process;
 pub mod monty;
+pub mod os;
 pub mod ptc;
 pub mod quickjs;
 pub mod vfs;
@@ -43,6 +44,11 @@ pub use in_process::{
     get_builtin_stdlib_files, parse_ptc_tools_json, render_ptc_all, render_ptc_namespace,
 };
 pub use monty::{JsMontyExecOptions, JsMontyExecResult, exec_monty};
+pub use os::{
+    JsOsExecOptions, JsOsExecResult, JsOsExtraMount, JsOsFsPolicyOverride, NativeOsSandboxHandle,
+    detect_native_os_driver, detect_os_capabilities_json, is_wasm_os_compiled,
+    resolve_os_backend_name,
+};
 pub use ptc::{JsResolvedPtcSpec, NativePtcRegistry};
 pub use quickjs::{JsQuickJsExecOptions, JsQuickJsExecResult, exec_quickjs};
 pub use vfs::{

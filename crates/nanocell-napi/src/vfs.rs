@@ -278,7 +278,7 @@ impl From<FsAuditEvent> for JsPolicyAuditEvent {
     }
 }
 
-fn parse_access_level(s: &str) -> Result<FsAccessLevel> {
+pub(crate) fn parse_access_level(s: &str) -> Result<FsAccessLevel> {
     match s {
         "rw" => Ok(FsAccessLevel::Rw),
         "ro" => Ok(FsAccessLevel::Ro),

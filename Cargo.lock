@@ -1788,8 +1788,10 @@ dependencies = [
 name = "nanocell-napi"
 version = "0.4.2"
 dependencies = [
+ "nanocell-common",
  "nanocell-core",
  "nanocell-engine",
+ "nanocell-os",
  "nanocell-vfs",
  "napi",
  "napi-build",

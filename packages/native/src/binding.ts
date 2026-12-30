@@ -437,6 +437,68 @@ export interface NativeWitPtcRegistryHandle {
   ): Promise<JsPtcToolResponse | null>;
 }
 
+export interface JsOsExtraMount {
+  guestPath: string;
+  vfsPrefix: string;
+}
+
+export interface JsOsFsPolicyOverride {
+  defaultAccess?: 'rw' | 'ro' | 'list' | 'deny' | string;
+  rules?: JsFsPolicyRule[];
+}
+
+export interface JsOsExecOptions {
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  stdin?: Buffer | string;
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+  captureOutput?: boolean;
+  atomic?: boolean;
+  rollbackOnNonZeroExit?: boolean;
+  allowNetwork?: boolean;
+  networkPolicyJson?: string;
+  policyOverride?: JsOsFsPolicyOverride;
+  extraMounts?: JsOsExtraMount[];
+  cliCommands?: string[];
+  onStdoutChunk?: (chunk: Buffer) => void;
+  onStderrChunk?: (chunk: Buffer) => void;
+  hostHandler?: (
+    req: JsHostCommandRequest
+  ) => Promise<JsHostCommandResponse | null | undefined>;
+}
+
+export interface JsOsExecResult {
+  exitCode: number;
+  signal?: number | null;
+  stdoutBytes: Buffer;
+  stderrBytes: Buffer;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  timedOut: boolean;
+  aborted: boolean;
+  durationMs: number;
+  networkBlockedCount: number;
+  networkBlockedTargets: string[];
+}
+
+export interface NativeOsSandboxHandleBinding {
+  isBooted(): boolean;
+  statusJson(): string;
+  setNetworkPolicy(networkPolicyJson?: string, allowNetwork?: boolean): void;
+  syncExtraMounts(extraMounts: JsOsExtraMount[]): void;
+  boot(extraMounts?: JsOsExtraMount[]): Promise<string>;
+  warmup(extraMounts?: JsOsExtraMount[]): Promise<string>;
+  stop(): Promise<string>;
+  exec(
+    commandOrArgv: string | string[],
+    opts?: JsOsExecOptions,
+    execVfs?: NativeVfsHandle,
+    abortHandle?: NativeScriptAbortHandleBinding
+  ): Promise<JsOsExecResult>;
+}
+
 export interface NativeEngineHandle {
   createAbortHandle(): NativeAbortHandleBinding;
   listCommands(): string[];
@@ -629,7 +691,23 @@ export interface NativeAddonBinding {
     maxConcurrent?: number,
     defaultMaxBinaryInputBytes?: number
   ) => NativeWitPtcRegistryHandle;
+  NativeOsSandboxHandle: new (
+    defaultVfs: NativeVfsHandle,
+    rawVfs: NativeVfsHandle,
+    configJson: string,
+    workDir: string,
+    homeDir?: string,
+    networkPolicyJson?: string
+  ) => NativeOsSandboxHandleBinding;
   getToolboxMetadata(wasmDir?: string): JsToolboxMetadata;
+  isWasmOsCompiled(): boolean;
+  detectOsCapabilitiesJson(): string;
+  detectNativeOsDriver(
+    driver?: string,
+    bwrapBinary?: string,
+    seatbeltBinary?: string
+  ): string | null;
+  resolveOsBackendName(backend?: string, nativeConfigJson?: string): string | null;
   execQuickjs(
     code: string,
     opts?: JsQuickJsExecOptions,

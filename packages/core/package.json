@@ -27,16 +27,7 @@
     "@nanocell/vfs": "workspace:*",
     "@nanocell/wasi-host": "workspace:*"
   },
-  "peerDependencies": {
-    "@nanocell/runtime-wasm-os": "workspace:*"
-  },
-  "peerDependenciesMeta": {
-    "@nanocell/runtime-wasm-os": {
-      "optional": true
-    }
-  },
   "devDependencies": {
-    "@nanocell/runtime-wasm-os": "workspace:*",
     "@nanocell/toolbox-office": "^0.3.14",
     "@nanocell/toolbox-typst": "^0.3.14"
   },

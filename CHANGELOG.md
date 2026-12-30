@@ -6,11 +6,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### BREAKINGCHANGE:
+
+- **BREAKINGCHANGE: Replace legacy JS `@nanocell/runtime-wasm-os` with pure-Rust N-API `crates/nanocell-os` (`@nanocell/native`, `@nanocell/core`, `crates/nanocell-napi`)**:
+  - Removed the deprecated `packages/runtime-wasm-os` package, `DEFAULT_OS_SANDBOX_MODULE`, `isOsSandboxPackageAvailable`, `isWasmOsRuntimeSupported`, `loadDefaultOsSandboxRuntime`, `os.moduleSpecifier`, `os.kernelOptions`, and the Node.js 24+ JSPI CLI re-exec workaround.
+  - `loadOsSandboxRuntime` and `createNanocell({ os })` now run the `wasm-os` backend directly through pure-Rust `crates/nanocell-os` exposed via `NativeRustOsSandbox` (`@nanocell/unkernel@0.4.0` / `kwemu v0.4.0` on Wasmtime 52 with Cranelift JIT, 9P2000.L over `SharedVfs`/`PolicyVfs`, and SLiRP `NetworkPolicy`) across Node.js 22.18+ with zero Node.js JSPI requirement. Remove `@nanocell/runtime-wasm-os` from downstream `package.json` dependencies.
+
 ### Added
 
 - **Expose WASI 0.3 Typed WIT PTC Registry over N-API and Auto-Register ToolPack WIT Interfaces (`crates/nanocell-napi`, `@nanocell/native`, `@nanocell/core`)**:
   - Added `NativeWitPtcRegistry` in `crates/nanocell-napi` and `@nanocell/native`, wired into `NativeEngine.execBash` / `execJs` / `execPy` for zero-JS-crossing Rust execution of WIT-exporting WASI 0.3 components (supporting `stream<u8>`, `stream<string>`, and `stream<list<string>>`), plus host `invoke` fallback for direct `PtcToolBus.dispatch` calls.
   - Updated `Nanocell` (`registerWasip3PtcFile`, `registerWasip3PtcBytes`, `unregisterWasip3PtcComponent`, `unregisterWasip3PtcNamespace`, mirrored on `cell.ptc`) and `loadToolbox()` to automatically register components declaring `ptc.enabled = true` (including `extra_namespaces`, e.g. `nanocell:office/diagram@0.1.0` on `render.wasm`) into `cell.ptc` stubs, BM25 search, and `~/nanocell/tools/*.{d.ts,pyi}`.
+- **Expose Pure-Rust `crates/nanocell-os` Controls & Diagnostics via `@nanocell/native` and `@nanocell/core`**:
+  - Exported `NativeRustOsSandbox`, `isWasmOsCompiled`, `detectOsCapabilities`, `detectNativeOsDriver`, and `resolveNativeOsBackend`, and added `cell.os.status()`, `cell.os.boot()`, `cell.os.warmup()`, and `cell.os.stop()`.
 
 ## [0.4.2] - 2026-12-30
 

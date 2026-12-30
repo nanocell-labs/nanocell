@@ -294,6 +294,7 @@ export async function execRouted(
       atomic: opts.atomic,
       rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
       allowNetwork: opts.allowNetwork ?? ctx.defaultNetwork,
+      networkPolicy: opts.networkPolicy,
       onStdoutChunk: opts.onStdoutChunk,
       onStderrChunk: opts.onStderrChunk,
     });
@@ -528,6 +529,7 @@ export function createPolicyView(
           rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
           policyOverride: effectivePolicy,
           allowNetwork: effectiveAllowNetwork,
+          networkPolicy: opts.networkPolicy,
           onStdoutChunk: opts.onStdoutChunk,
           onStderrChunk: opts.onStderrChunk,
         });

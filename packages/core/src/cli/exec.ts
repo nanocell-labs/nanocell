@@ -3,7 +3,6 @@ import * as path from 'node:path';
 import { HostAbortedError, type NanocellConfigFile, type RequestedRuntime } from '../index.js';
 import type { ParsedCli } from './args.js';
 import {
-  ensureJspiIfNeeded,
   isBrokenPipeError,
   openPersistedSandbox,
   readAllStdin,
@@ -67,14 +66,6 @@ export async function handleExecSubcommand(
       jsLanguage = effectiveRuntime;
     }
   }
-
-  // Re-exec with JSPI (if needed for Wasm-Linux OS Sandbox) BEFORE reading process.stdin so piped stdin is preserved!
-  ensureJspiIfNeeded({
-    ...parsed,
-    runtime: effectiveRuntime,
-    noOs: effectiveNoOs,
-    osBackend: effectiveOsBackend,
-  });
 
   const stdinIsPiped = !process.stdin.isTTY;
   let script = resolvedFilePath ? fs.readFileSync(resolvedFilePath, 'utf8') : parsed.payload;
