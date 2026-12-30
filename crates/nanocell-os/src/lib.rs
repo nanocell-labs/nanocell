@@ -33,7 +33,8 @@ pub use vfs_sync::{DerivedHostPolicyPaths, VfsStageMirror, derive_host_policy_pa
 #[cfg(feature = "wasm-os")]
 pub use wasm_os::{
     ENV_KERNEL_VARIANT, ENV_LAZY_EROFS, KernelVariant, P9ProfileSnapshot, SwapDiskStatsSnapshot,
-    WasmOsSandbox, WasmOsSandboxParams, lazy_erofs_enabled_from_env,
+    WasmOsSandbox, WasmOsSandboxParams, dump_kwir_stats_summary, dump_kwir_stats_summary_labeled,
+    enable_kwir_stats, is_kwir_stats_enabled, lazy_erofs_enabled_from_env, reset_kwir_stats,
 };
 
 /// Detect whether the Wasm-Linux (`wasm-os`) backend is compiled into this binary.

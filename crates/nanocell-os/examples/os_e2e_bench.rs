@@ -29,6 +29,7 @@ use nanocell_common::{NetworkPolicy, SharedVfs, new_shared_vfs};
 use nanocell_os::{
     JitStatsSnapshot, OsCommand, OsExecRequest, OsFsPolicy, OsPersistSetting, P9ProfileSnapshot,
     VfsStageMirror, WasmOsConfig, WasmOsSandbox, WasmOsSandboxParams,
+    dump_kwir_stats_summary_labeled, enable_kwir_stats, is_kwir_stats_enabled, reset_kwir_stats,
 };
 use nanocell_vfs::{
     FsAccessLevel, FsPolicyRule, MemoryVfs, MkdirOptions, MountVfs, OverlayVfs, OverlayVfsOptions,
@@ -47,6 +48,7 @@ struct CliArgs {
     json_out: Option<PathBuf>,
     json_only: bool,
     skip_debian: bool,
+    stats: bool,
     rounds: usize,
 }
 
@@ -58,6 +60,7 @@ fn parse_args() -> CliArgs {
         json_out: None,
         json_only: false,
         skip_debian: false,
+        stats: false,
         rounds: 5,
     };
     let mut it = std::env::args().skip(1);
@@ -69,6 +72,7 @@ fn parse_args() -> CliArgs {
             "--json-out" => cli.json_out = it.next().map(PathBuf::from),
             "--json-only" => cli.json_only = true,
             "--skip-debian" => cli.skip_debian = true,
+            "--stats" => cli.stats = true,
             "--rounds" => {
                 if let Some(v) = it.next().and_then(|s| s.parse::<usize>().ok()) {
                     cli.rounds = v.max(1);
@@ -77,7 +81,7 @@ fn parse_args() -> CliArgs {
             "--help" | "-h" => {
                 eprintln!(
                     "Usage: os_e2e_bench [--bundle PATH] [--distro-path PATH] [--cache-dir DIR] \
-                     [--json-out PATH] [--json-only] [--skip-debian] [--rounds N]"
+                     [--json-out PATH] [--json-only] [--skip-debian] [--stats] [--rounds N]"
                 );
                 std::process::exit(0);
             }
@@ -4873,6 +4877,13 @@ fn format_markdown_summary(r: &OsE2eBenchReport) -> String {
 
 fn main() {
     let cli = parse_args();
+    if cli.stats {
+        enable_kwir_stats();
+    }
+    let kwir_stats = cli.stats || is_kwir_stats_enabled();
+    if kwir_stats {
+        reset_kwir_stats();
+    }
     let Some(bundle_path) = discover_bundle(cli.bundle_path.as_deref()) else {
         eprintln!("ERROR: unkernel.wasm bundle not found. Pass --bundle <path>.");
         std::process::exit(1);
@@ -5038,6 +5049,10 @@ fn main() {
         multi_vm_4x_wall_ms,
         multi_vm_4x_per_vm_ms,
     };
+    if kwir_stats {
+        dump_kwir_stats_summary_labeled("1. Boot & Snapshot");
+        reset_kwir_stats();
+    }
 
     // -------------------------------------------------------------------------
     // 2 & 3 & 4b: Main Long-Lived VM (Production Stacked VFS)
@@ -5178,6 +5193,10 @@ fn main() {
     };
 
     // 3. Guest Syscall & Compute Micro-Benchmarks
+    if kwir_stats {
+        dump_kwir_stats_summary_labeled("2. Command & kwtty");
+        reset_kwir_stats();
+    }
     eprintln!("[3/5] Guest Syscall & Compute Micro-Benchmarks...");
     // Copy static ELFs into guest /tmp (tmpfs) so execve doesn't add 9P fetch jitter.
     let cp_out = sb
@@ -5318,6 +5337,10 @@ fn main() {
     };
 
     // 4b. Guest 9P Metadata & I/O Burst
+    if kwir_stats {
+        dump_kwir_stats_summary_labeled("3. Guest Syscalls & CPU Compute");
+        reset_kwir_stats();
+    }
     eprintln!("[4/5] VFS / VfsStageMirror / 9P2000.L / SqliteCowDisk...");
     sb.set_p9_profiling(true);
     let mnt_out = sb
@@ -5415,6 +5438,9 @@ fn main() {
     };
 
     // 5. Memory Footprint Summary
+    if kwir_stats {
+        dump_kwir_stats_summary_labeled("4. 9P, Real-World & Debian");
+    }
     eprintln!("[5/5] Finalizing RSS & Report...");
     let mem_end = sample_memory("5. Post-suite final");
     mem_samples.push(mem_end.clone());

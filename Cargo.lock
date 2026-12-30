@@ -1426,6 +1426,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kwemu-clif"
+version = "0.4.1"
+source = "git+https://github.com/nanocell-labs/kwemu.git?rev=ba74f22a42a5575309945cb4b6598e346c3c3cf6#ba74f22a42a5575309945cb4b6598e346c3c3cf6"
+dependencies = [
+ "cranelift-codegen",
+]
+
+[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1814,6 +1822,7 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
+ "kwemu-clif",
  "libc",
  "lz4_flex",
  "nanocell-common",

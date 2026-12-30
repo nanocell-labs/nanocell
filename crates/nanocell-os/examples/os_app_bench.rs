@@ -1,7 +1,8 @@
 use nanocell_common::{NetworkPolicy, SharedVfs, new_shared_vfs};
 use nanocell_os::{
     OsCommand, OsExecRequest, OsFsPolicy, OsPersistSetting, WasmOsConfig, WasmOsSandbox,
-    WasmOsSandboxParams,
+    WasmOsSandboxParams, dump_kwir_stats_summary_labeled, enable_kwir_stats,
+    is_kwir_stats_enabled, reset_kwir_stats,
 };
 use nanocell_vfs::{MemoryVfs, MkdirOptions, Vfs};
 use serde_json::json;
@@ -43,6 +44,30 @@ fn new_mem_work_vfs() -> SharedVfs {
 }
 
 fn main() {
+    let mut stats_flag = false;
+    for arg in env::args().skip(1) {
+        match arg.as_str() {
+            "--stats" => stats_flag = true,
+            "--help" | "-h" => {
+                eprintln!(
+                    "Usage: ROUNDS=N [BUNDLE=PATH EROFS=PATH] APP_OUT=PATH os_app_bench [--stats]"
+                );
+                return;
+            }
+            other => {
+                eprintln!("Unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if stats_flag {
+        enable_kwir_stats();
+    }
+    let kwir_stats = stats_flag || is_kwir_stats_enabled();
+    if kwir_stats {
+        reset_kwir_stats();
+    }
+
     let samples: usize = env::var("ROUNDS").unwrap().parse().unwrap();
     assert!(samples > 0);
     let tmp = tempfile::tempdir().unwrap();
@@ -85,6 +110,10 @@ fn main() {
                 .exit_code,
             0
         );
+        if kwir_stats {
+            dump_kwir_stats_summary_labeled("boot");
+            reset_kwir_stats();
+        }
         sb
     });
     let apps: BTreeMap<String, String> =
@@ -92,6 +121,9 @@ fn main() {
     let mut results = BTreeMap::new();
     let expected = apps.len();
     for (name, script) in apps {
+        if kwir_stats {
+            reset_kwir_stats();
+        }
         let mut times = Vec::new();
         for _ in 0..=samples {
             let cmd = format!(
@@ -126,6 +158,9 @@ fn main() {
                 break;
             }
             times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        if kwir_stats {
+            dump_kwir_stats_summary_labeled(&name);
         }
         if times.len() == samples + 1 {
             let first = times.remove(0);

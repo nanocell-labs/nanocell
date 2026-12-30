@@ -89,8 +89,15 @@ const CAP_NO_GROW: i32 = 1 << 21; // 2097152
 /// I/O, only 1 guest vCPU runs A64 code, so `kwemu` safely elides guest SMP `0xfe`
 /// atomics/fences, enables `memoSymLoad` CSE, and skips cross-CPU `epoch_ptr` polling.
 const CAP_UP: i32 = 1 << 22; // 4194304
+/// Phase 2 direct `KWIR` v1/v2 SSA IR wire -> Cranelift native machine code JIT
+/// (`kwemu` cap `1 << 23`, `kwemu-clif`), bypassing Wasm emission & Wasmtime instantiation.
+const CAP_IR_WIRE: i32 = 1 << 23; // 8388608
 #[cfg(test)]
 const WARM_FLAG: i32 = 1;
+
+/// Environment toggle for Phase 2 `KWIR` direct native JIT (`0|1`, default ON on Unix
+/// when supported by the active memory/MMU mode).
+pub const ENV_IR_WIRE: &str = "NANOCELL_OS_IR_WIRE";
 
 fn parse_env_bool(val: Option<&str>, default: bool) -> bool {
     let Some(raw) = val else {
@@ -128,6 +135,18 @@ fn no_warm_enabled() -> bool {
 
 fn no_grow_enabled() -> bool {
     parse_env_bool(std::env::var("NANOCELL_OS_NO_GROW").ok().as_deref(), false)
+}
+
+fn ir_wire_enabled() -> bool {
+    cfg!(any(unix, windows)) && parse_env_bool(std::env::var(ENV_IR_WIRE).ok().as_deref(), true)
+}
+
+/// Capability gate for `CAP_IR_WIRE` based on memory/MMU mode.
+/// Enabled for all memory32 guests (`!memory64`), using either hardware MMU (`has_hw_mmu`)
+/// or Software D-TLB (`!has_hw_mmu`, e.g. macOS 16 KiB and Windows).
+#[inline]
+fn ir_wire_supported_for_mode(memory64: bool, _has_hw_mmu: bool) -> bool {
+    !memory64
 }
 
 /// Opt-in / tuning env var for Dual-Speed Cranelift Dynamic JIT Compilation (`0|1`, default OFF).
@@ -502,6 +521,9 @@ pub(super) fn compute_jit_caps_for_vcpu_mode(
     }
     if single_vcpu {
         caps |= CAP_UP;
+    }
+    if ir_wire_supported_for_mode(memory64, has_hw_mmu) && ir_wire_enabled() {
+        caps |= CAP_IR_WIRE;
     }
     if no_budget_enabled() {
         caps |= CAP_NO_BUDGET;
@@ -1363,10 +1385,18 @@ fn compile_first_tier(engine: &Engine, wasm_bytes: &[u8]) -> Result<(FirstTierCo
 
 mod cross_vcpu;
 mod disk_cache;
+pub(crate) mod kwir_disk_cache;
 pub(crate) mod fast_inline;
 pub(crate) mod kwemu_meta;
+mod kwir;
 mod probes;
 mod sidecar;
+
+pub(crate) use kwir::is_kwir_stream;
+pub use kwir::{
+    dump_kwir_stats_summary, dump_kwir_stats_summary_labeled, enable_kwir_stats,
+    is_kwir_stats_enabled, reset_kwir_stats,
+};
 
 #[allow(unused_imports)]
 pub(crate) use cross_vcpu::{
@@ -2156,6 +2186,7 @@ enum JitSlotTarget {
     Single(Module, JitImportLayout),
     Wave18Aot(Arc<Wave18AotSlot>),
     Sidecar(Arc<sidecar::SidecarSlot>),
+    Kwir(Arc<kwir::KwirSlot>),
 }
 
 struct PlannedSlotUpdate {
@@ -2324,6 +2355,7 @@ struct SharedJitCore {
     budget: Arc<Mutex<JitBudget>>,
     cross_vcpu_index: Arc<SharedCrossVcpuJitIndex>,
     sidecar: Option<Arc<sidecar::SidecarEngine>>,
+    kwir: Arc<kwir::KwirEngine>,
     tracker: TaskJitSyncTracker,
     sync_metrics: SyncMetrics,
     dual_speed_metrics: DualSpeedTelemetryCounters,
@@ -2546,6 +2578,7 @@ impl SharedJitState {
                 budget,
                 cross_vcpu_index,
                 sidecar,
+                kwir: kwir::KwirEngine::new(),
                 tracker: TaskJitSyncTracker::default(),
                 sync_metrics: SyncMetrics::default(),
                 dual_speed_metrics: DualSpeedTelemetryCounters::default(),
@@ -2675,6 +2708,38 @@ impl SharedJitState {
         compute_jit_caps_for_vcpu_mode(memory64, has_hw_mmu, single_vcpu)
     }
 
+    /// Register `jitcore.State` offsets part 1 (`kw_host_jit_mmu` op 12) for Phase 2 KWIR chaining.
+    pub(crate) fn register_kwir_chain_1(&self, a: u64, b: u64, c: u64) {
+        self.core.kwir.register_chain_1(a, b, c);
+    }
+
+    /// Register `jitcore.State` offsets part 2 (`kw_host_jit_mmu` op 13) for Phase 2 KWIR chaining.
+    pub(crate) fn register_kwir_chain_2(&self, a: u64, b: u64, c: u64) {
+        self.core.kwir.register_chain_2(a, b, c);
+    }
+
+    /// Register Software D-TLB offsets (`kw_host_jit_mmu` op 14) for Phase 2 KWIR SW D-TLB mode.
+    pub(crate) fn register_kwir_chain_3(&self, a: u64, b: u64, c: u64) {
+        self.core.kwir.register_chain_3(a, b, c);
+    }
+
+    /// Register non-`ro_sealed` `Block`/`XTlb` layout (`kw_host_jit_mmu` op 15) for KWIR v2.
+    pub(crate) fn register_kwir_chain_4(&self, a: u64, b: u64, c: u64) {
+        self.core.kwir.register_chain_4(a, b, c);
+    }
+
+    /// Register `jitcore.State.xfer_epoch` offset (`kw_host_jit_mmu` op 16) for cross-process
+    /// / `flushAll` / `flushRange` / `hostReset` `TailLink` + `native_xfer` invalidation.
+    pub(crate) fn register_kwir_xfer_epoch(&self, off: u64) {
+        self.core.kwir.register_xfer_epoch(off);
+    }
+
+    /// Invalidate all live KWIR `TailLink`s, `native_xfer` entries, and `known_targets`
+    /// (defense-in-depth hook for MMU flush/reset/unmap/ASID-switch ops).
+    pub(crate) fn invalidate_kwir_links(&self) {
+        self.core.kwir.invalidate_all_links();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_installed_slot(
         &self,
@@ -2689,6 +2754,14 @@ impl SharedJitState {
         compile_ms: f64,
         source: CompileSource,
     ) {
+        if !matches!(target, JitSlotTarget::Kwir(_)) {
+            self.core.kwir.free_slot(slot);
+        }
+        if !matches!(target, JitSlotTarget::Sidecar(_))
+            && let Some(ref sidecar) = self.core.sidecar
+        {
+            sidecar.clear_slot(slot);
+        }
         let (prev_ep, new_epoch, replaced) = {
             let mut inner = lock_or_recover(&self.core.inner);
             let (prev_ep, next_ep) = self.core.tracker.publish_slot(slot);
@@ -2863,6 +2936,24 @@ impl SharedJitState {
                     task_jit.cursor.apply_delta_slot(u.delta);
                     installed_inline += 1;
                 }
+            } else if let Some(JitSlotTarget::Kwir(ref slot_ref)) = u.target {
+                let func = slot_ref.engine.wrap_slot_func(
+                    &mut store,
+                    slot_ref.memory.clone(),
+                    slot_ref.guest_va.clone(),
+                    slot_ref.block,
+                    slot_ref.tail_entry,
+                    Arc::clone(&slot_ref.lease),
+                );
+                if !task_jit.saved_originals.contains_key(&slot)
+                    && let Some(orig) = table.get(&mut store, idx)
+                {
+                    task_jit.saved_originals.insert(slot, orig);
+                }
+                if table.set(&mut store, idx, Ref::Func(Some(func))).is_ok() {
+                    task_jit.cursor.apply_delta_slot(u.delta);
+                    installed_inline += 1;
+                }
             } else if let Some(orig) = task_jit.saved_originals.remove(&slot) {
                 let _ = table.set(&mut store, idx, orig);
             }
@@ -2928,7 +3019,11 @@ impl SharedJitState {
                 && u.delta.op == SlotDeltaOp::Install
                 && !matches!(
                     u.target,
-                    Some(JitSlotTarget::Wave18Aot(_) | JitSlotTarget::Sidecar(_))
+                    Some(
+                        JitSlotTarget::Wave18Aot(_)
+                            | JitSlotTarget::Sidecar(_)
+                            | JitSlotTarget::Kwir(_)
+                    )
                 )
             {
                 pending_instances += 1;
@@ -3051,7 +3146,11 @@ impl SharedJitState {
                 || u.delta.op == SlotDeltaOp::Clear
                 || matches!(
                     u.target,
-                    Some(JitSlotTarget::Wave18Aot(_) | JitSlotTarget::Sidecar(_))
+                    Some(
+                        JitSlotTarget::Wave18Aot(_)
+                            | JitSlotTarget::Sidecar(_)
+                            | JitSlotTarget::Kwir(_)
+                    )
                 )
         });
         if all_inline {
@@ -3141,6 +3240,25 @@ impl SharedJitState {
                         slot_ref.memory.clone(),
                         table,
                         slot_ref.entry_ptr,
+                    );
+                    if !task_jit.saved_originals.contains_key(&slot)
+                        && let Some(orig) = table.get(&mut store, idx)
+                    {
+                        task_jit.saved_originals.insert(slot, orig);
+                    }
+                    if table.set(&mut store, idx, Ref::Func(Some(func))).is_ok() {
+                        task_jit.cursor.apply_delta_slot(u.delta);
+                        inline_installed += 1;
+                    }
+                }
+                Some(JitSlotTarget::Kwir(slot_ref)) => {
+                    let func = slot_ref.engine.wrap_slot_func(
+                        &mut store,
+                        slot_ref.memory.clone(),
+                        slot_ref.guest_va.clone(),
+                        slot_ref.block,
+                        slot_ref.tail_entry,
+                        Arc::clone(&slot_ref.lease),
                     );
                     if !task_jit.saved_originals.contains_key(&slot)
                         && let Some(orig) = table.get(&mut store, idx)
@@ -3319,6 +3437,77 @@ impl SharedJitState {
 
             self.sync_task_async(&mut store, memory, guest_va, task_jit)
                 .await?;
+
+            // Phase 2 fast path: detect `KWIR` v1/v2 direct SSA IR stream ("KWIR" magic)
+            // and compile synchronously via `kwemu-clif` into the native executable arena,
+            // bypassing cross-vCPU Wasm lookup, Sidecar, `wasmparser`, Wasmtime `Module::new`,
+            // and `Instance::new`.
+            if kwir::is_kwir_stream(wasm_bytes) {
+                let compiled = self
+                    .core
+                    .kwir
+                    .compile_and_register_slot_with_budget(slot, wasm_bytes, |code_len| {
+                        let mut budget = lock_or_recover(&self.core.budget);
+                        if code_len > MAX_JIT_NATIVE_BYTES.saturating_sub(budget.native_bytes) {
+                            return false;
+                        }
+                        budget.native_bytes += code_len;
+                        reserved_native_bytes = code_len;
+                        true
+                    })
+                    .map_err(|e| format_err!("{e}"))?;
+                let charge_native = reserved_native_bytes;
+                let func = self.core.kwir.wrap_slot_func(
+                    &mut store,
+                    memory.clone(),
+                    guest_va.cloned(),
+                    compiled.block,
+                    compiled.tail_entry,
+                    Arc::clone(&compiled.lease),
+                );
+                if !task_jit.saved_originals.contains_key(&slot)
+                    && let Some(orig) = table.get(&mut store, idx)
+                {
+                    task_jit.saved_originals.insert(slot, orig);
+                }
+                if let Err(err) = table.set(&mut store, idx, Ref::Func(Some(func))) {
+                    self.core.kwir.free_slot(slot);
+                    return Err(err);
+                }
+                reserved_native_bytes = 0;
+                reserved_input_bytes = 0;
+                reserved_slot = false;
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let slot_binding = Arc::new(kwir::KwirSlot {
+                    engine: Arc::clone(&self.core.kwir),
+                    memory: memory.clone(),
+                    guest_va: guest_va.cloned(),
+                    block: compiled.block,
+                    tail_entry: compiled.tail_entry,
+                    lease: compiled.lease,
+                });
+                let source = if compiled.cache_hit {
+                    CompileSource::MemoryHit {
+                        tier: JitTier::Tier1,
+                        semantic_dedup: false,
+                    }
+                } else {
+                    CompileSource::Tier1Fallback
+                };
+                self.record_installed_slot(
+                    task_jit,
+                    slot,
+                    [0u8; 32],
+                    [0u8; 32],
+                    JitTier::Tier1,
+                    JitSlotTarget::Kwir(slot_binding),
+                    wasm_bytes.len(),
+                    charge_native,
+                    ms,
+                    source,
+                );
+                return Ok(());
+            }
 
             // 0. O(1) Cross-vCPU `(guest_pc, code_epoch)` hot table lookup (~20 ns `Module::clone()`).
             if let Some(key) = pc_key
@@ -3628,7 +3817,9 @@ impl SharedJitState {
 
         match res {
             Ok(()) => {
-                maybe_dump_hot_wasm(slot, wasm_bytes, t0);
+                if !kwir::is_kwir_stream(wasm_bytes) {
+                    maybe_dump_hot_wasm(slot, wasm_bytes, t0);
+                }
                 0
             }
             Err(_) => {
@@ -3780,6 +3971,7 @@ impl SharedJitState {
         if !self.core.enabled {
             return;
         }
+        self.core.kwir.free_slot(slot);
         if let Some(ref sidecar) = self.core.sidecar {
             sidecar.clear_slot(slot);
         }

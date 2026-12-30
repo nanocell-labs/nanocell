@@ -11,7 +11,9 @@
 //! - **macOS**: aliases `memory 0` (`SharedMemory::data().as_ptr()`) into `memory 1` via
 //!   `mach_vm_remap(..., copy=FALSE)` + `mprotect` (`16 KiB` gran on Apple Silicon, `4 KiB`
 //!   on x86_64); unmaps with `mmap(MAP_PRIVATE | MAP_ANON | MAP_FIXED, PROT_NONE)`; discards
-//!   `memory 0` with `madvise(MADV_FREE_REUSABLE)` / `MADV_FREE`.
+//!   host-page-aligned `memory 0` ranges via `mmap(MAP_PRIVATE | MAP_ANON | MAP_FIXED,
+//!   PROT_READ | PROT_WRITE)` (immediately reclaiming physical pages & de-fragmenting XNU's
+//!   `vm_map`, with `madvise(MADV_FREE_REUSABLE)` / `MADV_FREE` fallback).
 //! - **Linux**: overlays `memory 0` with an anonymous `memfd_create` `MAP_SHARED | MAP_FIXED`
 //!   backing at VM boot so `memory 1` aliases `memory 0` via `mmap(MAP_SHARED | MAP_FIXED,
 //!   memfd, mem0_off)` (`4 KiB` gran) and `MMU_OP_DISCARD` reclaims physical pages via
@@ -1617,14 +1619,24 @@ mod os {
         1
     }
 
-    fn madvise_discard(target: *mut c_void, len: usize, file_backed_cow: bool) -> i32 {
-        if file_backed_cow {
-            // Snapshot-restored `memory 0` uses a file-backed `MAP_PRIVATE` CoW mapping where
-            // XNU's `MADV_FREE_REUSABLE` leaves shadowed CoW pages resident (`delta = 0`).
-            // Atomically replacing the page-aligned free range with a fresh zero-fill anonymous
-            // `PROT_READ | PROT_WRITE` mapping immediately drops macOS `phys_footprint`, keeps
-            // the address range continuously mapped, and preserves live `mach_vm_remap` aliases
-            // on other pages.
+    fn madvise_discard(
+        target: *mut c_void,
+        len: usize,
+        replace_with_anon_mmap: bool,
+    ) -> i32 {
+        if replace_with_anon_mmap {
+            // Atomically replace the inward host-page-aligned free range with a fresh zero-fill
+            // anonymous `PROT_READ | PROT_WRITE` mapping:
+            // - For hardware-MMU `memory 0` (`discard_mem0`, invoked only after all overlapping
+            //   `memory 1` aliases across vCPUs and ASIDs have been unmapped), `mach_vm_remap`
+            //   splits XNU's `vm_map` into shared `vm_object`s where lazy `MADV_FREE_REUSABLE`
+            //   leaves `phys_footprint` elevated and `vm_map` fragmented. Fresh anonymous
+            //   `MAP_FIXED` immediately releases physical RAM, guarantees zeroed RW pages on
+            //   next touch, and allows XNU to coalesce adjacent anonymous `vm_map` entries while
+            //   preserving Wasmtime's contiguous `SharedMemory` VA reservation.
+            // - For snapshot-restored file-backed `MAP_PRIVATE` CoW mappings, XNU's
+            //   `MADV_FREE_REUSABLE` leaves shadowed CoW pages resident (`delta = 0`), so
+            //   anonymous `MAP_FIXED` drops `phys_footprint` immediately.
             // SAFETY: `[target, target + len)` is inward-aligned to host page size inside owned
             // guest RAM and all overlapping `memory 1` aliases were unmapped prior to discard.
             let ptr = unsafe {
@@ -1653,7 +1665,10 @@ mod os {
 
     pub(super) fn discard_mem0(mem0: &Mem0Backing, lo: u64, len: u64) -> i32 {
         let target = (mem0.base).wrapping_add(lo as usize) as *mut c_void;
-        madvise_discard(target, len as usize, mem0.is_file_backed_cow())
+        let gran = u64::from(mem0.page_size);
+        let replace_with_anon_mmap =
+            gran > 0 && len >= gran && lo.is_multiple_of(gran) && len.is_multiple_of(gran);
+        madvise_discard(target, len as usize, replace_with_anon_mmap)
     }
 
     pub(super) fn discard_anonymous_fallback(
@@ -3634,10 +3649,158 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert!(
             before_snap.phys_footprint_bytes > after_snap.phys_footprint_bytes,
-            "expected macOS ri_phys_footprint to drop after 32 MiB MADV_FREE_REUSABLE discard (before={}, after={})",
+            "expected macOS ri_phys_footprint to drop after 32 MiB MMU_OP_DISCARD (before={}, after={})",
             before_snap.phys_footprint_bytes,
             after_snap.phys_footprint_bytes
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_discard_mem0_zeroes_reclaims_and_preserves_rw_and_alias_cycles() {
+        use crate::wasm_os::mem_pressure::{HostMemoryProbe, MemoryProbe};
+        use wasmtime::{Extern, Instance, Store};
+
+        let engine = crate::wasm_os::vm::shared_engine().unwrap();
+        const BULK_BYTES: usize = 16 * 1024 * 1024;
+        const GUARD_BYTES: usize = 64 * 1024;
+        const TOTAL_BYTES: usize = BULK_BYTES + 2 * GUARD_BYTES;
+        const TOTAL_PAGES: u32 = (TOTAL_BYTES / 65_536) as u32;
+
+        let mem0 =
+            SharedMemory::new(&engine, MemoryType::shared(TOTAL_PAGES, TOTAL_PAGES).unwrap())
+                .unwrap();
+        let backing = Mem0Backing::attach_for_test(&mem0, TOTAL_BYTES).expect("macOS mem0 backing");
+        assert!(
+            !backing.is_file_backed_cow(),
+            "test specifically exercises anonymous (non-CoW) mem0 discard"
+        );
+        let aperture = HwMmuAperture::new(&engine, Arc::clone(&backing)).expect("4 GiB aperture");
+        let gran = u64::from(aperture.granularity());
+        assert!(gran >= 4096 && gran.is_power_of_two());
+
+        let module = build_guest_va_rw_module(&engine, u64::from(TOTAL_PAGES));
+        let imports = [
+            Extern::SharedMemory(mem0.clone()),
+            Extern::SharedMemory(aperture.guest_va().clone()),
+        ];
+        let mut store = Store::new(&engine, ());
+        store.set_epoch_deadline(u64::MAX);
+        let inst = Instance::new(&mut store, &module, &imports).unwrap();
+        let read_va = inst.get_typed_func::<i32, i64>(&mut store, "read_va").unwrap();
+        let write_va = inst
+            .get_typed_func::<(i32, i64), ()>(&mut store, "write_va")
+            .unwrap();
+
+        // 1. Single host-granule (`16 KiB` on Apple Silicon) anonymous range:
+        //    write non-zero data -> alias into memory 1 -> discard -> verify immediate zeroing,
+        //    preserved guard neighbors, preserved RW accessibility on mem0, and repeated
+        //    alias_map / protect / unmap / discard cycles!
+        let lead_guard_off = 0u64;
+        let single_off = gran;
+        let next_guard_off = 2 * gran;
+        let single_va = 0x0300_0000u64;
+
+        write_mem0_u64(&mem0, lead_guard_off, 0x1111_2222_3333_4444);
+        write_mem0_u64(&mem0, next_guard_off, 0x5555_6666_7777_8888);
+
+        for cycle in 0..3u64 {
+            let pattern = 0xCAFE_0000_0000_0000u64 | (cycle + 1);
+            for sub in (0..gran).step_by(4096) {
+                write_mem0_u64(&mem0, single_off + sub, pattern ^ sub);
+            }
+
+            // Alias into memory 1 (`mach_vm_remap`), read & mutate through memory 1.
+            assert_eq!(aperture.alias_map(single_va, single_off, gran, MMU_PROT_RW), 1);
+            assert_eq!(read_va.call(&mut store, single_va as i32).unwrap() as u64, pattern);
+            let mutated = pattern ^ 0x00FF_00FF_00FF_00FF;
+            write_va
+                .call(&mut store, (single_va as i32, mutated as i64))
+                .unwrap();
+            assert_eq!(read_mem0_u64(&mem0, single_off), mutated);
+
+            // Discard via `MMU_OP_DISCARD`: unmaps memory 1 alias and replaces mem0 granule
+            // with fresh zero-fill anonymous `MAP_PRIVATE | MAP_ANON | MAP_FIXED` pages.
+            assert_eq!(aperture.handle_op(MMU_OP_DISCARD, single_off, gran, 0), 1);
+            assert!(
+                read_va.call(&mut store, single_va as i32).is_err(),
+                "cycle {cycle}: memory 1 alias must be unmapped after discard"
+            );
+
+            // Every word in the discarded granule MUST immediately read back 0 (not lazy)!
+            for sub in (0..gran).step_by(4096) {
+                assert_eq!(
+                    read_mem0_u64(&mem0, single_off + sub),
+                    0,
+                    "cycle {cycle}: discarded anonymous mem0 granule must be immediately zeroed at +{sub}"
+                );
+            }
+            // Adjacent guard granules must remain untouched.
+            assert_eq!(read_mem0_u64(&mem0, lead_guard_off), 0x1111_2222_3333_4444);
+            assert_eq!(read_mem0_u64(&mem0, next_guard_off), 0x5555_6666_7777_8888);
+
+            // Verify RW accessibility on `mem0` and subsequent `alias_map` / `unmap` cycle.
+            let post_val = 0xBEEF_0000_0000_0000u64 | cycle;
+            write_mem0_u64(&mem0, single_off, post_val);
+            assert_eq!(read_mem0_u64(&mem0, single_off), post_val);
+            assert_eq!(aperture.alias_map(single_va, single_off, gran, MMU_PROT_R), 1);
+            assert_eq!(
+                read_va.call(&mut store, single_va as i32).unwrap() as u64,
+                post_val
+            );
+            assert!(
+                write_va.call(&mut store, (single_va as i32, 0)).is_err(),
+                "cycle {cycle}: re-aliased RO page must enforce hardware write fault"
+            );
+            assert_eq!(aperture.unmap(single_va, gran), 1);
+        }
+
+        // 2. Bulk 16 MiB anonymous range after `mach_vm_remap`: verify immediate physical
+        //    footprint reclamation, immediate zeroing, and post-discard RW + alias usability.
+        let bulk_off = GUARD_BYTES as u64;
+        let tail_guard_off = (GUARD_BYTES + BULK_BYTES) as u64;
+        let bulk_va = 0x0500_0000u64;
+        write_mem0_u64(&mem0, tail_guard_off, 0x9999_AAAA_BBBB_CCCC);
+
+        for off in (bulk_off..tail_guard_off).step_by(4096) {
+            write_mem0_u64(&mem0, off, off ^ 0xA5A5_5A5A_A5A5_5A5A);
+        }
+        assert_eq!(
+            aperture.alias_map(bulk_va, bulk_off, BULK_BYTES as u64, MMU_PROT_RW),
+            1
+        );
+
+        let probe = HostMemoryProbe::from_env();
+        let before = probe.sample();
+        assert_eq!(
+            aperture.handle_op(MMU_OP_DISCARD, bulk_off, BULK_BYTES as u64, 0),
+            1
+        );
+        let after = probe.sample();
+
+        assert!(
+            before.phys_footprint_bytes > after.phys_footprint_bytes,
+            "expected immediate macOS phys_footprint reclamation on 16 MiB anonymous discard (before={}, after={})",
+            before.phys_footprint_bytes,
+            after.phys_footprint_bytes
+        );
+        assert_eq!(read_mem0_u64(&mem0, bulk_off), 0);
+        assert_eq!(read_mem0_u64(&mem0, tail_guard_off - gran), 0);
+        assert_eq!(read_mem0_u64(&mem0, tail_guard_off), 0x9999_AAAA_BBBB_CCCC);
+
+        // Re-write and re-alias head & tail of discarded bulk range, then clean teardown.
+        write_mem0_u64(&mem0, bulk_off, 0xF00D_1234_5678_9ABC);
+        assert_eq!(aperture.alias_map(bulk_va, bulk_off, gran, MMU_PROT_RW), 1);
+        assert_eq!(
+            read_va.call(&mut store, bulk_va as i32).unwrap() as u64,
+            0xF00D_1234_5678_9ABC
+        );
+        assert_eq!(aperture.unmap(bulk_va, gran), 1);
+
+        drop(store);
+        drop(aperture);
+        drop(backing);
+        drop(mem0);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
