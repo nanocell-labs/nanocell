@@ -174,6 +174,8 @@ export interface JsExecResult {
   aborted: boolean;
   stats: JsExecStats;
   escalationHint?: string;
+  networkBlockedCount?: number;
+  networkBlockedTargets?: string[];
 }
 
 export interface JsHostCommandRequest {

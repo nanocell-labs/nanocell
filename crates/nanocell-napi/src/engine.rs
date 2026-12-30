@@ -143,6 +143,8 @@ pub struct JsExecResult {
     pub aborted: bool,
     pub stats: JsExecStats,
     pub escalation_hint: Option<String>,
+    pub network_blocked_count: u32,
+    pub network_blocked_targets: Vec<String>,
 }
 
 #[napi(object)]
@@ -752,6 +754,8 @@ impl NativeEngine {
             aborted: raw.aborted,
             stats: raw.stats.into(),
             escalation_hint: raw.escalation_hint.map(|h| h.as_str().to_string()),
+            network_blocked_count: raw.network_blocked_count as u32,
+            network_blocked_targets: raw.network_blocked_targets,
         })
     }
 

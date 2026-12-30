@@ -358,7 +358,7 @@ impl WitPtcComponent {
                     let is_binary = is_binary_type(&p_ty);
                     let is_stream = is_stream_type(&p_ty);
                     let schema = wit_type_to_json_schema(&p_ty);
-                    if !optional {
+                    if !optional && !is_binary {
                         required.push(Value::String(p_snake.clone()));
                     }
                     props.insert(p_snake.clone(), schema.clone());
@@ -1105,10 +1105,13 @@ fn extract_binary_from_json_or_slot(
     binary_slot: &mut Option<Vec<u8>>,
 ) -> Result<Vec<u8>, String> {
     if let Some(bytes) = binary_slot.take() {
-        if raw.is_none() || matches!(raw, Some(Value::Null)) {
+        if raw.is_none()
+            || matches!(raw, Some(Value::Null))
+            || matches!(raw, Some(Value::String(s)) if s.is_empty())
+        {
             return Ok(bytes);
         }
-        // Put back if explicit JSON value was provided
+        // Put back if explicit non-empty JSON value was provided
         *binary_slot = Some(bytes);
     }
     match raw {
@@ -1956,5 +1959,21 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert!(entries.contains(&(Val::U32(1), Val::String("one".to_string()))));
         assert!(entries.contains(&(Val::U32(2), Val::String("two".to_string()))));
+    }
+
+    #[test]
+    fn extract_binary_from_json_or_slot_accepts_empty_string_with_binary_input() {
+        let mut slot = Some(b"%PDF-1.7".to_vec());
+        let empty = serde_json::json!("");
+        let out = extract_binary_from_json_or_slot(Some(&empty), &mut slot).unwrap();
+        assert_eq!(out, b"%PDF-1.7");
+        assert!(slot.is_none());
+
+        // Non-empty explicit base64 still takes precedence over binary_input.
+        let mut slot2 = Some(b"ignored".to_vec());
+        let explicit = serde_json::json!("aGVsbG8=");
+        let out2 = extract_binary_from_json_or_slot(Some(&explicit), &mut slot2).unwrap();
+        assert_eq!(out2, b"hello");
+        assert_eq!(slot2.as_deref(), Some(b"ignored".as_slice()));
     }
 }

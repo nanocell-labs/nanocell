@@ -931,11 +931,37 @@ def _unwrap_classinfo(classinfo):
     return classinfo
 
 
+def _matches_mixin_instance(obj, cls):
+    if cls is str and _builtin_isinstance(obj, _StrEnumBase):
+        return True
+    if cls is int and _builtin_isinstance(obj, _IntEnumBase):
+        return True
+    return False
+
+
+def _matches_mixin_subclass(cls, target):
+    if target is str and _builtin_issubclass(cls, _StrEnumBase):
+        return True
+    if target is int and _builtin_issubclass(cls, _IntEnumBase):
+        return True
+    return False
+
+
 def _nc_isinstance(obj, classinfo):
-    return _builtin_isinstance(obj, _unwrap_classinfo(classinfo))
+    unwrapped = _unwrap_classinfo(classinfo)
+    if _builtin_isinstance(obj, unwrapped):
+        return True
+    if _builtin_isinstance(unwrapped, tuple):
+        return any(_matches_mixin_instance(obj, c) for c in unwrapped)
+    return _matches_mixin_instance(obj, unwrapped)
 
 
 def _nc_issubclass(cls, classinfo):
     if _builtin_isinstance(cls, EnumType):
         cls = cls._enum_cls_
-    return _builtin_issubclass(cls, _unwrap_classinfo(classinfo))
+    unwrapped = _unwrap_classinfo(classinfo)
+    if _builtin_issubclass(cls, unwrapped):
+        return True
+    if _builtin_isinstance(unwrapped, tuple):
+        return any(_matches_mixin_subclass(cls, c) for c in unwrapped)
+    return _matches_mixin_subclass(cls, unwrapped)

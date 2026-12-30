@@ -621,10 +621,236 @@ fn collect_zoneinfo_datetime_edits(
     collector.used_helpers
 }
 
+/// Collect local module aliases bound via `import sys` or `import sys as <alias>`.
+fn collect_sys_aliases(module: &ModModule) -> Vec<String> {
+    let mut sys_names = Vec::new();
+
+    struct SysAliasFinder<'a> {
+        sys_names: &'a mut Vec<String>,
+    }
+
+    impl<'a> SourceOrderVisitor<'a> for SysAliasFinder<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if let Stmt::Import(imp) = stmt {
+                for alias in &imp.names {
+                    if alias.name.as_str() == "sys" {
+                        let local = alias
+                            .asname
+                            .as_ref()
+                            .unwrap_or(&alias.name)
+                            .as_str()
+                            .to_string();
+                        if !self.sys_names.contains(&local) {
+                            self.sys_names.push(local);
+                        }
+                    }
+                }
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+
+    let mut finder = SysAliasFinder {
+        sys_names: &mut sys_names,
+    };
+    walk_body(&mut finder, &module.body);
+    sys_names
+}
+
+/// Rewrite `Path.write_text(..., encoding=...)` and `Path.read_text(encoding=...)` calls
+/// (only when extra positional or keyword arguments are passed) to `_nc_compat` helpers,
+/// since upstream Monty's built-in `Path.{read,write}_text` reject keyword arguments.
+fn collect_path_text_io_edits(
+    parsed: &Parsed<ModModule>,
+    edits: &mut Vec<SourceEdit>,
+) -> Vec<&'static str> {
+    struct PathTextIoCollector<'e> {
+        edits: &'e mut Vec<SourceEdit>,
+        used_helpers: Vec<&'static str>,
+    }
+
+    impl PathTextIoCollector<'_> {
+        fn mark_helper(&mut self, name: &'static str) {
+            if !self.used_helpers.contains(&name) {
+                self.used_helpers.push(name);
+            }
+        }
+    }
+
+    impl<'a> SourceOrderVisitor<'a> for PathTextIoCollector<'_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Call(call) = expr
+                && let Expr::Attribute(attr) = &*call.func
+            {
+                let attr_name = attr.attr.as_str();
+                let needs_write_compat = attr_name == "write_text"
+                    && (!call.arguments.keywords.is_empty() || call.arguments.args.len() > 1);
+                let needs_read_compat = attr_name == "read_text"
+                    && (!call.arguments.keywords.is_empty() || !call.arguments.args.is_empty());
+
+                if needs_write_compat || needs_read_compat {
+                    let helper = if needs_write_compat {
+                        "_nc_path_write_text"
+                    } else {
+                        "_nc_path_read_text"
+                    };
+                    self.mark_helper(helper);
+                    let call_start = call.start().to_usize();
+                    let call_end = call.end().to_usize();
+                    let recv_end = attr.value.end().to_usize();
+                    let open_paren_pos = call.arguments.start().to_usize();
+                    self.edits.push(SourceEdit {
+                        start: call_start,
+                        end: call_start,
+                        priority: call_end as i64,
+                        replacement: format!("{helper}("),
+                    });
+                    self.edits.push(SourceEdit {
+                        start: recv_end,
+                        end: open_paren_pos + 1,
+                        priority: 0,
+                        replacement: ", ".to_string(),
+                    });
+                }
+            }
+            walk_expr(self, expr);
+        }
+    }
+
+    let mut collector = PathTextIoCollector {
+        edits,
+        used_helpers: Vec::new(),
+    };
+    walk_body(&mut collector, &parsed.syntax().body);
+    collector.used_helpers
+}
+
+/// Rewrite missing Monty `sys` CLI members (`sys.exit`, `sys.stdin`, `sys.stdout.write`,
+/// `sys.stdout.buffer.write`, `sys.stderr.write`, `sys.stderr.buffer.write`) to `_nc_compat`
+/// helpers when `sys` is imported.
+fn collect_sys_compat_edits(
+    parsed: &Parsed<ModModule>,
+    sys_names: &[String],
+    edits: &mut Vec<SourceEdit>,
+) -> Vec<&'static str> {
+    if sys_names.is_empty() {
+        return Vec::new();
+    }
+
+    struct SysCompatCollector<'a, 'e> {
+        sys_names: &'a [String],
+        edits: &'e mut Vec<SourceEdit>,
+        used_helpers: Vec<&'static str>,
+    }
+
+    impl SysCompatCollector<'_, '_> {
+        fn is_sys_name(&self, name: &str) -> bool {
+            self.sys_names.iter().any(|s| s == name)
+        }
+
+        fn mark_helper(&mut self, name: &'static str) {
+            if !self.used_helpers.contains(&name) {
+                self.used_helpers.push(name);
+            }
+        }
+
+        fn match_sys_call_helper(&self, func: &Expr) -> Option<&'static str> {
+            let Expr::Attribute(outer) = func else {
+                return None;
+            };
+            match outer.attr.as_str() {
+                "exit" => match &*outer.value {
+                    Expr::Name(n) if self.is_sys_name(n.id.as_str()) => Some("_nc_sys_exit"),
+                    _ => None,
+                },
+                "write" => match &*outer.value {
+                    Expr::Attribute(mid) => match mid.attr.as_str() {
+                        "stdout" => match &*mid.value {
+                            Expr::Name(n) if self.is_sys_name(n.id.as_str()) => {
+                                Some("_nc_sys_stdout_write")
+                            }
+                            _ => None,
+                        },
+                        "stderr" => match &*mid.value {
+                            Expr::Name(n) if self.is_sys_name(n.id.as_str()) => {
+                                Some("_nc_sys_stderr_write")
+                            }
+                            _ => None,
+                        },
+                        "buffer" => match &*mid.value {
+                            Expr::Attribute(inner)
+                                if matches!(&*inner.value, Expr::Name(n) if self.is_sys_name(n.id.as_str())) =>
+                            {
+                                match inner.attr.as_str() {
+                                    "stdout" => Some("_nc_sys_stdout_buffer_write"),
+                                    "stderr" => Some("_nc_sys_stderr_buffer_write"),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+    }
+
+    impl<'a> SourceOrderVisitor<'a> for SysCompatCollector<'_, '_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Call(call) = expr
+                && let Some(helper) = self.match_sys_call_helper(&call.func)
+            {
+                self.mark_helper(helper);
+                self.edits.push(SourceEdit {
+                    start: call.func.start().to_usize(),
+                    end: call.func.end().to_usize(),
+                    priority: 0,
+                    replacement: helper.to_string(),
+                });
+                // Recurse into arguments only (func span is already replaced).
+                for arg in &call.arguments.args {
+                    self.visit_expr(arg);
+                }
+                for kw in &call.arguments.keywords {
+                    self.visit_expr(&kw.value);
+                }
+                return;
+            }
+            if let Expr::Attribute(attr) = expr
+                && attr.ctx.is_load()
+                && attr.attr.as_str() == "stdin"
+                && matches!(&*attr.value, Expr::Name(n) if self.is_sys_name(n.id.as_str()))
+            {
+                self.mark_helper("_nc_sys_stdin");
+                self.edits.push(SourceEdit {
+                    start: attr.start().to_usize(),
+                    end: attr.end().to_usize(),
+                    priority: 0,
+                    replacement: "_nc_sys_stdin()".to_string(),
+                });
+                return;
+            }
+            walk_expr(self, expr);
+        }
+    }
+
+    let mut collector = SysCompatCollector {
+        sys_names,
+        edits,
+        used_helpers: Vec::new(),
+    };
+    walk_body(&mut collector, &parsed.syntax().body);
+    collector.used_helpers
+}
+
 /// Inject Nanocell's built-in Python polyfills lazily into scripts and imported `.py` modules:
 /// - `bytearray` (absent from upstream Monty)
 /// - `enum` class member collection & `isinstance`/`issubclass` unwrapping (Monty lacks metaclasses / `cls.__dict__`)
 /// - `zoneinfo` <-> `datetime` / `time` interoperability (Monty's `datetime` only accepts fixed-offset `timezone`)
+/// - `Path.{read,write}_text` keyword arguments and `sys.{exit,stdin,stdout.write,stderr.write}` CLI helpers
 pub(super) fn inject_monty_builtin_polyfills<'a>(
     source: &'a str,
     module_name: Option<&str>,
@@ -644,8 +870,21 @@ pub(super) fn inject_monty_builtin_polyfills<'a>(
             || source.contains(".now(")
             || source.contains(".fromtimestamp(")
             || source.contains(".combine("));
+    let may_need_path_compat = module_name != Some("_nc_compat")
+        && (source.contains(".write_text(") || source.contains(".read_text("));
+    let may_need_sys_compat = module_name != Some("_nc_compat")
+        && source.contains("sys")
+        && (source.contains(".exit")
+            || source.contains(".stdin")
+            || source.contains(".stdout")
+            || source.contains(".stderr"));
 
-    if !may_need_bytearray && !may_need_enum && !may_need_zi {
+    if !may_need_bytearray
+        && !may_need_enum
+        && !may_need_zi
+        && !may_need_path_compat
+        && !may_need_sys_compat
+    {
         return Cow::Borrowed(source);
     }
 
@@ -703,6 +942,30 @@ pub(super) fn inject_monty_builtin_polyfills<'a>(
         if !zi_helpers.is_empty() {
             prelude_stmts.push(format!("from zoneinfo import {}", zi_helpers.join(", ")));
         }
+    }
+
+    // 4. `Path.{read,write}_text` keyword arguments & `sys` CLI compatibility helpers
+    let mut compat_helpers: Vec<&'static str> = Vec::new();
+    if may_need_path_compat {
+        for h in collect_path_text_io_edits(&parsed, &mut edits) {
+            if !compat_helpers.contains(&h) {
+                compat_helpers.push(h);
+            }
+        }
+    }
+    if may_need_sys_compat {
+        let sys_names = collect_sys_aliases(module);
+        for h in collect_sys_compat_edits(&parsed, &sys_names, &mut edits) {
+            if !compat_helpers.contains(&h) {
+                compat_helpers.push(h);
+            }
+        }
+    }
+    if !compat_helpers.is_empty() {
+        prelude_stmts.push(format!(
+            "from _nc_compat import {}",
+            compat_helpers.join(", ")
+        ));
     }
 
     if prelude_stmts.is_empty() && edits.is_empty() {

@@ -603,6 +603,10 @@ export interface NanocellExecResult {
   durationMs: number;
   /** Optional structured Core Sandbox -> OS Sandbox escalation hint emitted by Rust engines. */
   escalationHint?: string;
+  /** Number of outbound requests blocked by `NetworkPolicy` during this execution. */
+  networkBlockedCount?: number;
+  /** Blocked host/domain targets reported by `NetworkBlockTracker` during this execution. */
+  networkBlockedTargets?: readonly string[];
 }
 
 export interface NanocellJsExecResult extends QuickJsExecResult {

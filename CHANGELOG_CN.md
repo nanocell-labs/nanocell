@@ -6,6 +6,19 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **修复纯 Rust `crates/nanocell-os` 9P2000.L 属主不匹配导致 guest 无法写入工作区的问题（`crates/nanocell-os`）**：
+  - 在 9P `TGETATTR`（`write_getattr_body`）中将 VFS 属主映射为 `unkernel` 默认非特权 guest 用户（`uid=1000`、`gid=1000`），使 `access=client` 挂载在 Windows、macOS 及 `MemoryVfs`/`SqliteVfs` 层上恢复正常写入，同时保留 POSIX `mode` 权限位与宿主机侧 `PolicyVfs` 强制策略。
+- **修复 WASI 0.3 `metadata_hash` / `is_same_object` 返回句柄槽位号导致 `sed -i` panic 的问题（`crates/nanocell-engine`）**：
+  - 在 `metadata_hash`、`metadata_hash_at` 与 `is_same_object` 中统一解析底层 `VfsStat.ino`（`ino <= 0` 时回退到确定性路径哈希），避免同一文件多次打开返回不同句柄 ID 导致 `NamedTempFile::reopen` 报错。
+- **在 Bash `JsExecResult` / `NanocellExecResult` 透传 `networkBlockedCount` 与 `networkBlockedTargets`（`crates/nanocell-napi`、`@nanocell/native`、`@nanocell/wasi-host`、`@nanocell/core`）**：
+  - 将 `nanocell-engine` 的 `NetworkBlockTracker` 拦截目标透传至 N-API 与 `@nanocell/core`，使 `ask` 模式在 WASI CLI（`curl`/`wget`/`xh`）stderr 不包含域名时仍可精确提示被拦截域名。
+- **修复 QuickJS / Monty 标准库与 CLI 兼容及 WIT PTC 二进制流参数问题（`crates/nanocell-core`、`crates/nanocell-engine`）**：
+  - 在 QuickJS `axios` 请求拦截器执行前初始化 `config.headers = {}`；补齐 `fs.readFileSync(0, ...)` 与 Node.js 风格 `process.stdin` 事件流（`on('data')`、`on('end')`、`setEncoding`、`Symbol.asyncIterator`）。
+  - 在 Monty 中通过惰性 AST polyfill（`_nc_compat.py`）支持 `Path.{read,write}_text` 关键字参数（`encoding=`、`errors=`、`newline=`）及 `sys.{exit,stdin,stdout.write,stdout.buffer.write}`；修复 Monty `subprocess` 相对 `cwd` 解析；补齐 `isinstance(StrEnum, str)` / `isinstance(IntEnum, int)` 与 `email` `BytesParser.parsebytes` UTF-8 解码。
+  - 在 WIT PTC 反射中将二进制流参数移出 JSON Schema `required` 列表，并在传入 `data: ""` 且提供 `binary_input` 时自动回退使用 `binary_input`。
+
 ## [0.4.3] - 2026-12-30
 
 ### BREAKINGCHANGE:

@@ -304,6 +304,8 @@ export interface NativeBashExecResult {
   readonly stderrTruncated: boolean;
   readonly stats: JsExecStats;
   readonly escalationHint?: string;
+  readonly networkBlockedCount?: number;
+  readonly networkBlockedTargets?: readonly string[];
 }
 
 /**
@@ -317,7 +319,9 @@ function createLazyExecResult(
   stdoutTruncated: boolean,
   stderrTruncated: boolean,
   stats: JsExecStats,
-  escalationHint?: string
+  escalationHint?: string,
+  networkBlockedCount?: number,
+  networkBlockedTargets?: readonly string[]
 ): NativeBashExecResult {
   let cachedStdout: string | undefined;
   let cachedStderr: string | undefined;
@@ -330,6 +334,8 @@ function createLazyExecResult(
     stderrTruncated,
     stats,
     ...(escalationHint !== undefined ? { escalationHint } : {}),
+    ...(networkBlockedCount !== undefined ? { networkBlockedCount } : {}),
+    ...(networkBlockedTargets !== undefined ? { networkBlockedTargets } : {}),
   } as NativeBashExecResult;
 
   Object.defineProperty(res, 'stdout', {
@@ -697,7 +703,9 @@ export class NativeWasmEngine {
         raw.stdoutTruncated,
         raw.stderrTruncated,
         raw.stats,
-        raw.escalationHint
+        raw.escalationHint,
+        raw.networkBlockedCount,
+        raw.networkBlockedTargets
       );
     } finally {
       if (opts.signal && onAbort) {

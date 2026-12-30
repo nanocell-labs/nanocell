@@ -16,6 +16,7 @@ import {
   crypto,
 } from './web.js';
 import { Buffer } from './buffer.js';
+import { EventEmitter } from './events.js';
 
 globalThis.TextEncoder = TextEncoder;
 globalThis.TextDecoder = TextDecoder;
@@ -39,6 +40,73 @@ if (typeof globalThis.queueMicrotask !== 'function') {
       throw new TypeError('The "callback" argument must be of type Function');
     }
     Promise.resolve().then(fn);
+  };
+}
+
+// Enhance `process.stdin` with Node.js-compatible EventEmitter streaming (`on('data')`,
+// `on('end')`, `setEncoding`, `resume`, `Symbol.asyncIterator`) while preserving `.read()`.
+if (globalThis.process && globalThis.process.stdin && typeof globalThis.process.stdin.on !== 'function') {
+  const rawStdin = globalThis.process.stdin;
+  const rawRead = typeof rawStdin.read === 'function' ? rawStdin.read.bind(rawStdin) : () => null;
+  const emitter = new EventEmitter();
+  let encoding = null;
+  let scheduled = false;
+  let ended = false;
+
+  const scheduleDrain = () => {
+    if (scheduled || ended) return;
+    scheduled = true;
+    globalThis.queueMicrotask(() => {
+      if (ended) return;
+      ended = true;
+      const chunk = rawRead();
+      if (chunk !== null && chunk !== undefined && chunk.length > 0) {
+        const payload = encoding ? Buffer.from(chunk, 'utf8').toString(encoding) : Buffer.from(chunk, 'utf8');
+        emitter.emit('data', payload);
+      }
+      emitter.emit('end');
+    });
+  };
+
+  rawStdin.setEncoding = function setEncoding(enc) {
+    encoding = enc ? String(enc) : 'utf8';
+    return rawStdin;
+  };
+  rawStdin.resume = function resume() {
+    scheduleDrain();
+    return rawStdin;
+  };
+  rawStdin.pause = function pause() {
+    return rawStdin;
+  };
+  rawStdin.on = function on(event, listener) {
+    emitter.on(event, listener);
+    if (event === 'data' || event === 'end') {
+      scheduleDrain();
+    }
+    return rawStdin;
+  };
+  rawStdin.addListener = rawStdin.on;
+  rawStdin.once = function once(event, listener) {
+    emitter.once(event, listener);
+    if (event === 'data' || event === 'end') {
+      scheduleDrain();
+    }
+    return rawStdin;
+  };
+  rawStdin.off = function off(event, listener) {
+    emitter.off(event, listener);
+    return rawStdin;
+  };
+  rawStdin.removeListener = rawStdin.off;
+  rawStdin.listeners = function listeners(event) {
+    return emitter.listeners(event);
+  };
+  rawStdin[Symbol.asyncIterator] = async function* asyncIterator() {
+    const chunk = rawRead();
+    if (chunk !== null && chunk !== undefined && chunk.length > 0) {
+      yield encoding ? Buffer.from(chunk, 'utf8').toString(encoding) : Buffer.from(chunk, 'utf8');
+    }
   };
 }
 

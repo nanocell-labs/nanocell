@@ -204,6 +204,10 @@ function toBrushResult(res: NativeBashExecResult): BrushExecResult {
       leakedTimersAfterTeardown: 0,
       durationMs: res.stats.durationMs,
     },
+    ...(res.networkBlockedCount !== undefined ? { networkBlockedCount: res.networkBlockedCount } : {}),
+    ...(res.networkBlockedTargets !== undefined
+      ? { networkBlockedTargets: res.networkBlockedTargets }
+      : {}),
   };
 }
 
