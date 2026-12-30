@@ -178,7 +178,7 @@ function parseOsConfig(
     native: osCfg?.native,
     memoryMiB: osCfg?.memoryMiB,
     cpus: osCfg?.cpus,
-    distro: osCfg?.distro,
+    distro: osCfg?.distro ?? (process.env.NANOCELL_OS_DISTRO?.trim() || undefined),
     distroCacheDir: defaultDistroCacheDir,
     cacheDir: osCfg?.cacheDir ?? explicitStoragePaths?.cacheDir,
     dataDir: osCfg?.dataDir ?? explicitStoragePaths?.dataDir,

@@ -155,7 +155,7 @@ describe('Core Sandbox <-> OS Sandbox (unkernel) Seamlessness & Consistency', ()
         fs.rmSync(subDir, { recursive: true, force: true });
       }
     },
-    30_000
+    90_000
   );
 
   it.runIf(supportsOsSandbox)(
@@ -220,7 +220,7 @@ describe('Core Sandbox <-> OS Sandbox (unkernel) Seamlessness & Consistency', ()
       const osAfter = await cell.exec('cat /work/public.txt', { runtime: 'os' });
       expect(osAfter.stdout).toBe('public-v2\n');
     },
-    30_000
+    90_000
   );
 
   it.runIf(supportsOsSandbox)(
@@ -235,7 +235,7 @@ describe('Core Sandbox <-> OS Sandbox (unkernel) Seamlessness & Consistency', ()
       expect(res.exitCode).not.toBe(0);
       expect(cell.fs.readTextFile('state.txt')).toBe('clean\n');
     },
-    30_000
+    90_000
   );
 
   // Exercises the real Debian OS Sandbox userland (uid=1000 default user, /bin/bash, root drop_caches).

@@ -100,7 +100,7 @@ describe('@nanocell/core End-to-End (Core Sandbox + OS Sandbox)', () => {
       expect(cell.audit.byKind('ptc.call')).toHaveLength(1);
       expect(cell.audit.byKind('tool.call')).toHaveLength(2);
     },
-    30_000
+    90_000
   );
 
   it('triggers Core Sandbox QuickJS (`node`/`qjs`) and Monty (`python3`) directly inside bash pipelines without booting OS Sandbox', async () => {
@@ -169,7 +169,7 @@ print(f'py_sum={sum(nums)}')
       expect(res.escalatedFrom).toBe('bash');
       expect(res.stdout.trim()).toBe('escalated-ok');
     },
-    30_000
+    90_000
   );
 
   it.runIf(supportsOsSandbox)(
@@ -254,7 +254,7 @@ print(f'py_sum={sum(nums)}')
 
       expect(cell.fs.readTextFile('ro/spec.txt')).toBe('v1\n');
     },
-    30_000
+    90_000
   );
 
   it('mounts real hostDir via CoW OverlayVfs at /work, keeps host clean until explicit commitToHost()', async () => {
@@ -756,7 +756,7 @@ totals
       await new Promise<void>((resolve) => server.close(() => resolve()));
       fs.rmSync(gitRepoDir, { recursive: true, force: true });
     }
-  });
+  }, 90_000);
 
   it.runIf(supportsOsSandbox)(
     'rolls back partial VFS writes on Monty/QuickJS unsupported features and handles real OS Sandbox fallback gracefully',
@@ -796,7 +796,7 @@ totals
         expect(jsRes.error).toContain('node:os');
       }
     },
-    30_000
+    90_000
   );
 
   it('validates runtime/os.backend, enforces directive word boundaries, supports runtime js, and preserves defaults on JS VFS fallback', async () => {

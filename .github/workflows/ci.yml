@@ -429,12 +429,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/fetch-toolbox.mjs --suite base
 
-      - name: Cache Wasmtime AOT cache
+      - name: Cache Wasmtime AOT & OS Sandbox artifacts
         uses: actions/cache@v4
         with:
-          path: ~/.cache/nanocell/aot
-          key: wasmtime-aot-node-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'dist/toolbox-wasm/base/*.wasm', 'pnpm-lock.yaml') }}
+          path: |
+            ~/.cache/nanocell/aot
+            ~/.cache/nanocell/os-images
+          key: wasmtime-aot-os-node-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'dist/toolbox-wasm/base/*.wasm', 'crates/nanocell-os/src/wasm_os/artifacts/mod.rs', 'pnpm-lock.yaml') }}
           restore-keys: |
+            wasmtime-aot-os-node-${{ runner.os }}-
             wasmtime-aot-node-${{ runner.os }}-
 
       - name: Install dependencies
@@ -513,6 +516,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/fetch-toolbox.mjs --suite base
+
+      - name: Cache Wasmtime AOT & OS Sandbox artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/nanocell/aot
+            ~/.cache/nanocell/os-images
+          key: wasmtime-aot-os-node-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'dist/toolbox-wasm/base/*.wasm', 'crates/nanocell-os/src/wasm_os/artifacts/mod.rs', 'pnpm-lock.yaml') }}
+          restore-keys: |
+            wasmtime-aot-os-node-${{ runner.os }}-
+            wasmtime-aot-node-${{ runner.os }}-
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
