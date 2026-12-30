@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-30
+
+### Added
+
+- **二期直编译 `KWIR` 原生 JIT（`kwemu-clif`）、ASLR 无关 `.kwbin` 磁盘缓存与 macOS 16 KiB 内存页即时回收（`crates/nanocell-os`）**：
+  - 新增 `KWIR` v1/v2 直编至 Cranelift 原生机器码 JIT（`wasm_os/jit/kwir.rs`，基于 `CallConv::Tail` 6 参数寄存器直传 ABI 与零 `Instance` 宿主机跳板，同时支持硬件 MMU 与软件 D-TLB、无锁 `AtomicNativeSlot` 分发、`TailLink` 补丁、跨进程 `xfer_epoch` 失效及后台 Tier-1 `speed` 热替换）。
+  - 新增位置无关内容寻址 `.kwbin` 持久化磁盘缓存（`wasm_os/jit/kwir_disk_cache.rs`），支持 SHA-256 校验、损坏自愈、有界 LRU 淘汰与原子 Tier-1 升级覆盖。
+  - 在 `wasm_os/hw_mmu.rs` 中新增 `MMU_OP_DISCARD` 触发的 macOS 16 KiB 宿主机页 `MAP_FIXED` 匿名映射即时回收，并在 `os_app_bench` / `os_e2e_bench` 提供零开销 `--stats` / `NANOCELL_OS_KWIR_STATS=1` 归因统计。
+
 ### Fixed
 
 - **修复纯 Rust `crates/nanocell-os` 9P2000.L 属主不匹配导致 guest 无法写入工作区的问题（`crates/nanocell-os`）**：

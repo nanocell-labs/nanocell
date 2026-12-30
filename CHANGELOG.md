@@ -6,6 +6,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-30
+
+### Added
+
+- **Phase 2 Direct `KWIR` Native JIT (`kwemu-clif`), ASLR-Neutral `.kwbin` Disk Cache & macOS 16 KiB Page Reclamation (`crates/nanocell-os`)**:
+  - Added direct `KWIR` v1/v2 -> Cranelift native JIT compilation (`wasm_os/jit/kwir.rs`, `CallConv::Tail` 6-param register-passthrough ABI, zero-`Instance` host trampolines, supporting both Hardware MMU and Software D-TLB, lock-free `AtomicNativeSlot` dispatch, `TailLink` patching, cross-process `xfer_epoch` invalidation, and background Tier-1 `speed` hot-swap).
+  - Added ASLR-neutral content-addressed `.kwbin` disk caching (`wasm_os/jit/kwir_disk_cache.rs`) with SHA-256 envelope verification, corruption self-healing, bounded LRU eviction, and atomic Tier-1 upgrade overwrites.
+  - Added immediate macOS 16 KiB host page reclamation (`MAP_FIXED` anonymous replacement on `MMU_OP_DISCARD` in `wasm_os/hw_mmu.rs`) and zero-overhead `--stats` / `NANOCELL_OS_KWIR_STATS=1` attribution in `os_app_bench` / `os_e2e_bench`.
+
 ### Fixed
 
 - **Fix pure-Rust `crates/nanocell-os` 9P2000.L ownership mismatch blocking guest writes (`crates/nanocell-os`)**:
