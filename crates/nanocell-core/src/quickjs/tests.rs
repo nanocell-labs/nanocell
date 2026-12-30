@@ -802,3 +802,74 @@ fn quickjs_extract_bytes_arg_enforces_max_bytes_across_all_types() {
         assert!(extract_bytes_arg(&arr, 8).is_err(), "Array over max_bytes must fail");
     });
 }
+
+#[tokio::test]
+async fn quickjs_axios_interceptor_headers_and_stdin_idioms_work() {
+    let (_, vfs) = make_script_vfs();
+    // 1. axios request interceptor receives initialized `cfg.headers` object
+    let res_axios = exec_quickjs(
+        r#"
+import axios from 'axios';
+const inst = axios.create({ baseURL: 'http://127.0.0.1:9' });
+let saw = null;
+inst.interceptors.request.use((cfg) => {
+  cfg.headers['x-test'] = 'axios-ok';
+  saw = { type: typeof cfg.headers, hdr: cfg.headers['x-test'] };
+  throw new Error('stop-before-network');
+});
+try { await inst.get('/probe'); } catch {}
+return saw;
+"#
+        .to_string(),
+        Arc::clone(&vfs),
+        QuickJsExecOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_axios.exit_code, 0, "stderr: {} err: {:?}", res_axios.stderr, res_axios.error);
+    let val: serde_json::Value =
+        serde_json::from_str(res_axios.value_json.as_deref().unwrap()).unwrap();
+    assert_eq!(val["type"], "object");
+    assert_eq!(val["hdr"], "axios-ok");
+
+    // 2. fs.readFileSync(0, 'utf8') reads process stdin
+    let res_fd0 = exec_quickjs(
+        r#"
+import fs from 'node:fs';
+return fs.readFileSync(0, 'utf8');
+"#
+        .to_string(),
+        Arc::clone(&vfs),
+        QuickJsExecOptions {
+            stdin: "hello-fd0".to_string(),
+            ..QuickJsExecOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_fd0.exit_code, 0, "stderr: {} err: {:?}", res_fd0.stderr, res_fd0.error);
+    assert_eq!(res_fd0.value_json.as_deref(), Some("\"hello-fd0\""));
+
+    // 3. process.stdin.on('data') + on('end') EventEmitter streaming
+    let res_ev = exec_quickjs(
+        r#"
+process.stdin.setEncoding('utf8');
+const chunks = [];
+await new Promise((resolve) => {
+  process.stdin.on('data', (c) => chunks.push(c));
+  process.stdin.on('end', () => resolve());
+});
+return chunks.join('');
+"#
+        .to_string(),
+        Arc::clone(&vfs),
+        QuickJsExecOptions {
+            stdin: "stream-stdin-ok".to_string(),
+            ..QuickJsExecOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_ev.exit_code, 0, "stderr: {} err: {:?}", res_ev.stderr, res_ev.error);
+    assert_eq!(res_ev.value_json.as_deref(), Some("\"stream-stdin-ok\""));
+}

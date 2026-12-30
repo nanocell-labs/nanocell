@@ -1108,6 +1108,16 @@ r1 = subprocess.run(
 assert r1.returncode == 0
 assert r1.stdout == "/work/sub_dir:nanocell"
 
+# 1b. subprocess.run with relative cwd resolves against os.getcwd()
+r1_rel = subprocess.run(
+    ["pwd"],
+    cwd="sub_dir",
+    capture_output=True,
+    text=True,
+    check=True,
+)
+assert r1_rel.stdout.strip() == "/work/sub_dir"
+
 # 2. stdin input pipe + shell=True + stderr=STDOUT
 r2 = subprocess.run(
     "cat; echo err-line >&2",
@@ -1650,4 +1660,71 @@ for i in range(16):
         res.stderr, res.error
     );
     assert_eq!(res.value_json.as_deref(), Some("\"ok\""));
+}
+
+#[tokio::test]
+async fn monty_path_text_kwargs_sys_cli_strenum_and_email_utf8_work() {
+    let (_, vfs) = make_script_vfs();
+    let code = r#"
+import sys
+from pathlib import Path
+from enum import StrEnum, IntEnum
+from email.message import EmailMessage
+from email import message_from_bytes
+
+# 1. Path.write_text / Path.read_text with encoding= kwarg
+p = Path("/work/kw.txt")
+written = p.write_text("你好\nworld", encoding="utf-8")
+read_back = p.read_text(encoding="utf-8")
+assert written == 8 and read_back == "你好\nworld"
+
+# 2. sys.stdin & sys.stdout.write & sys.stdout.buffer.write
+in_data = sys.stdin.read()
+assert in_data == "piped-stdin-42"
+sys.stdout.write("OUT1:")
+sys.stdout.buffer.write(b"OUT2")
+
+# 3. isinstance(StrEnum, str) & isinstance(IntEnum, int)
+class Color(StrEnum):
+    RED = "red"
+
+class Code(IntEnum):
+    OK = 200
+
+assert isinstance(Color.RED, str)
+assert isinstance(Code.OK, int)
+assert issubclass(Color, str)
+assert issubclass(Code, int)
+
+# 4. UTF-8 email Subject round-trip via as_bytes / message_from_bytes
+msg = EmailMessage()
+msg["Subject"] = "测试邮件主题"
+msg.set_content("正文内容")
+parsed = message_from_bytes(msg.as_bytes())
+assert parsed["Subject"] == "测试邮件主题"
+"all-ok"
+"#;
+    let res = exec_monty(
+        code.to_string(),
+        Arc::clone(&vfs),
+        MontyExecOptions {
+            stdin: "piped-stdin-42".to_string(),
+            ..MontyExecOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.exit_code, 0, "stderr: {} err: {:?}", res.stderr, res.error);
+    assert_eq!(res.stdout, "OUT1:OUT2");
+    assert_eq!(res.value_json.as_deref(), Some("\"all-ok\""));
+
+    // 5. sys.exit(9) propagates numeric exit code cleanly
+    let exit_res = exec_monty(
+        "import sys; sys.exit(9)".to_string(),
+        Arc::clone(&vfs),
+        MontyExecOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(exit_res.exit_code, 9, "stderr: {}", exit_res.stderr);
 }

@@ -52,8 +52,22 @@ export const constants = {
 };
 
 export function readFileSync(path, options) {
-  const p = normalizePathArg(path);
   const enc = typeof options === 'string' ? options : options && options.encoding;
+  if (path === 0 || path === '/dev/stdin' || path === '/dev/fd/0') {
+    let raw = '';
+    if (
+      globalThis.process &&
+      globalThis.process.stdin &&
+      typeof globalThis.process.stdin.read === 'function'
+    ) {
+      raw = globalThis.process.stdin.read() ?? '';
+    } else if (typeof globalThis.stdin === 'string') {
+      raw = globalThis.stdin;
+    }
+    const buf = Buffer.from(raw, 'utf8');
+    return enc ? buf.toString(enc) : buf;
+  }
+  const p = normalizePathArg(path);
   const bytes = rawFs().readBytes(p);
   const buf = Buffer.from(bytes);
   return enc ? buf.toString(enc) : buf;

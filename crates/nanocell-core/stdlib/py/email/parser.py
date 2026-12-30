@@ -153,7 +153,10 @@ class BytesParser:
 
     def parsebytes(self, text, headersonly=False):
         if isinstance(text, bytes):
-            decoded = "".join(chr(b) for b in text)
+            try:
+                decoded = text.decode("utf-8")
+            except UnicodeDecodeError:
+                decoded = "".join(chr(b) for b in text)
         else:
             decoded = str(text)
         factory = self._class if self._class is not None else _default_factory(self.policy)

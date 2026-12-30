@@ -6,6 +6,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Fix pure-Rust `crates/nanocell-os` 9P2000.L ownership mismatch blocking guest writes (`crates/nanocell-os`)**:
+  - Map VFS ownership in 9P `TGETATTR` (`write_getattr_body`) to `unkernel`'s default unprivileged guest user (`uid=1000`, `gid=1000`) so `access=client` 9P mounts stay writable on Windows, macOS, and `MemoryVfs`/`SqliteVfs` overlays while preserving POSIX `mode` bits and host-side `PolicyVfs` enforcement.
+- **Fix WASI 0.3 `metadata_hash` / `is_same_object` handle-slot mismatch breaking `sed -i` (`crates/nanocell-engine`)**:
+  - Resolve underlying `VfsStat.ino` (with deterministic path-hash fallback when `ino <= 0`) in `metadata_hash`, `metadata_hash_at`, and `is_same_object` instead of comparing per-open descriptor slot IDs, fixing `NamedTempFile::reopen` panics during in-place edits (`sed -i`).
+- **Expose `networkBlockedCount` & `networkBlockedTargets` on Bash `JsExecResult` / `NanocellExecResult` (`crates/nanocell-napi`, `@nanocell/native`, `@nanocell/wasi-host`, `@nanocell/core`)**:
+  - Forward `NetworkBlockTracker` results from `nanocell-engine` through `JsExecResult`, `NativeBashExecResult`, `WasiRunResult`, and `NanocellExecResult` so `ask`-mode callers receive blocked hostnames even when WASI CLI tools (`curl`/`wget`/`xh`) omit hostnames from stderr.
+- **Fix QuickJS & Monty stdlib / CLI ergonomics and WIT PTC stream parameter handling (`crates/nanocell-core`, `crates/nanocell-engine`)**:
+  - Initialize `config.headers = {}` before `axios` request interceptors run; add `fs.readFileSync(0, ...)` and Node.js-compatible `process.stdin` EventEmitter streaming (`on('data')`, `on('end')`, `setEncoding`, `Symbol.asyncIterator`).
+  - Support `Path.write_text` / `Path.read_text` keyword arguments (`encoding=`, `errors=`, `newline=`) and `sys.exit` / `sys.stdin` / `sys.stdout.write` / `sys.stdout.buffer.write` in Monty via lazy AST polyfill (`_nc_compat.py`); resolve relative `cwd` against `os.getcwd()` in Monty `subprocess`; support `isinstance(StrEnum, str)` / `isinstance(IntEnum, int)` and UTF-8 `BytesParser.parsebytes` in `email`.
+  - Omit `is_binary` parameters from WIT PTC JSON Schema `required` lists and fall back to `binary_input` when `args.data` is an empty string `""`.
+
 ## [0.4.3] - 2026-12-30
 
 ### BREAKINGCHANGE:

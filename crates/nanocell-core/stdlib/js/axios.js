@@ -304,6 +304,11 @@ export function create(instanceDefaults = {}) {
       config = { ...configOrUrl };
     }
     if (!config.method) config.method = 'get';
+    // Always initialize `config.headers` before request interceptors run so idiomatic
+    // `cfg.headers['x-custom'] = '...'` works identically to upstream axios.
+    if (config.headers === undefined || config.headers === null) {
+      config.headers = {};
+    }
 
     let chain = [dispatchRequest, undefined];
     interceptors.request.forEach((h) => {

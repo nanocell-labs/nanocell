@@ -171,7 +171,15 @@ class CompletedProcess:
 
 
 def _execute_raw(cmd_args, shell, cwd, env, stdin_bytes, timeout, merge_stderr):
-    eff_cwd = _os.getcwd() if cwd is None else str(_os.fspath(cwd))
+    if cwd is None:
+        eff_cwd = _os.getcwd()
+    else:
+        raw_cwd = str(_os.fspath(cwd))
+        if raw_cwd.startswith("/"):
+            eff_cwd = raw_cwd
+        else:
+            base = _os.getcwd().rstrip("/")
+            eff_cwd = f"{base}/{raw_cwd}" if base else f"/{raw_cwd}"
     _check_no_nul(eff_cwd)
     meta = {
         "args": cmd_args,
