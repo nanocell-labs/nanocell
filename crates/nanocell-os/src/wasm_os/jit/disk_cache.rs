@@ -82,6 +82,7 @@ pub(crate) fn configure_disk_jit_cache(cache_root: &Path, _engine: &Engine) {
         _ => Some(cache_root.to_path_buf()),
     };
     super::sidecar::configure_sidecar_disk_cache(effective_root.as_deref());
+    super::kwir_disk_cache::configure_kwir_disk_cache(effective_root.as_deref());
     let mut mgr = lock_or_recover(disk_jit_cache_manager());
     let Some(root) = effective_root else {
         mgr.explicitly_disabled = true;
@@ -623,6 +624,7 @@ pub(super) fn enqueue_async_cwasm_persist(
 /// no writes are queued). Ensures deterministic read-your-own-writes across warm reloads and
 /// clean VM shutdown.
 pub(crate) fn flush_pending_async_cwasm_writes() {
+    super::kwir_disk_cache::flush_pending_async_kwbin_writes();
     if PENDING_ASYNC_DISK_WRITES.load(Ordering::Acquire) == 0 {
         return;
     }
