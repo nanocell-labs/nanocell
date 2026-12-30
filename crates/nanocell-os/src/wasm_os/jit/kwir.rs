@@ -1203,7 +1203,10 @@ fn tier1_worker_tx() -> Option<&'static mpsc::SyncSender<Tier1Job>> {
     static WORKER: OnceLock<Option<mpsc::SyncSender<Tier1Job>>> = OnceLock::new();
     WORKER
         .get_or_init(|| {
+            // Cranelift's x86_64 backend currently requires `preserve_frame_pointers = true`
+            // for `CallConv::Tail` (`return_call_indirect`) emission.
             let tuning = NativeJitTuning {
+                preserve_frame_pointers: cfg!(target_arch = "x86_64"),
                 full_hw_perm: true,
                 va_limit_is_4gib: true,
                 v1_tail_links: v1_tail_links_enabled(),
@@ -2612,7 +2615,10 @@ impl KwirEngine {
             (blk, true, false)
         } else {
             if st.compiler.is_none() {
+                // Cranelift's x86_64 backend currently requires `preserve_frame_pointers = true`
+                // for `CallConv::Tail` (`return_call_indirect`) emission.
                 let mut tuning = NativeJitTuning {
+                    preserve_frame_pointers: cfg!(target_arch = "x86_64"),
                     full_hw_perm: true,
                     va_limit_is_4gib: true,
                     v1_tail_links: v1_tail_links_enabled(),
@@ -6817,6 +6823,7 @@ mod tests {
             flush_pending_async_kwbin_writes();
         } else {
             let tuning = NativeJitTuning {
+                preserve_frame_pointers: cfg!(target_arch = "x86_64"),
                 full_hw_perm: true,
                 va_limit_is_4gib: true,
                 v1_tail_links: v1_tail_links_enabled(),
