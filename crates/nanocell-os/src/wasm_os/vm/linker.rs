@@ -595,15 +595,23 @@ pub(super) fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
                 }
                 let mut wasm_bytes = vec![0u8; range.len()];
                 vm.mem_read(range.start, &mut wasm_bytes);
-                if let Some(rc) =
-                    vm.try_install_native_intrinsic_slot(&mut caller, cpu_id, &wasm_bytes, slot as u32)
-                {
-                    return rc;
-                }
-                if let Some(rc) =
-                    vm.try_install_wave18_aot_slot(&mut caller, cpu_id, &wasm_bytes, slot as u32)
-                {
-                    return rc;
+                if !jit::is_kwir_stream(&wasm_bytes) {
+                    if let Some(rc) = vm.try_install_native_intrinsic_slot(
+                        &mut caller,
+                        cpu_id,
+                        &wasm_bytes,
+                        slot as u32,
+                    ) {
+                        return rc;
+                    }
+                    if let Some(rc) = vm.try_install_wave18_aot_slot(
+                        &mut caller,
+                        cpu_id,
+                        &wasm_bytes,
+                        slot as u32,
+                    ) {
+                        return rc;
+                    }
                 }
                 let guest_va = vm.cpus[cpu_id].hw_mmu.as_ref().map(|m| m.guest_va());
                 let mut task_jit = std::mem::take(&mut caller.data_mut().jit);
@@ -641,6 +649,35 @@ pub(super) fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
         "kw_host_jit_mmu",
         |caller: Caller<'_, TaskStore>, op: u32, a: u64, b: u64, c: u64| -> i32 {
             let data = caller.data();
+            if op == 12 {
+                data.vm.cpus[data.cpu_id].jit.register_kwir_chain_1(a, b, c);
+                return 0;
+            }
+            if op == 13 {
+                data.vm.cpus[data.cpu_id].jit.register_kwir_chain_2(a, b, c);
+                return 0;
+            }
+            if op == 14 {
+                data.vm.cpus[data.cpu_id].jit.register_kwir_chain_3(a, b, c);
+                return 0;
+            }
+            if op == 15 {
+                data.vm.cpus[data.cpu_id].jit.register_kwir_chain_4(a, b, c);
+                return 0;
+            }
+            if op == 16 {
+                data.vm.cpus[data.cpu_id].jit.register_kwir_xfer_epoch(a);
+                return 0;
+            }
+            if matches!(
+                op,
+                hw_mmu::MMU_OP_UNMAP
+                    | hw_mmu::MMU_OP_RESET
+                    | hw_mmu::MMU_OP_SWITCH_ASID
+                    | hw_mmu::MMU_OP_EVICT_ASID
+            ) {
+                data.vm.cpus[data.cpu_id].jit.invalidate_kwir_links();
+            }
             if op == hw_mmu::MMU_OP_DISCARD {
                 return match data.vm.discard_guest_ram(a, b) {
                     Ok(_) => 1,
@@ -678,6 +715,12 @@ pub(super) fn build_base_linker(engine: &Engine) -> Result<Linker<TaskStore>> {
                     out
                 });
                 let flush_now = (c & hw_mmu::BATCH_FLAG_DEFER) == 0;
+                if entries
+                    .iter()
+                    .any(|e| matches!(e.op, hw_mmu::MMU_OP_UNMAP | hw_mmu::MMU_OP_RESET))
+                {
+                    data.vm.cpus[data.cpu_id].jit.invalidate_kwir_links();
+                }
                 // Handle any `MMU_OP_DISCARD` items via SMP-wide `discard_guest_ram` so every
                 // vCPU's `HwMmuAperture` + ASID cache drops stale aliases before `madvise`.
                 let mut seg_start = 0usize;

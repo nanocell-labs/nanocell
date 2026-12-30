@@ -34,6 +34,10 @@ pub use crate::wasm_os::intrinsics::ENV_NATIVE_INTRINSICS;
 #[allow(dead_code)]
 pub(crate) mod io_ring;
 pub(crate) mod jit;
+pub use crate::wasm_os::jit::{
+    dump_kwir_stats_summary, dump_kwir_stats_summary_labeled, enable_kwir_stats,
+    is_kwir_stats_enabled, reset_kwir_stats,
+};
 pub(crate) mod kernel_wait;
 pub(crate) mod kwpatch;
 pub(crate) mod kwtty;
