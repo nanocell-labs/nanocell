@@ -633,6 +633,22 @@ fn fnv1a_hash(s: &str) -> u64 {
     h
 }
 
+/// Derive a stable WASI `MetadataHashValue` from a `VfsStat`, falling back to a path hash
+/// when the backing VFS reports `ino <= 0` (such as Windows lower-layer host files).
+fn vfs_stat_metadata_hash(st: &VfsStat, fallback_path: &str) -> MetadataHashValue {
+    if st.ino > 0 {
+        MetadataHashValue {
+            lower: st.ino as u64,
+            upper: 1,
+        }
+    } else {
+        MetadataHashValue {
+            lower: fnv1a_hash(fallback_path),
+            upper: 3,
+        }
+    }
+}
+
 fn resolve_rel_path(base: &str, rel: &str) -> Result<String, ErrorCode> {
     if rel.is_empty() {
         return Err(ErrorCode::NoEntry);
@@ -1912,9 +1928,18 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             let b = view.table.get(&other)?;
             match (&a.backing, &b.backing) {
                 (
-                    DescriptorBacking::Vfs { ino: Some(ia), .. },
-                    DescriptorBacking::Vfs { ino: Some(ib), .. },
-                ) => Ok(ia == ib),
+                    DescriptorBacking::Vfs { ino: ia, .. },
+                    DescriptorBacking::Vfs { ino: ib, .. },
+                ) => {
+                    let ha = crate::vfs_stat_inode_or_path(&view.state.vfs, *ia, &a.path)
+                        .map(|st| vfs_stat_metadata_hash(&st, &a.path));
+                    let hb = crate::vfs_stat_inode_or_path(&view.state.vfs, *ib, &b.path)
+                        .map(|st| vfs_stat_metadata_hash(&st, &b.path));
+                    match (ha, hb) {
+                        (Ok(ma), Ok(mb)) => Ok(ma.lower == mb.lower && ma.upper == mb.upper),
+                        _ => Ok(a.path == b.path),
+                    }
+                }
                 _ => Ok(a.path == b.path),
             }
         })
@@ -1928,16 +1953,12 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
             let view = s.get();
             let desc = view.table.get(&fd)?;
             match &desc.backing {
-                DescriptorBacking::Vfs { ino: Some(i), .. } => Ok(Ok(MetadataHashValue {
-                    lower: *i as u64,
-                    upper: 1,
-                })),
-                DescriptorBacking::Vfs { ino: None, .. } => {
-                    match crate::vfs_stat(&view.state.vfs, &desc.path) {
-                        Ok(st) => Ok(Ok(MetadataHashValue {
-                            lower: st.ino as u64,
-                            upper: 1,
-                        })),
+                DescriptorBacking::Vfs { ino, .. } => {
+                    // Resolve the underlying `VfsStat.ino` rather than returning the per-open
+                    // descriptor handle slot ID (`open_inode`), so two handles to the same file
+                    // (e.g. `NamedTempFile::reopen` in `sed -i`) observe an identical metadata hash.
+                    match crate::vfs_stat_inode_or_path(&view.state.vfs, *ino, &desc.path) {
+                        Ok(st) => Ok(Ok(vfs_stat_metadata_hash(&st, &desc.path))),
                         Err(e) => Ok(Err(vfs_err_to_wasi(e))),
                     }
                 }
@@ -1968,10 +1989,7 @@ impl<U> types::HostDescriptorWithStore<U> for NanocellFsData {
                 crate::vfs_lstat(&view.state.vfs, target)
             };
             match st_res {
-                Ok(st) => Ok(Ok(MetadataHashValue {
-                    lower: st.ino as u64,
-                    upper: 1,
-                })),
+                Ok(st) => Ok(Ok(vfs_stat_metadata_hash(&st, target))),
                 Err(e) => Ok(Err(vfs_err_to_wasi(e))),
             }
         })
@@ -2152,5 +2170,34 @@ mod tests {
         assert_eq!(checker("/dev/zero", true), Err(VfsErrorCode::Erofs));
         assert!(checker("/dev/null", true).is_ok());
         assert_eq!(checker("/dev/urandom", false), Err(VfsErrorCode::Eacces));
+    }
+
+    #[test]
+    fn vfs_stat_metadata_hash_uses_underlying_inode_not_open_handle_slot() {
+        let mut st_a = VfsStat {
+            ino: 42,
+            file_type: FileType::File,
+            mode: 0o644,
+            size: 10,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            atime_ms: 0,
+            mtime_ms: 0,
+            ctime_ms: 0,
+            rev: 1,
+        };
+        let h_a = vfs_stat_metadata_hash(&st_a, "/work/.tmp1");
+        assert_eq!(h_a.lower, 42);
+        assert_eq!(h_a.upper, 1);
+
+        // Windows lower-layer host entries report ino=0; fallback must be deterministic by path.
+        st_a.ino = 0;
+        let h_zero_1 = vfs_stat_metadata_hash(&st_a, "/work/lower.txt");
+        let h_zero_2 = vfs_stat_metadata_hash(&st_a, "/work/lower.txt");
+        let h_other = vfs_stat_metadata_hash(&st_a, "/work/other.txt");
+        assert_eq!(h_zero_1.lower, h_zero_2.lower);
+        assert_eq!(h_zero_1.upper, 3);
+        assert_ne!(h_zero_1.lower, h_other.lower);
     }
 }
