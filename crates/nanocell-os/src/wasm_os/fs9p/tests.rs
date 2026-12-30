@@ -4849,3 +4849,31 @@ fn p9_readdir_prefetch_rev_validated_coherence_and_lstat_reduction_on_500_files(
         "when get_rev_shared() returns None, TWALK and TGETATTR must both hit live VFS lstat"
     );
 }
+
+#[test]
+fn p9_getattr_maps_vfs_ownership_to_default_guest_user_uid_gid() {
+    let mut mem = MemoryVfs::new();
+    mem.mkdir("/work", MkdirOptions { recursive: true, mode: None })
+        .unwrap();
+    mem.write_file("/work/hello.txt", b"hi", WriteFileOptions::default())
+        .unwrap();
+    // MemoryVfs entries default to uid=0, gid=0; 9P TGETATTR must map them to guest user (1000:1000)
+    // so unkernel's non-root `user` (uid=1000) can write on `access=client` 9P mounts.
+    let vfs: SharedVfs = new_shared_vfs(Box::new(mem));
+    let (mut sess, exports) = make_test_session(Arc::clone(&vfs), "/work");
+    let mut reply = Writer::new(4096);
+
+    let mut ga_root = Writer::new(16);
+    ga_root.u32(1);
+    ga_root.u64(P9_STATS_BASIC);
+    sess.handle(&exports, TGETATTR, &ga_root.buf[HDR_LEN..], &mut reply)
+        .unwrap();
+    let mut rd = Reader::new(reply.payload());
+    let _valid = rd.u64().unwrap();
+    let _qid = rd.bytes(13).unwrap();
+    let _mode = rd.u32().unwrap();
+    let uid = rd.u32().unwrap();
+    let gid = rd.u32().unwrap();
+    assert_eq!(uid, DEFAULT_GUEST_UID);
+    assert_eq!(gid, DEFAULT_GUEST_GID);
+}

@@ -496,6 +496,16 @@ pub(super) fn push_readdirplus_entry(
     buf.extend_from_slice(&nb[..len]);
 }
 
+/// Default unprivileged guest `user` UID/GID inside `unkernel`.
+///
+/// `kwbox 9p` mounts exports with `access=client`, so the guest Linux kernel enforces POSIX DAC
+/// checks against the UID/GID returned by `TGETATTR`. Mapping host/VFS ownership (which is `0:0`
+/// on Windows, `MemoryVfs`/`SqliteVfs`, or host-specific like `501:20` on macOS) to the guest
+/// `user` UID/GID ensures writable `0755`/`0644` VFS trees remain writable inside the guest while
+/// preserving read-only `mode` bits and host-side `PolicyVfs` enforcement.
+pub(super) const DEFAULT_GUEST_UID: u32 = 1000;
+pub(super) const DEFAULT_GUEST_GID: u32 = 1000;
+
 #[inline]
 pub(super) fn write_getattr_body(
     w: &mut Writer,
@@ -516,8 +526,8 @@ pub(super) fn write_getattr_body(
     w.u64(P9_STATS_BASIC);
     w.qid_parts(st, vfs_prefix, rel_path, export_hash, vfs_epoch);
     w.u32(fmt | (st.mode & 0o7777));
-    w.u32(st.uid);
-    w.u32(st.gid);
+    w.u32(DEFAULT_GUEST_UID);
+    w.u32(DEFAULT_GUEST_GID);
     w.u64(u64::from(st.nlink));
     w.u64(0); // rdev
     w.u64(st.size);
