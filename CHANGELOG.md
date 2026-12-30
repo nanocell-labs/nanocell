@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-30
+
 ### BREAKINGCHANGE:
 
 - **BREAKINGCHANGE: Replace legacy JS `@nanocell/runtime-wasm-os` with pure-Rust N-API `crates/nanocell-os` (`@nanocell/native`, `@nanocell/core`, `crates/nanocell-napi`)**:
