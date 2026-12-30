@@ -1,10 +1,8 @@
-import { spawnSync } from 'node:child_process';
 import {
   configToNanocellOptions,
   createNanocell,
   ensureSandboxDir,
   loadSandboxState,
-  resolveOsSandboxBackend,
   type Nanocell,
   type NanocellConfigFile,
   type NanocellOsConfig,
@@ -12,7 +10,6 @@ import {
   type OsSandboxBackend,
   type PersistedMount,
 } from '../index.js';
-import type { ParsedCli } from './args.js';
 
 export function isBrokenPipeError(err: unknown): boolean {
   if (typeof err !== 'object' || err === null) return false;
@@ -37,33 +34,6 @@ export function writeStreamChunk(stream: NodeJS.WriteStream, chunk: Uint8Array):
     if (isBrokenPipeError(err)) return false;
     throw err;
   }
-}
-
-export function ensureJspiIfNeeded(parsed: ParsedCli): void {
-  // JSPI (`WebAssembly.Suspending`) is only required by the optional Wasm-Linux OS Sandbox (`@nanocell/runtime-wasm-os` / `unkernel`, Node 24+).
-  // The Core Sandbox (QuickJS/Monty + Brush + WASI toolbox on Rust Wasmtime 51) runs natively without V8 JSPI.
-  if (parsed.subcommand !== 'exec') return;
-  if (parsed.noOs) return;
-  // Only `bash` never escalates to OS Sandbox; `ts`/`js`/`py`/`auto`/`os` may fall back on unsupported features.
-  if (parsed.runtime === 'bash') {
-    return;
-  }
-  if (resolveOsSandboxBackend(parsed.osBackend ?? 'wasm-os') !== 'wasm-os') return;
-  if ('Suspending' in WebAssembly) return;
-  if (process.env.NANOCELL_JSPI_REEXEC === '1') return;
-
-  const nodeMajor = Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10);
-  if (nodeMajor < 24) return;
-
-  const res = spawnSync(
-    process.execPath,
-    ['--experimental-wasm-jspi', ...process.argv.slice(1)],
-    {
-      stdio: 'inherit',
-      env: { ...process.env, NANOCELL_JSPI_REEXEC: '1' },
-    }
-  );
-  process.exit(res.status ?? 1);
 }
 
 export function openPersistedSandbox(

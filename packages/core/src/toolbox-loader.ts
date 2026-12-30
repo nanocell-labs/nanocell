@@ -2,6 +2,8 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
+import type { RegisterWitPtcOptions, RegisterWitPtcResult } from '@nanocell/native';
+import type { PtcToolSpec } from '@nanocell/wasi-host';
 import { parseToml, type TomlTable } from './toml-parser.js';
 import type { NanocellPluginObject } from './plugin.js';
 
@@ -76,6 +78,8 @@ export interface LoadToolboxOptions {
   exclude?: readonly string[];
   /** Register classic CLI aliases declared by each component. Default: `true`. */
   aliases?: boolean;
+  /** Register typed WASI 0.3 WIT PTC interfaces declared by components with `ptc.enabled = true`. Default: `true`. */
+  ptc?: boolean;
   /** Verify SHA-256 digests when declared in the manifest. Default: `true`. */
   verifySha256?: boolean;
   /** Allow overriding protected core shell commands. Default: `false`. */
@@ -94,6 +98,10 @@ export interface ToolboxRegisterTarget {
       aliases?: string[];
     }
   ): unknown;
+  registerWasip3PtcFile?(
+    wasmPath: string,
+    opts?: RegisterWitPtcOptions
+  ): RegisterWitPtcResult;
 }
 
 export interface LoadedToolboxComponent {
@@ -103,12 +111,15 @@ export interface LoadedToolboxComponent {
   readonly wasmPath: string;
   readonly sha256: string;
   readonly stats: unknown;
+  readonly ptcTools?: readonly PtcToolSpec[];
 }
 
 export interface LoadedToolboxResult {
   readonly manifest: ToolPackManifest;
   readonly components: readonly LoadedToolboxComponent[];
   readonly commands: readonly string[];
+  readonly ptcTools: readonly PtcToolSpec[];
+  readonly ptcNamespaces: readonly string[];
 }
 
 function asString(v: unknown, label: string): string {
@@ -409,11 +420,14 @@ export function loadToolbox(
   }
 
   const includeAliases = opts.aliases ?? true;
+  const registerPtc = opts.ptc ?? true;
   const verifySha256 = opts.verifySha256 ?? true;
   const allowOverride = opts.allowOverride ?? false;
 
   const loaded: LoadedToolboxComponent[] = [];
   const allCommands: string[] = [];
+  const allPtcTools: PtcToolSpec[] = [];
+  const ptcNamespaceSet = new Set<string>();
 
   for (const comp of selected) {
     const wasmPath = path.resolve(manifest.baseDir, comp.wasm);
@@ -444,6 +458,27 @@ export function loadToolbox(
       aliases,
     });
 
+    let compPtcTools: readonly PtcToolSpec[] | undefined;
+    if (registerPtc && comp.ptc?.enabled && target.registerWasip3PtcFile) {
+      const interfaceFilter = [
+        ...(comp.ptc.namespace ? [comp.ptc.namespace] : []),
+        ...(comp.ptc.extraNamespaces ?? []),
+      ];
+      // Leave `namespace` unset so Rust derives concise interface short names
+      // (e.g. "nanocell:office/pdf@0.1.0" -> "pdf", "nanocell:office/diagram@0.1.0" -> "diagram").
+      const ptcRes = target.registerWasip3PtcFile(wasmPath, {
+        componentName: comp.componentName,
+        ...(interfaceFilter.length > 0 ? { interfaceFilter } : {}),
+      });
+      compPtcTools = ptcRes.specs;
+      for (const spec of ptcRes.specs) {
+        allPtcTools.push(spec);
+        if (spec.namespace) {
+          ptcNamespaceSet.add(spec.namespace);
+        }
+      }
+    }
+
     loaded.push({
       id: comp.id,
       primaryCommand: primaryCommand!,
@@ -451,6 +486,7 @@ export function loadToolbox(
       wasmPath,
       sha256,
       stats,
+      ...(compPtcTools ? { ptcTools: compPtcTools } : {}),
     });
     allCommands.push(...cmds);
   }
@@ -460,6 +496,8 @@ export function loadToolbox(
     manifest,
     components: loaded,
     commands: allCommands,
+    ptcTools: allPtcTools,
+    ptcNamespaces: Array.from(ptcNamespaceSet).sort(),
   };
 }
 
@@ -486,6 +524,7 @@ export function toolbox(
   if (opts.commands?.length) config.commands = [...opts.commands];
   if (opts.exclude?.length) config.exclude = [...opts.exclude];
   if (opts.aliases !== undefined) config.aliases = opts.aliases;
+  if (opts.ptc !== undefined) config.ptc = opts.ptc;
   if (opts.verifySha256 !== undefined) config.verifySha256 = opts.verifySha256;
   if (opts.allowOverride !== undefined) config.allowOverride = opts.allowOverride;
 

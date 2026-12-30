@@ -6,9 +6,12 @@ import { VfsError } from '@nanocell/vfs';
 import {
   HostAbortedError,
   HostTimeoutError,
+  PtcReply,
   type AuditSink,
   type HostCommandBus,
   type PtcToolBus,
+  type PtcToolResponse,
+  type PtcToolSpec,
   type VirtualDeviceInstance,
   type VirtualDeviceIoContext,
   type VirtualDeviceSpec,
@@ -24,16 +27,20 @@ import {
   type JsExecStats,
   type JsHostCommandRequest,
   type JsHostCommandResponse,
+  type JsInvokeWitPtcOptions,
   type JsRegisterWasmOptions,
+  type JsRegisterWitPtcOptions,
   type JsToolboxMetadata,
   type NativeDeviceRegistryHandle,
   type NativeEngineHandle,
   type NativePtcRegistryHandle,
+  type NativeWitPtcRegistryHandle,
 } from './binding.js';
 import {
   createNativePtcHandler,
   execNativeMonty,
   execNativeQuickJs,
+  fromNativePtcSpecs,
   type NativeMontyRunOptions,
   type NativeQuickJsRunOptions,
   type NativeScriptExecResult,
@@ -110,8 +117,177 @@ export interface NativeBashExecOptions {
   onAudit?: AuditSink;
   commandBus?: HostCommandBus;
   ptcBus?: PtcToolBus;
+  witPtc?: NativeWitPtcRegistry;
   ptcToolsDisplayDir?: string;
   devices?: NativeDeviceRegistryAdapter;
+}
+
+export interface RegisterWitPtcOptions {
+  componentName?: string;
+  namespace?: string;
+  interfaceFilter?: readonly string[];
+  witSource?: string;
+  preset?: boolean;
+  maxBinaryInputBytes?: number;
+}
+
+export interface RegisterWitPtcResult {
+  readonly specs: readonly PtcToolSpec[];
+  readonly stats: JsAotLoadStats;
+}
+
+export interface InvokeWitPtcOptions {
+  cwd?: string;
+  binaryInput?: Uint8Array;
+  memoryLimitBytes?: number;
+  allowNetwork?: boolean;
+  networkPolicy?: Record<string, unknown>;
+  signal?: AbortSignal;
+}
+
+/**
+ * Session-scoped Rust registry holding reflected WASI 0.3 WIT PTC components.
+ * Pass to `NativeWasmEngine.execBash` / `execJs` / `execPy` for zero-JS-crossing execution.
+ */
+export class NativeWitPtcRegistry {
+  readonly native: NativeWitPtcRegistryHandle;
+
+  constructor(opts: { maxConcurrent?: number; defaultMaxBinaryInputBytes?: number } = {}) {
+    const binding = loadNativeBinding();
+    this.native = new binding.NativeWitPtcRegistry(
+      opts.maxConcurrent,
+      opts.defaultMaxBinaryInputBytes
+    );
+  }
+
+  registerFile(
+    engine: NativeWasmEngine,
+    wasmPath: string,
+    opts?: RegisterWitPtcOptions
+  ): RegisterWitPtcResult {
+    const jsOpts: JsRegisterWitPtcOptions | undefined = opts
+      ? {
+          componentName: opts.componentName,
+          namespace: opts.namespace,
+          interfaceFilter: opts.interfaceFilter ? [...opts.interfaceFilter] : undefined,
+          witSource: opts.witSource,
+          preset: opts.preset,
+          maxBinaryInputBytes: opts.maxBinaryInputBytes,
+        }
+      : undefined;
+    const raw = this.native.registerFile(engine.native, wasmPath, jsOpts);
+    return {
+      specs: fromNativePtcSpecs(raw.specs),
+      stats: raw.stats,
+    };
+  }
+
+  async registerBytes(
+    engine: NativeWasmEngine,
+    wasmBytes: Uint8Array,
+    opts?: RegisterWitPtcOptions
+  ): Promise<RegisterWitPtcResult> {
+    const buf = Buffer.isBuffer(wasmBytes)
+      ? wasmBytes
+      : Buffer.from(wasmBytes.buffer, wasmBytes.byteOffset, wasmBytes.byteLength);
+    const jsOpts: JsRegisterWitPtcOptions | undefined = opts
+      ? {
+          componentName: opts.componentName,
+          namespace: opts.namespace,
+          interfaceFilter: opts.interfaceFilter ? [...opts.interfaceFilter] : undefined,
+          witSource: opts.witSource,
+          preset: opts.preset,
+          maxBinaryInputBytes: opts.maxBinaryInputBytes,
+        }
+      : undefined;
+    const raw = await this.native.registerBytes(engine.native, buf, jsOpts);
+    return {
+      specs: fromNativePtcSpecs(raw.specs),
+      stats: raw.stats,
+    };
+  }
+
+  unregisterComponent(componentName: string): number {
+    return this.native.unregisterComponent(componentName);
+  }
+
+  unregisterNamespace(namespace: string): number {
+    return this.native.unregisterNamespace(namespace);
+  }
+
+  clear(): number {
+    return this.native.clear();
+  }
+
+  listSpecs(): PtcToolSpec[] {
+    return fromNativePtcSpecs(this.native.listSpecs());
+  }
+
+  hasTool(tool: string, namespace: string, name: string): boolean {
+    return this.native.hasTool(tool, namespace, name);
+  }
+
+  async invoke(
+    engine: NativeWasmEngine,
+    vfs: NativeVfsAdapter,
+    req: { tool: string; namespace: string; name: string; args?: Record<string, unknown> },
+    opts: InvokeWitPtcOptions = {}
+  ): Promise<PtcToolResponse | null> {
+    const abortHandle = opts.signal ? engine.native.createAbortHandle() : undefined;
+    let onAbort: (() => void) | undefined;
+    if (opts.signal && abortHandle) {
+      if (opts.signal.aborted) {
+        return PtcReply.error(`WIT PTC tool '${req.tool}' aborted`);
+      }
+      onAbort = () => abortHandle.abort();
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      const jsOpts: JsInvokeWitPtcOptions = {
+        cwd: opts.cwd,
+        binaryInput: opts.binaryInput
+          ? Buffer.isBuffer(opts.binaryInput)
+            ? opts.binaryInput
+            : Buffer.from(
+                opts.binaryInput.buffer,
+                opts.binaryInput.byteOffset,
+                opts.binaryInput.byteLength
+              )
+          : undefined,
+        memoryLimitBytes: opts.memoryLimitBytes,
+        allowNetwork: opts.allowNetwork,
+        networkPolicyJson: opts.networkPolicy ? JSON.stringify(opts.networkPolicy) : undefined,
+      };
+      const raw = await this.native.invoke(
+        engine.native,
+        vfs.native,
+        req.tool,
+        req.namespace,
+        req.name,
+        JSON.stringify(req.args ?? {}),
+        jsOpts,
+        abortHandle
+      );
+      if (!raw) return null;
+      if (!raw.ok) {
+        return PtcReply.error(raw.error ?? `WIT PTC tool '${req.tool}' failed`);
+      }
+      if (raw.kind === 'binary' && raw.binary) {
+        return PtcReply.binary(
+          new Uint8Array(raw.binary.buffer, raw.binary.byteOffset, raw.binary.byteLength),
+          raw.mediaType ?? 'application/octet-stream'
+        );
+      }
+      if (raw.kind === 'text') {
+        return PtcReply.text(raw.text ?? '');
+      }
+      return PtcReply.json(raw.dataJson !== undefined ? JSON.parse(raw.dataJson) : null);
+    } finally {
+      if (opts.signal && onAbort) {
+        opts.signal.removeEventListener('abort', onAbort);
+      }
+    }
+  }
 }
 
 export interface NativeBashExecResult {
@@ -503,7 +679,8 @@ export class NativeWasmEngine {
         jsOpts,
         opts.devices?.native,
         abortHandle,
-        nativePtc
+        nativePtc,
+        opts.witPtc?.native
       );
 
       if (raw.timedOut) {

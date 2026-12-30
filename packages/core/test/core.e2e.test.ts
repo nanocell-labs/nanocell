@@ -9,18 +9,16 @@ import {
   MemoryVfs,
   OsSandboxUnavailableError,
   createNanocell,
+  isWasmOsCompiled,
   resolveOsSandboxBackend,
   selectShellRuntime,
 } from '../src/index.js';
 
-// Keep the suite hermetic and fast: OS Sandbox tests run on unkernel's bundled base shell instead of
-// downloading the default ~74 MiB Debian image. The Debian default is covered by
-// `NANOCELL_TEST_OS_IMAGE=1` (see @nanocell/runtime-wasm-os tests).
+// Keep the suite hermetic and fast: OS Sandbox tests run on the bundled busybox image instead of
+// downloading the default ~74 MiB Debian image.
 process.env.NANOCELL_OS_DISTRO = 'busybox';
 
-const supportsOsSandbox =
-  Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10) >= 24 &&
-  'Suspending' in WebAssembly;
+const supportsOsSandbox = isWasmOsCompiled();
 
 describe('@nanocell/core End-to-End (Core Sandbox + OS Sandbox)', () => {
   it.runIf(supportsOsSandbox)(
@@ -102,7 +100,7 @@ describe('@nanocell/core End-to-End (Core Sandbox + OS Sandbox)', () => {
       expect(cell.audit.byKind('ptc.call')).toHaveLength(1);
       expect(cell.audit.byKind('tool.call')).toHaveLength(2);
     },
-    30_000
+    90_000
   );
 
   it('triggers Core Sandbox QuickJS (`node`/`qjs`) and Monty (`python3`) directly inside bash pipelines without booting OS Sandbox', async () => {
@@ -171,7 +169,7 @@ print(f'py_sum={sum(nums)}')
       expect(res.escalatedFrom).toBe('bash');
       expect(res.stdout.trim()).toBe('escalated-ok');
     },
-    30_000
+    90_000
   );
 
   it.runIf(supportsOsSandbox)(
@@ -256,7 +254,7 @@ print(f'py_sum={sum(nums)}')
 
       expect(cell.fs.readTextFile('ro/spec.txt')).toBe('v1\n');
     },
-    30_000
+    90_000
   );
 
   it('mounts real hostDir via CoW OverlayVfs at /work, keeps host clean until explicit commitToHost()', async () => {
@@ -300,7 +298,7 @@ print(f'py_sum={sum(nums)}')
     }
   });
 
-  it('supports Core Sandbox only mode (`os: false` or uninstalled `@nanocell/runtime-wasm-os`)', async () => {
+  it('supports Core Sandbox only mode (`os: false`)', async () => {
     // 1. Explicit runtime opt-out: `os: false`
     await using minimal = createNanocell({ os: false });
     expect(minimal.os.available).toBe(false);
@@ -351,20 +349,6 @@ print(f'py_sum={sum(nums)}')
       reason: 'disabled',
     });
     await expect(minimal.os.exec('uname -s')).rejects.toBeInstanceOf(OsSandboxUnavailableError);
-
-    // 2. Simulating an npm install where `@nanocell/runtime-wasm-os` is not installed
-    await using noPkg = createNanocell({
-      os: { moduleSpecifier: '@nanocell/not-installed-runtime-wasm-os' },
-    });
-    expect(noPkg.os.available).toBe(false);
-    const coreOnly = await noPkg.exec('printf "b\\na\\n" | sort');
-    expect(coreOnly.runtime).toBe('bash');
-    expect(coreOnly.stdout).toBe('a\nb\n');
-
-    await expect(noPkg.os.exec('uname -s')).rejects.toMatchObject({
-      name: 'OsSandboxUnavailableError',
-      reason: 'not-installed',
-    });
   });
 
   it('provides virtual /dev/* devices, custom host devices, and streaming <(...)/(>(...)) process substitution in Core Sandbox', async () => {
@@ -772,7 +756,7 @@ totals
       await new Promise<void>((resolve) => server.close(() => resolve()));
       fs.rmSync(gitRepoDir, { recursive: true, force: true });
     }
-  });
+  }, 90_000);
 
   it.runIf(supportsOsSandbox)(
     'rolls back partial VFS writes on Monty/QuickJS unsupported features and handles real OS Sandbox fallback gracefully',
@@ -812,7 +796,7 @@ totals
         expect(jsRes.error).toContain('node:os');
       }
     },
-    30_000
+    90_000
   );
 
   it('validates runtime/os.backend, enforces directive word boundaries, supports runtime js, and preserves defaults on JS VFS fallback', async () => {

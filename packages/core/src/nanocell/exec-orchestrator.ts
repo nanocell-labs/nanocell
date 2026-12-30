@@ -2,6 +2,7 @@ import type {
   NativeDeviceRegistryAdapter,
   NativeVfsAdapter,
   NativeWasmEngine,
+  NativeWitPtcRegistry,
 } from '@nanocell/native';
 import {
   BrushRuntime,
@@ -66,6 +67,7 @@ export interface ExecOrchestratorContext {
   readonly nativeVfs: NativeVfsAdapter | null;
   readonly nativeExecVfs: NativeVfsAdapter | null;
   readonly nativeDevices: NativeDeviceRegistryAdapter | null;
+  getWitPtcRegistry?: () => NativeWitPtcRegistry | undefined;
   getNativeEngine(): NativeWasmEngine;
   getBash(): BrushRuntime;
   execJs(code: string, opts?: QuickJsExecOptions): Promise<NanocellJsExecResult>;
@@ -147,6 +149,7 @@ export async function execBashScript(
         onAudit: ctx.auditSink,
         commandBus: ctx.commandBus,
         ptcBus: ctx.ptcBus,
+        witPtc: ctx.getWitPtcRegistry?.(),
         ptcToolsDisplayDir: ctx.ptcToolsDir,
         devices: ctx.nativeDevices ?? undefined,
       });
@@ -291,6 +294,7 @@ export async function execRouted(
       atomic: opts.atomic,
       rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
       allowNetwork: opts.allowNetwork ?? ctx.defaultNetwork,
+      networkPolicy: opts.networkPolicy,
       onStdoutChunk: opts.onStdoutChunk,
       onStderrChunk: opts.onStderrChunk,
     });
@@ -525,6 +529,7 @@ export function createPolicyView(
           rollbackOnNonZeroExit: opts.rollbackOnNonZeroExit,
           policyOverride: effectivePolicy,
           allowNetwork: effectiveAllowNetwork,
+          networkPolicy: opts.networkPolicy,
           onStdoutChunk: opts.onStdoutChunk,
           onStderrChunk: opts.onStderrChunk,
         });
@@ -565,6 +570,7 @@ export function createPolicyView(
               onAudit: combinedAudit,
               commandBus: ctx.commandBus,
               ptcBus: ctx.ptcBus,
+              witPtc: ctx.getWitPtcRegistry?.(),
               ptcToolsDisplayDir: ctx.ptcToolsDir,
               devices: ctx.nativeDevices ?? undefined,
             });

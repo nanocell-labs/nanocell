@@ -493,7 +493,7 @@ function scriptRequiresOsSandbox(
 }
 
 export interface SelectShellRuntimeOptions {
-  /** Whether the optional OS Sandbox (`@nanocell/runtime-wasm-os` or native OS driver) is enabled and available. Default: `true`. */
+  /** Whether the optional OS Sandbox (pure-Rust Wasm-Linux or native OS driver) is enabled and available. Default: `true`. */
   osAvailable?: boolean;
   /** Custom virtual `/dev/*` device paths registered in the Core Sandbox (kept on `'bash'`). */
   customDevicePaths?: readonly string[];

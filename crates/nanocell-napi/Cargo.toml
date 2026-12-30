@@ -9,8 +9,10 @@ description = "Zero-copy Node.js N-API v3 native bindings for nanocell-vfs and n
 crate-type = ["cdylib"]
 
 [dependencies]
+nanocell-common.workspace = true
 nanocell-vfs.workspace = true
 nanocell-engine.workspace = true
+nanocell-os.workspace = true
 nanocell-core.workspace = true
 napi = { version = "3", features = ["async", "tokio_rt", "napi9", "serde-json"] }
 napi-derive = "3"

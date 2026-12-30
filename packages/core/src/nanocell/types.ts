@@ -1,4 +1,10 @@
-import type { HostMountMode, NativeWasmEngine } from '@nanocell/native';
+import type {
+  HostMountMode,
+  NativeWasmEngine,
+  OsSandboxStatus,
+  RegisterWitPtcOptions,
+  RegisterWitPtcResult,
+} from '@nanocell/native';
 import type {
   MkdirOptions,
   RmOptions,
@@ -50,24 +56,31 @@ export type NanocellOsRuntimeOpts = Pick<
   | 'backend'
   | 'native'
   | 'memoryMiB'
+  | 'cpus'
   | 'distro'
   | 'distroCacheDir'
+  | 'cacheDir'
+  | 'dataDir'
+  | 'bundlePath'
+  | 'distroPath'
+  | 'artifactBaseUrl'
+  | 'offline'
   | 'network'
+  | 'networkPolicy'
   | 'persist'
   | 'jit'
-  | 'kernelOptions'
+  | 'swapMiB'
+  | 'swapCacheDir'
 >;
 
 export type NanocellOsConfig =
   | false
   | OsSandboxRuntimeLike
   | (NanocellOsRuntimeOpts & {
-      /** Set `false` to explicitly disable OS Sandbox even when `@nanocell/runtime-wasm-os` is installed. */
+      /** Set `false` to explicitly disable OS Sandbox. */
       enabled?: boolean;
-      /** Custom OS Sandbox runtime factory (overrides dynamic import of `@nanocell/runtime-wasm-os`). */
+      /** Custom OS Sandbox runtime factory overriding the built-in Rust / native loader. */
       factory?: OsSandboxRuntimeFactory;
-      /** Override the optional peer package specifier (mostly for testing / custom wrappers). */
-      moduleSpecifier?: string;
     });
 
 export interface NanocellMountConfig {
@@ -243,8 +256,16 @@ export interface NanocellOs {
   readonly available: boolean;
   /** True when the OS Sandbox runtime has been booted. */
   readonly booted: boolean;
+  /** Inspect current OS Sandbox runtime status (without booting the VM). */
+  status(): OsSandboxStatus | undefined;
+  /** Explicitly boot the OS Sandbox runtime lazily. */
+  boot(): Promise<OsSandboxStatus | undefined>;
+  /** Pre-warm kernel/distro artifacts without booting the OS Sandbox VM. */
+  warmup(): Promise<OsSandboxStatus | undefined>;
+  /** Stop the running OS Sandbox runtime if booted. */
+  stop(): Promise<void>;
   /**
-   * Lazily resolve and instantiate the selected OS Sandbox backend (Wasm-Linux by default,
+   * Lazily resolve and instantiate the selected OS Sandbox backend (pure-Rust Wasm-Linux by default,
    * native OS sandbox when configured). Throws `OsSandboxUnavailableError` if disabled or unavailable.
    */
   runtime(): Promise<OsSandboxRuntimeLike>;
@@ -337,6 +358,17 @@ export interface NanocellPtc {
   schemas(opts?: PtcSchemaExportOptions): PtcToolSchemaEntry[];
   /** Return the built-in `search_tool` definition (max 8 results). */
   searchToolSchema(strict?: boolean): PtcToolSchemaEntry;
+  /** Load, reflect, and register a WASI 0.3 WIT-exporting `.wasm` component as native PTC tools. */
+  registerWasip3File?(wasmPath: string, opts?: RegisterWitPtcOptions): RegisterWitPtcResult;
+  /** Asynchronously load, reflect, and register a WASI 0.3 WIT-exporting `.wasm` component from bytes. */
+  registerWasip3Bytes?(
+    wasmBytes: Uint8Array,
+    opts?: RegisterWitPtcOptions
+  ): Promise<RegisterWitPtcResult>;
+  /** Unregister all WIT PTC bindings registered under `componentName`. */
+  unregisterWasip3Component?(componentName: string): number;
+  /** Unregister all WIT PTC bindings under `namespace`. */
+  unregisterWasip3Namespace?(namespace: string): number;
 }
 
 export interface NanocellPolicyExecOptions extends BrushExecOptions {
@@ -482,7 +514,7 @@ export interface NanocellOptions {
   policy?: PolicyVfsOptions;
   /**
    * Optional OS Sandbox configuration. Backends:
-   * - `'wasm-os'` (default): `@nanocell/runtime-wasm-os` / `unkernel` Debian or Alpine Linux.
+   * - `'wasm-os'` (default): pure-Rust Wasm-Linux (`@nanocell/unkernel` on Wasmtime 52 with Cranelift JIT).
    * - `'native'`: host OS sandbox (macOS Seatbelt or Linux bubblewrap) via `NativeOsSandboxRuntime`.
    * - `'auto'`: prefer the native driver when available, otherwise fall back to `'wasm-os'`.
    *

@@ -22,6 +22,7 @@ use crate::monty::{JsMontyExecOptions, JsMontyExecResult, run_monty_exec};
 use crate::ptc::NativePtcRegistry;
 use crate::quickjs::{JsQuickJsExecOptions, JsQuickJsExecResult, run_quickjs_exec};
 use crate::vfs::NativeVfs;
+use crate::wit_ptc::{NativeWitPtcRegistry, wrap_ptc_handler_with_wit};
 
 /// Threshold above which async JS->Rust binary inputs (`stdin` / `registerWasmBytes`) stay pinned
 /// in V8 via `napi_ref` (zero `memcpy`), while tiny payloads (`<= 4 KiB`) copy immediately to avoid
@@ -556,6 +557,7 @@ impl NativeEngine {
     /// - Micro-batched streaming callbacks, async `HostCommandHandler`, and per-exec PTC bridge
     ///   for embedded `python3`/`node`/`ts` invocations inside bash
     #[napi]
+    #[allow(clippy::too_many_arguments)]
     pub async fn exec_bash(
         &self,
         vfs: &NativeVfs,
@@ -564,6 +566,7 @@ impl NativeEngine {
         devices: Option<&NativeDeviceRegistry>,
         abort_handle: Option<&NativeAbortHandle>,
         native_ptc: Option<&NativePtcRegistry>,
+        native_wit_ptc: Option<&NativeWitPtcRegistry>,
     ) -> Result<JsExecResult> {
         let shared_vfs = vfs.shared();
         let dev_policy = vfs.device_policy();
@@ -667,16 +670,32 @@ impl NativeEngine {
 
         let display_dir = normalize_display_tools_dir(ptc_tools_display_dir.as_deref());
         let (bridge_cfg, ptc_catalog) = if native_ptc.is_some()
+            || native_wit_ptc.is_some()
             || ptc_handler_opt.is_some()
             || exec_opts.memory_limit_bytes.is_some()
         {
             let ptc = resolve_ptc_exec_inputs(native_ptc, None, None, None, display_dir)?;
+            let eff_net = exec_opts.network_policy.clone().unwrap_or_else(|| {
+                Arc::new(nanocell_core::NetworkPolicy::from_legacy_allow(
+                    exec_opts.allow_network,
+                ))
+            });
+            let wrapped_ptc = wrap_ptc_handler_with_wit(
+                native_wit_ptc,
+                Some(Arc::clone(executor.engine())),
+                Some(Arc::clone(&shared_vfs)),
+                vfs.device_policy(),
+                eff_net,
+                exec_opts.memory_limit_bytes,
+                ptc_handler_opt,
+                ptc.usage.clone(),
+            );
             (
                 Some(ShellBridgeConfig {
                     ptc_usage: ptc.usage,
                     record_usage_on_dispatch: ptc.record_usage_on_dispatch,
                     ptc_tools_display_dir: display_dir.to_string(),
-                    ptc_handler: ptc_handler_opt,
+                    ptc_handler: wrapped_ptc,
                     monty_memory_limit_bytes: exec_opts.memory_limit_bytes,
                     quickjs_memory_limit_bytes: exec_opts.memory_limit_bytes,
                     ..ShellBridgeConfig::default()
@@ -745,6 +764,7 @@ impl NativeEngine {
         native_vfs: Option<&NativeVfs>,
         abort_handle: Option<&NativeScriptAbortHandle>,
         native_ptc: Option<&NativePtcRegistry>,
+        native_wit_ptc: Option<&NativeWitPtcRegistry>,
     ) -> Result<JsQuickJsExecResult> {
         run_quickjs_exec(
             Some(&self.inner),
@@ -753,6 +773,7 @@ impl NativeEngine {
             native_vfs,
             abort_handle,
             native_ptc,
+            native_wit_ptc,
         )
         .await
     }
@@ -766,6 +787,7 @@ impl NativeEngine {
         native_vfs: Option<&NativeVfs>,
         abort_handle: Option<&NativeScriptAbortHandle>,
         native_ptc: Option<&NativePtcRegistry>,
+        native_wit_ptc: Option<&NativeWitPtcRegistry>,
     ) -> Result<JsMontyExecResult> {
         run_monty_exec(
             Some(&self.inner),
@@ -774,6 +796,7 @@ impl NativeEngine {
             native_vfs,
             abort_handle,
             native_ptc,
+            native_wit_ptc,
         )
         .await
     }

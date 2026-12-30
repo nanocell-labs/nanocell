@@ -20,6 +20,7 @@ use crate::in_process::{
 };
 use crate::ptc::NativePtcRegistry;
 use crate::vfs::NativeVfs;
+use crate::wit_ptc::{NativeWitPtcRegistry, wrap_ptc_handler_with_wit};
 
 #[napi(object, object_to_js = false)]
 #[derive(Default)]
@@ -54,6 +55,7 @@ pub struct JsMontyExecOptions {
 
 define_js_script_exec_result!(JsMontyExecResult, MontyExecResult);
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_monty_exec(
     executor: Option<&CoreExecutor>,
     code: String,
@@ -61,6 +63,7 @@ pub(crate) async fn run_monty_exec(
     native_vfs: Option<&NativeVfs>,
     abort_handle: Option<&NativeScriptAbortHandle>,
     native_ptc: Option<&NativePtcRegistry>,
+    native_wit_ptc: Option<&NativeWitPtcRegistry>,
 ) -> Result<JsMontyExecResult> {
     let opts = opts.unwrap_or_default();
 
@@ -68,7 +71,7 @@ pub(crate) async fn run_monty_exec(
     let script_name = opts.script_name.unwrap_or_else(|| "main.py".to_string());
     let (stdout_cb, stdout_batcher) = make_batched_chunk_callback(opts.on_stdout_chunk);
     let (stderr_cb, stderr_batcher) = make_batched_chunk_callback(opts.on_stderr_chunk);
-    let ptc_handler = make_ptc_handler(opts.ptc_handler);
+    let js_ptc_handler = make_ptc_handler(opts.ptc_handler);
     let display_dir =
         normalize_display_tools_dir(opts.ptc_tools_display_dir.as_deref()).to_string();
     let ptc = resolve_ptc_exec_inputs(
@@ -81,6 +84,21 @@ pub(crate) async fn run_monty_exec(
     let network_policy = parse_network_policy_json(opts.network_policy_json.as_deref())?;
 
     let allow_network = opts.allow_network.unwrap_or(true);
+    let eff_net_for_wit = network_policy
+        .clone()
+        .unwrap_or_else(|| Arc::new(NetworkPolicy::from_legacy_allow(allow_network)));
+    // Leave WASI component store memory limit `None` so `NanocellEngine` applies its WASI elastic
+    // pool budget (default 256 MiB) rather than Monty's Python heap cap (default 32 MiB).
+    let ptc_handler = wrap_ptc_handler_with_wit(
+        native_wit_ptc,
+        executor.map(|e| Arc::clone(e.engine())),
+        native_vfs.map(NativeVfs::shared),
+        native_vfs.and_then(NativeVfs::device_policy),
+        eff_net_for_wit,
+        None,
+        js_ptc_handler,
+        ptc.usage.clone(),
+    );
     let timeout_ms = opts.timeout_ms.map(u64::from);
     let max_output_bytes = opts
         .max_output_bytes
@@ -198,5 +216,5 @@ pub async fn exec_monty(
     abort_handle: Option<&NativeScriptAbortHandle>,
     native_ptc: Option<&NativePtcRegistry>,
 ) -> Result<JsMontyExecResult> {
-    run_monty_exec(None, code, opts, native_vfs, abort_handle, native_ptc).await
+    run_monty_exec(None, code, opts, native_vfs, abort_handle, native_ptc, None).await
 }

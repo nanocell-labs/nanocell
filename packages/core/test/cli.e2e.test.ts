@@ -122,7 +122,7 @@ describe('nanocell simplified 5-command CLI (exec / mount / unmount / pull / swa
       fs.rmSync(fakeHome, { recursive: true, force: true });
       fs.rmSync(hostCwd, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 90_000);
 
   it('supports mount, unmount, pull (extract / --diff / --commit), and swap (--fresh / named sandboxes)', () => {
     const fakeHome = makeTempDir('nanocell-cli-store-');

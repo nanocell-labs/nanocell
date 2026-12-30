@@ -1,4 +1,8 @@
-import type { HostMountMode } from '@nanocell/native';
+import type {
+  HostMountMode,
+  RegisterWitPtcOptions,
+  RegisterWitPtcResult,
+} from '@nanocell/native';
 import { PtcReply, type PtcToolBus } from '@nanocell/wasi-host';
 import type {
   MountRequestOptions,
@@ -7,7 +11,21 @@ import type {
   PtcRenderAllOptions,
 } from './types.js';
 
-export function createPtcFacade(ptcBus: PtcToolBus, toolsDir: string): NanocellPtc {
+export interface PtcFacadeWitHooks {
+  registerWasip3File(wasmPath: string, opts?: RegisterWitPtcOptions): RegisterWitPtcResult;
+  registerWasip3Bytes(
+    wasmBytes: Uint8Array,
+    opts?: RegisterWitPtcOptions
+  ): Promise<RegisterWitPtcResult>;
+  unregisterWasip3Component(componentName: string): number;
+  unregisterWasip3Namespace(namespace: string): number;
+}
+
+export function createPtcFacade(
+  ptcBus: PtcToolBus,
+  toolsDir: string,
+  witHooks?: PtcFacadeWitHooks
+): NanocellPtc {
   const facade: NanocellPtc = {
     toolsDir,
     register: (defOrSpecOrName: any, maybeHandler?: any) => {
@@ -71,6 +89,15 @@ export function createPtcFacade(ptcBus: PtcToolBus, toolsDir: string): NanocellP
     renderSearch: (query, opts) => ptcBus.renderSearch(query, opts),
     schemas: (opts) => ptcBus.schemas(opts),
     searchToolSchema: (strict) => ptcBus.searchToolSchema(strict),
+    ...(witHooks
+      ? {
+          registerWasip3File: (wasmPath, opts) => witHooks.registerWasip3File(wasmPath, opts),
+          registerWasip3Bytes: (wasmBytes, opts) => witHooks.registerWasip3Bytes(wasmBytes, opts),
+          unregisterWasip3Component: (componentName) =>
+            witHooks.unregisterWasip3Component(componentName),
+          unregisterWasip3Namespace: (namespace) => witHooks.unregisterWasip3Namespace(namespace),
+        }
+      : {}),
   };
 
   return facade;

@@ -25,6 +25,7 @@ import {
   type NativePtcRegistryHandle,
   type NativeScriptAbortHandleBinding,
   type NativeVfsHandle,
+  type NativeWitPtcRegistryHandle,
 } from './binding.js';
 import { NativeVfsAdapter } from './native-vfs.js';
 
@@ -122,7 +123,7 @@ export function toNativePtcSpecs(specs: readonly PtcToolSpec[]): JsPtcToolSpec[]
   }));
 }
 
-function fromNativePtcSpecs(specs: readonly JsPtcToolSpec[]): PtcToolSpec[] {
+export function fromNativePtcSpecs(specs: readonly JsPtcToolSpec[]): PtcToolSpec[] {
   return specs.map((s) => ({
     name: s.name,
     ...(s.namespace !== undefined ? { namespace: s.namespace } : {}),
@@ -480,6 +481,7 @@ export interface NativeQuickJsRunOptions {
   allowNetwork?: boolean;
   networkPolicy?: Record<string, unknown>;
   ptcBus?: PtcToolBus;
+  witPtc?: NativeWitPtcRegistryHandle;
   nativeVfs?: NativeVfsAdapter;
   onAudit?: AuditSink;
   engine?: NativeEngineHandle;
@@ -504,6 +506,7 @@ export interface NativeMontyRunOptions {
   allowNetwork?: boolean;
   networkPolicy?: Record<string, unknown>;
   ptcBus?: PtcToolBus;
+  witPtc?: NativeWitPtcRegistryHandle;
   nativeVfs?: NativeVfsAdapter;
   onAudit?: AuditSink;
   engine?: NativeEngineHandle;
@@ -562,7 +565,14 @@ export async function execNativeQuickJs(
         vfsBridge: ctx.vfsBridge,
       };
       return opts.engine
-        ? opts.engine.execJs(code, jsOpts, ctx.nativeHandle, ctx.abortHandle, ctx.nativePtc)
+        ? opts.engine.execJs(
+            code,
+            jsOpts,
+            ctx.nativeHandle,
+            ctx.abortHandle,
+            ctx.nativePtc,
+            opts.witPtc
+          )
         : ctx.binding.execQuickjs(code, jsOpts, ctx.nativeHandle, ctx.abortHandle, ctx.nativePtc);
     },
   });
@@ -619,7 +629,14 @@ export async function execNativeMonty(
         vfsBridge: ctx.vfsBridge,
       };
       return opts.engine
-        ? opts.engine.execPy(code, pyOpts, ctx.nativeHandle, ctx.abortHandle, ctx.nativePtc)
+        ? opts.engine.execPy(
+            code,
+            pyOpts,
+            ctx.nativeHandle,
+            ctx.abortHandle,
+            ctx.nativePtc,
+            opts.witPtc
+          )
         : ctx.binding.execMonty(code, pyOpts, ctx.nativeHandle, ctx.abortHandle, ctx.nativePtc);
     },
   });

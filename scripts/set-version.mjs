@@ -34,7 +34,6 @@ const packageJsonPaths = [
   'packages/native/package.json',
   'packages/vfs/package.json',
   'packages/wasi-host/package.json',
-  'packages/runtime-wasm-os/package.json',
   'packages/native/npm/darwin-arm64/package.json',
   'packages/native/npm/linux-x64-gnu/package.json',
   'packages/native/npm/linux-arm64-gnu/package.json',

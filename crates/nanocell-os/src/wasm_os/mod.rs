@@ -1384,6 +1384,7 @@ impl WasmOsSandbox {
                     &self.mount_path,
                     &self.vfs_base_prefix,
                     &extras,
+                    10_000,
                 ) {
                     Ok(mounted_extras) => {
                         let shell = if snap.shell_path.is_empty() {
@@ -1503,6 +1504,7 @@ impl WasmOsSandbox {
                         &self.mount_path,
                         &self.vfs_base_prefix,
                         &extras,
+                        30_000,
                     ) {
                         Ok(m) => m,
                         Err(e) => {
@@ -1610,6 +1612,7 @@ impl WasmOsSandbox {
                 &self.mount_path,
                 &self.vfs_base_prefix,
                 &extras,
+                30_000,
             )?;
             let mut slot = lock_or_recover(&self.live);
             slot.mounted_extras = mounted_extras;
@@ -2590,6 +2593,7 @@ fn mount_guest_exports_in_one_exec(
     mount_path: &str,
     vfs_base_prefix: &str,
     extras: &BTreeMap<String, String>,
+    timeout_ms: u64,
 ) -> OsResult<BTreeMap<String, String>> {
     let script = format!("{GUEST_SWAP_ACTIVATE_SCRIPT}{GUEST_MOUNT_LOOP_SCRIPT}true");
     let (_, mounted_extras) = run_guest_mount_exec(
@@ -2600,7 +2604,7 @@ fn mount_guest_exports_in_one_exec(
         "nc-mount",
         script,
         None,
-        30_000,
+        timeout_ms,
         1,
         &format!("9P mount {mount_path} failed"),
     )?;

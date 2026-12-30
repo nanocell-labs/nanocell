@@ -10,7 +10,7 @@ Nanocell is a local-first, containerless sandbox for AI agents built on a **two-
   - In-process TypeScript/JavaScript via QuickJS-NG + Oxc (`runtime: 'ts' | 'js'`) and Python 3 via Pydantic Monty (`runtime: 'py'`), with memory limits, CPU preemption, binary-safe PTC, and VFS stdlib (`/usr/lib/nanocell`).
   - Native WASI 0.3 Bash 5 shell (`crates/nanocell-brush`) + pure-Rust WASI 0.3 CLI components (`coreutils`, `rg`, `sed`, `awk`, `diffutils`, `jaq`, `find`, `archive`/`tar`, `bc`, `strings`, `curl`, `wget`, `xh`, `git`, plus engine-native builtins and direct Rust shell-to-interpreter bridges for `python3`/`python` & `node`/`qjs`/`js`/`ts`/`tsx`) shipped via `@nanocell/toolbox` (`nanocell-labs/wasi-toolbox`) and executed on Wasmtime 51 (`runtime: 'bash'`).
 - **OS Sandbox (`os`, optional outer fallback)**: Lazy on-demand OS/Linux fallback (`runtime: 'os'`) for workloads unsupported by the Core Sandbox:
-  - Default backend `'wasm-os'`: `@nanocell/runtime-wasm-os` (`unkernel`, optional peer dependency, Node.js 24+ with JSPI). Defaults to a cached Debian slim userland (`curl`/`apt`) with host networking on and a persistent data disk under `~/.cache/nanocell/os/`; a preinstalled `git` shim apt-installs git on first use. Pass `os: { distro: 'alpine' | 'busybox' }` (or `NANOCELL_OS_DISTRO`), `os: { network: false }`, or `os: { persist: false }` to customize.
+  - Default backend `'wasm-os'`: pure-Rust `crates/nanocell-os` (`@nanocell/unkernel` on Wasmtime 52 with Cranelift JIT, exposed via `@nanocell/native`, requiring zero Node.js JSPI). Defaults to a cached Debian slim userland (`curl`/`apt`) with host networking on and a persistent SQLite sparse data disk; pass `os: { distro: 'alpine' | 'busybox' }` (or `NANOCELL_OS_DISTRO`), `os: { network: false }`, or `os: { persist: false }` to customize.
   - Native backend `'native'`: `NativeOsSandboxRuntime` (macOS Seatbelt `sandbox-exec`, Linux `bwrap`), or `'auto'` to prefer native when available; see `packages/core/src/os-sandbox-loader.ts`. Also exports `DockerRuntime` for explicit container sidecars.
 - **VFS & Policy Layer**: Transactional SQLite VFS with CAS deduplication, snapshots/rollback, CoW/RO host directory overlays, virtual `/dev/*` devices, and uniform `PolicyVfs` (`rw` / `ro` / `list` / `deny`) shared across Rust (`crates/nanocell-vfs`) and TypeScript (`@nanocell/vfs`, `@nanocell/wasi-host`).
 
@@ -21,12 +21,11 @@ Nanocell is a local-first, containerless sandbox for AI agents built on a **two-
 - `crates/nanocell-os` — Pure-Rust OS Sandbox backends (`wasm-os` portable Wasm-Linux `unkernel` on Wasmtime 51 with Cranelift JIT enabled by default; `native` Linux `bwrap` and macOS `seatbelt`).
 - `crates/nanocell-core` — Pure-Rust Core Sandbox + OS Sandbox orchestrator (QuickJS/Monty + Wasmtime Bash/WASI + `nanocell-os`, binary-safe PTC, staged external tools, network policy).
 - `crates/nanocell-ffi` — Panic-safe C-ABI v4 dynamic library (`nanocell_ffi.{dll,so,dylib}`) and header (`include/nanocell_ffi.h`) for non-Node hosts (C#, C/C++, Go, Python).
-- `crates/nanocell-napi` — N-API v3 bindings exposed as `@nanocell/native`.
+- `crates/nanocell-napi` — N-API v3 bindings exposed as `@nanocell/native` (VFS, Wasmtime Core Sandbox, WASI 0.3 WIT PTC, and pure-Rust `nanocell-os`).
 - `crates/nanocell-brush` — Core WASI 0.3 Bash 5 base shell component (`brush.wasm`, excluded from host workspace; built via `pnpm build:brush:wasm`).
 - `packages/native` — JS wrapper & platform optionalDependencies (`packages/native/npm/*`).
 - `packages/vfs`, `packages/wasi-host` — TS VFS, policy guard, audit log, and host command bus.
-- `packages/runtime-wasm-os` — Optional OS Sandbox Wasm-Linux (`unkernel`, Node.js 24+ JSPI) peer dependency.
-- `packages/core` — Unified `@nanocell/core` SDK (`createNanocell`, `QuickJsRuntime`, `MontyRuntime`, `BrushRuntime`, `NativeOsSandboxRuntime`, `DockerRuntime`), Core/OS router, and persistent-sandbox `nanocell` CLI.
+- `packages/core` — Unified `@nanocell/core` SDK (`createNanocell`, `QuickJsRuntime`, `MontyRuntime`, `BrushRuntime`, `NativeRustOsSandbox`, `NativeOsSandboxRuntime`, `DockerRuntime`), Core/OS router, and persistent-sandbox `nanocell` CLI.
 - `e2e/` — Private simulated-agent end-to-end test suite (`@nanocell/agent-e2e`). Companion packages live in dedicated repositories:
   - [`nanocell-labs/wasi-toolbox`](https://github.com/nanocell-labs/wasi-toolbox) — WASI 0.3 CLI toolbox (`@nanocell/toolbox`) and optional Office/Typst ToolPacks (`@nanocell/toolbox-office`, `@nanocell/toolbox-typst`).
   - [`nanocell-labs/nanocell-integrations`](https://github.com/nanocell-labs/nanocell-integrations) — Lightweight adapters & runtime helpers (`@nanocell/harness-runtime`, `@nanocell/ai-sdk`).
@@ -35,7 +34,7 @@ Nanocell is a local-first, containerless sandbox for AI agents built on a **two-
 
 ## Build, Test & Release Commands
 
-Requires **Node.js 22.18+** (Node.js 24+ for Wasm-Linux OS Sandbox tests), **pnpm 10+**, and **Rust stable** (Rust nightly + `wasm32-wasip3` + Binaryen `wasm-opt` only when rebuilding `.wasm` components).
+Requires **Node.js 22.18+**, **pnpm 10+**, and **Rust stable** (Rust nightly + `wasm32-wasip3` + Binaryen `wasm-opt` only when rebuilding `.wasm` components).
 
 ```bash
 # Install & build

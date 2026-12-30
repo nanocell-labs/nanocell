@@ -97,6 +97,18 @@ async function main() {
     `expected non-empty toolbox wasmFiles list, got ${JSON.stringify(meta?.wasmFiles)}`
   );
   assert(
+    typeof binding.NativeWitPtcRegistry === 'function',
+    'missing NativeWitPtcRegistry export in @nanocell/native'
+  );
+  assert(
+    typeof binding.NativeOsSandboxHandle === 'function' &&
+      typeof binding.isWasmOsCompiled === 'function' &&
+      typeof binding.detectOsCapabilitiesJson === 'function',
+    'missing pure-Rust nanocell-os exports in @nanocell/native'
+  );
+  const osCaps = JSON.parse(binding.detectOsCapabilitiesJson());
+  assert(Array.isArray(osCaps?.backends), `invalid detectOsCapabilitiesJson output: ${JSON.stringify(osCaps)}`);
+  assert(
     meta.wasmFiles.includes('coreutils.wasm'),
     'missing coreutils.wasm in toolbox metadata'
   );
