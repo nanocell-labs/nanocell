@@ -274,12 +274,12 @@ pub(crate) fn base_vm_config() -> Config {
     cfg.async_stack_size(256 * 1024);
     #[cfg(debug_assertions)]
     cfg.async_stack_size(1024 * 1024);
-    // SharedMemory is fixed-size (min == max); keep the base pointer immobile.
-    // Disable Cranelift cross-function inlining (`Inlining::No`): `unkernel.wasm` is already
-    // LLVM `-O2` + `wasm-opt` inlined, and `Inlining::Yes` buffers CLIF IR for all ~19k kernel
-    // functions simultaneously (~9.1 GiB peak RSS vs ~300–450 MiB with `Inlining::No` and 2.15x
-    // smaller `.cwasm` output).
+    // SharedMemory is fixed-size (min == max); keep the base pointer immobile and
+    // guarantee a >= 32 MiB `PROT_NONE` guard region above the 4 GiB `memory 1`
+    // aperture so Hardware Guard Page base+offset accesses (`0 <= off < 64 KiB`)
+    // always fault cleanly inside the guard window instead of escaping `memory 1`.
     cfg.memory_may_move(false);
+    cfg.memory_guard_size(32 * 1024 * 1024);
     cfg.compiler_inlining(Inlining::No);
     #[cfg(unix)]
     if std::env::var("NANOCELL_OS_PERFMAP").ok().as_deref() == Some("1") {
