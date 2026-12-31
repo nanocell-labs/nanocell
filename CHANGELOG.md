@@ -6,6 +6,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-31
+
+### Added
+
+- **KWIR Direct Native JIT Wave 2–9 Host Optimizations, `kwemu v0.4.4` & `@nanocell/unkernel@0.4.2-261231-b34c25f` (`crates/nanocell-os`)**:
+  - Upgraded `kwemu-clif` to `v0.4.4` (RO-sealed leaf function inlining, cross-block acyclic forward budget coalescing, `CCMP` chain bitmask folding, `v2 LoopPage`, `v1` tail links, and opt-in Hardware Guard Page + `SIGBUS`/`SIGSEGV` trap table backends for AArch64 macOS/Linux and Linux `x86_64` via `NANOCELL_OS_HW_GUARD_PAGE=1`).
+  - Upgraded default `@nanocell/unkernel` artifact pin to `0.4.2-261231-b34c25f` (built with `kwemu v0.4.2`).
+  - Added `ENTER_CTX_CACHE`, single-load `enter_state_word` fast entry, lock-free `KwirChainSnapshot`, 2-way set-associative `NativeXferTable`, zero-I/O-miss `.kwbin` directory index with deferred-hash async persistence, and 32 MiB Wasmtime `memory_guard_size` — delivering up to **-49.5%** warm SQLite 100k, **-31.3%** Python regex, **-22.3%** Python JSON+SHA-256, **-37.3%** `ENOENT` stat storm, and **-52.6%** post-AOT `.cwasm` RSS on `linux/x86_64`.
+
 ## [0.4.4] - 2026-12-30
 
 ### Added

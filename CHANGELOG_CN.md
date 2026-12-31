@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-31
+
+### Added
+
+- **KWIR 直编原生 JIT Wave 2–9 宿主机优化、升级 `kwemu v0.4.4` 与 `@nanocell/unkernel@0.4.2-261231-b34c25f`（`crates/nanocell-os`）**：
+  - 升级 `kwemu-clif` 至 `v0.4.4`（RO-sealed 叶子函数内联、跨块无环前向预算合并、`CCMP` 链位掩码折叠、`v2 LoopPage`、`v1` tail links，以及支持 AArch64 macOS/Linux 与 Linux `x86_64` 的按需 Hardware Guard Page + `SIGBUS`/`SIGSEGV` Trap Table，可通过 `NANOCELL_OS_HW_GUARD_PAGE=1` 启用）。
+  - 升级默认 `@nanocell/unkernel` 产物版本至 `0.4.2-261231-b34c25f`（基于 `kwemu v0.4.2` 构建）。
+  - 新增 `ENTER_CTX_CACHE`、单次加载 `enter_state_word` 快速入口、无锁 `KwirChainSnapshot`、2-way 组相联 `NativeXferTable`、零 I/O-miss `.kwbin` 目录索引与延迟哈希异步落盘，以及 32 MiB Wasmtime `memory_guard_size`；在 `linux/x86_64` 实测中 SQLite 100k warm 提速 **-49.5%**、Python 正则 **-31.3%**、Python JSON+SHA-256 **-22.3%**、`ENOENT` stat 风暴 **-37.3%**、Post-AOT `.cwasm` RSS 下降 **-52.6%**。
+
 ## [0.4.4] - 2026-12-30
 
 ### Added
