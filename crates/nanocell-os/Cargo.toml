@@ -67,7 +67,7 @@ getrandom = { workspace = true, optional = true }
 http = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", features = ["client", "http1"], optional = true }
-kwemu-clif = { git = "https://github.com/nanocell-labs/kwemu.git", tag = "v0.4.3", optional = true }
+kwemu-clif = { git = "https://github.com/nanocell-labs/kwemu.git", tag = "v0.4.4", optional = true }
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "frame"], optional = true }
 rayon = { version = "1", optional = true }
 ring = { version = "0.17", optional = true }
