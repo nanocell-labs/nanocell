@@ -81,8 +81,9 @@ const CAP_NO_WARM: i32 = 1 << 20; // 1048576
 /// Disable incremental region growth (`findRegion` page-merge & `noteHot` hot-exit
 /// growth) in `kwemu`: compile each hot region once upfront, mark `page_closed`, and
 /// omit per-exit `hits++` / `grow_threshold` growth checks from `chainOut`/`$xfer_exit`
-/// (`kwemu` cap `1 << 21`; opt-in via `NANOCELL_OS_NO_GROW=1`, default OFF so long
-/// loops keep one-shot delayed batched growth).
+/// (`kwemu` cap `1 << 21`; when `NANOCELL_OS_NO_GROW` is unset, defaults ON when
+/// `CAP_IR_WIRE` is enabled and OFF for legacy non-KWIR Wasm so long Wasm loops keep
+/// one-shot delayed batched growth; explicit `NANOCELL_OS_NO_GROW=0|1` always overrides).
 const CAP_NO_GROW: i32 = 1 << 21; // 2097152
 /// Single guest vCPU (`cpus == 1`) runtime guarantee (`kwemu` cap `1 << 22`):
 /// even when booting the shared-memory SMP kernel (`vmlinux32-smp.wasm`) for host
@@ -92,6 +93,10 @@ const CAP_UP: i32 = 1 << 22; // 4194304
 /// Phase 2 direct `KWIR` v1/v2 SSA IR wire -> Cranelift native machine code JIT
 /// (`kwemu` cap `1 << 23`, `kwemu-clif`), bypassing Wasm emission & Wasmtime instantiation.
 const CAP_IR_WIRE: i32 = 1 << 23; // 8388608
+/// Hardware Guard Page + `SIGBUS`/`SIGSEGV` Trap Table zero-check `HwMmu` loads/stores
+/// (`kwemu` cap `1 << 24`, `kwemu-clif`). Opt-in via `NANOCELL_OS_HW_GUARD_PAGE=1` on
+/// supported hosts (AArch64 macOS/Linux and Linux `x86_64`).
+const CAP_HW_MMU_GUARD_PAGE: i32 = 1 << 24; // 16777216
 #[cfg(test)]
 const WARM_FLAG: i32 = 1;
 
@@ -133,12 +138,41 @@ fn no_warm_enabled() -> bool {
     parse_env_bool(std::env::var("NANOCELL_OS_NO_WARM").ok().as_deref(), true)
 }
 
-fn no_grow_enabled() -> bool {
-    parse_env_bool(std::env::var("NANOCELL_OS_NO_GROW").ok().as_deref(), false)
+fn resolve_no_grow(env_val: Option<&str>, ir_wire_active: bool) -> bool {
+    parse_env_bool(env_val, ir_wire_active)
+}
+
+pub(super) fn no_grow_enabled_for_ir_wire(ir_wire_active: bool) -> bool {
+    resolve_no_grow(
+        std::env::var("NANOCELL_OS_NO_GROW").ok().as_deref(),
+        ir_wire_active,
+    )
 }
 
 fn ir_wire_enabled() -> bool {
     cfg!(any(unix, windows)) && parse_env_bool(std::env::var(ENV_IR_WIRE).ok().as_deref(), true)
+}
+
+pub(super) fn hw_guard_page_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if !kwemu_clif::trap_table_supported() {
+            return false;
+        }
+        // Opt-in via `NANOCELL_OS_HW_GUARD_PAGE=1`. Default OFF until Tier-1-only
+        // gating + per-slot trap-frame entry eliminate the measured regressions vs
+        // `hw_perm`/`LoopPage`:
+        // - Global `call_with_trap_frame` adds ~65 ns/enter on syscall-heavy loops
+        //   (`getpid`/`clock_gettime`/`pipe2`).
+        // - Cold demand-paging / CoW faults pay ~2 us kernel `SIGSEGV` vs ~5 ns
+        //   user-space `hw_perm` check (`mmap`/startup workloads).
+        // - On 13-GPR `x86_64`, `ValueLabel` trap tables increase register pressure
+        //   and spills in tight loops (`SHA-256`/`awk`).
+        parse_env_bool(
+            std::env::var("NANOCELL_OS_HW_GUARD_PAGE").ok().as_deref(),
+            false,
+        )
+    })
 }
 
 /// Capability gate for `CAP_IR_WIRE` based on memory/MMU mode.
@@ -516,14 +550,18 @@ pub(super) fn compute_jit_caps_for_vcpu_mode(
     if no_warm_enabled() {
         caps |= CAP_NO_WARM;
     }
-    if no_grow_enabled() {
+    let ir_wire_active = ir_wire_supported_for_mode(memory64, has_hw_mmu) && ir_wire_enabled();
+    if no_grow_enabled_for_ir_wire(ir_wire_active) {
         caps |= CAP_NO_GROW;
     }
     if single_vcpu {
         caps |= CAP_UP;
     }
-    if ir_wire_supported_for_mode(memory64, has_hw_mmu) && ir_wire_enabled() {
+    if ir_wire_active {
         caps |= CAP_IR_WIRE;
+        if !memory64 && has_hw_mmu && hw_guard_page_enabled() {
+            caps |= CAP_HW_MMU_GUARD_PAGE;
+        }
     }
     if no_budget_enabled() {
         caps |= CAP_NO_BUDGET;
@@ -2705,7 +2743,9 @@ impl SharedJitState {
         if !self.core.enabled || !has_table {
             return 0;
         }
-        compute_jit_caps_for_vcpu_mode(memory64, has_hw_mmu, single_vcpu)
+        let caps = compute_jit_caps_for_vcpu_mode(memory64, has_hw_mmu, single_vcpu);
+        self.core.kwir.set_no_grow((caps & CAP_NO_GROW) != 0);
+        caps
     }
 
     /// Register `jitcore.State` offsets part 1 (`kw_host_jit_mmu` op 12) for Phase 2 KWIR chaining.

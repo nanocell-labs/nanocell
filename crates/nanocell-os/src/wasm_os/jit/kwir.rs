@@ -19,39 +19,54 @@
 //!   across `kwir_cache`, active `native_slots`, `KwirSlot`, and every synced task `Store`'s
 //!   `Func::wrap` closure (`Arc<KwirBlockLease>`) for 100% zero-UAF lifetime management.
 
-use std::cell::UnsafeCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::collections::VecDeque;
+use std::mem::MaybeUninit;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::Instant;
 
 use kwemu_clif::{
     CompiledNativeBlock, FLAG_PARTIAL_HANDBACK, KWIR_HEADER_SIZE, KWIR_MAGIC, KWIR_V2_HEADER_SIZE,
-    KWIR_V2_MEMBER_SIZE, KWIR_VERSION, KWIR_VERSION_V2, NATIVE_XFER_LEN, NativeBlockFn, NativeCtx,
-    NativeJitCompiler, NativeJitTuning, RelocatableKwirArtifact, SpeedRecompiler,
-    TailEntryTrampoline, TailLink, native_xfer_idx,
+    KWIR_V2_MEMBER_SIZE, KWIR_VERSION, KWIR_VERSION_V2, NATIVE_XFER_LEN, NATIVE_XFER_WAYS,
+    NativeBlockFn, NativeCtx, NativeJitCompiler, NativeJitTuning, RelocatableKwirArtifact,
+    SpeedRecompiler, TailEntryTrampoline, TailLink, native_xfer_set_idx,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use wasmtime::{AsContextMut, Func, SharedMemory};
 
 use super::kwir_disk_cache::{
-    KWBIN_FLAG_TIER1, canonical_kwir_disk_key, enqueue_async_kwbin_persist,
-    is_kwir_disk_cache_enabled, try_load_kwbin,
+    KWBIN_FLAG_TIER1, canonical_kwir_disk_key, enqueue_async_kwbin_persist_artifact,
+    enqueue_async_kwbin_persist_artifact_deferred, is_kwir_disk_cache_enabled,
+    kwir_disk_cache_may_have_entries, try_load_kwbin_artifact, wire_stream_disk_cache_eligible,
 };
-use crate::wasm_os::sync_util::lock_or_recover;
+use crate::wasm_os::sync_util::{lock_or_recover, set_utility_qos_self};
 
-/// Maximum unique keys tracked in each KWIR attribution top-10 map so long
+/// Maximum unique keys tracked in each KWIR attribution site map so long
 /// benchmark runs keep bounded memory overhead.
 const MAX_KWIR_STATS_MAP_KEYS: usize = 16_384;
+
+/// Maximum unique PCs tracked in the per-PC native execution time map when
+/// `--stats` is enabled.
+const MAX_KWIR_TIME_SITE_KEYS: usize = 65_536;
 
 /// Hot-path gate for KWIR attribution stats.
 ///
 /// When `false` (default unless `--stats` or `NANOCELL_OS_KWIR_STATS=1|true|on`),
 /// the hot `enter()` / chaining / compile paths execute only a single relaxed
-/// load and perform zero counter updates, zero mutex locks, zero map lookups,
-/// and zero extra guest memory reads.
+/// load and perform zero counter updates, zero timer calls, zero mutex locks,
+/// zero map lookups, and zero extra guest memory reads.
 static KWIR_STATS_ENABLED: AtomicBool = AtomicBool::new(false);
 static KWIR_STATS_ENV_INIT: OnceLock<()> = OnceLock::new();
+static KWIR_STATS_EPOCH: OnceLock<Instant> = OnceLock::new();
+static KWIR_STATS_RESET_NS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn stats_now_ns() -> u64 {
+    let epoch = KWIR_STATS_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
 
 #[inline]
 fn init_kwir_stats_from_env_once() {
@@ -59,6 +74,7 @@ fn init_kwir_stats_from_env_once() {
         if let Ok(raw) = std::env::var("NANOCELL_OS_KWIR_STATS") {
             let s = raw.trim();
             if s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") {
+                KWIR_STATS_RESET_NS.store(stats_now_ns(), Ordering::Relaxed);
                 KWIR_STATS_ENABLED.store(true, Ordering::Relaxed);
             }
         }
@@ -73,7 +89,10 @@ fn kwir_stats_enabled() -> bool {
 /// Enable process-wide KWIR attribution statistics (e.g. via CLI `--stats`).
 pub fn enable_kwir_stats() {
     init_kwir_stats_from_env_once();
-    KWIR_STATS_ENABLED.store(true, Ordering::Relaxed);
+    let prev = KWIR_STATS_ENABLED.swap(true, Ordering::Relaxed);
+    if !prev {
+        KWIR_STATS_RESET_NS.store(stats_now_ns(), Ordering::Relaxed);
+    }
 }
 
 /// Returns `true` when KWIR attribution statistics are enabled (via `--stats`
@@ -134,6 +153,13 @@ struct KwirAtomicCounters {
     target_is_v1_skip: AtomicU64,
     target_not_ro_sealed_skip: AtomicU64,
     source_open_slot_skip: AtomicU64,
+
+    // Process phase timing breakdown & total guest instructions (updated ONLY when `--stats` is ON).
+    native_jit_ns: AtomicU64,
+    host_loop_ns: AtomicU64,
+    compile_ns: AtomicU64,
+    syscall_fast_ns: AtomicU64,
+    total_guest_insns: AtomicU64,
 }
 
 impl KwirAtomicCounters {
@@ -179,6 +205,11 @@ impl KwirAtomicCounters {
             target_is_v1_skip: AtomicU64::new(0),
             target_not_ro_sealed_skip: AtomicU64::new(0),
             source_open_slot_skip: AtomicU64::new(0),
+            native_jit_ns: AtomicU64::new(0),
+            host_loop_ns: AtomicU64::new(0),
+            compile_ns: AtomicU64::new(0),
+            syscall_fast_ns: AtomicU64::new(0),
+            total_guest_insns: AtomicU64::new(0),
         }
     }
 
@@ -225,6 +256,11 @@ impl KwirAtomicCounters {
         self.target_is_v1_skip.store(0, Ordering::Relaxed);
         self.target_not_ro_sealed_skip.store(0, Ordering::Relaxed);
         self.source_open_slot_skip.store(0, Ordering::Relaxed);
+        self.native_jit_ns.store(0, Ordering::Relaxed);
+        self.host_loop_ns.store(0, Ordering::Relaxed);
+        self.compile_ns.store(0, Ordering::Relaxed);
+        self.syscall_fast_ns.store(0, Ordering::Relaxed);
+        self.total_guest_insns.store(0, Ordering::Relaxed);
     }
 }
 
@@ -233,6 +269,7 @@ static KWIR_COUNTERS: KwirAtomicCounters = KwirAtomicCounters::new();
 #[derive(Debug, Clone, Copy, Default)]
 struct MemberWireStatsMeta {
     start_pc: u64,
+    n_insn: u16,
     partial_handback: bool,
     handback_op: u8,
     handback_h: u8,
@@ -244,6 +281,22 @@ struct BlockWireStatsMeta {
     members: Box<[MemberWireStatsMeta]>,
 }
 
+type TimeSiteKey = (u64, u32, bool, bool, u16);
+
+#[derive(Clone, Copy)]
+struct Hop0TimeSample {
+    pc: u64,
+    slot: u32,
+    fn_addr: usize,
+    entry_m: u32,
+    is_region: bool,
+    ro_sealed: bool,
+    n_insn: u16,
+    needs_meta_n_insn: bool,
+    total_ns: u64,
+    insns_or_delta: i64,
+}
+
 #[derive(Default)]
 struct KwirStatsMaps {
     /// Keyed by `(pc, slot, is_region, ro_sealed)` -> `(count, sample_jl_left)`.
@@ -252,9 +305,11 @@ struct KwirStatsMaps {
     handback_sites: FxHashMap<(u64, u32, u16, u8, Option<u32>), u64>,
     /// Keyed by `(target_pc, reason_tag)` -> `count`.
     taillink_miss_targets: FxHashMap<(u64, &'static str), u64>,
+    /// Keyed by `(entry_pc, slot, is_region, ro_sealed, n_insn)` -> `(calls, total_ns, total_guest_insns)`.
+    time_sites: FxHashMap<TimeSiteKey, (u64, u64, u64)>,
     /// Wire-header metadata for live compiled functions (`fn_addr -> BlockWireStatsMeta`),
     /// preserved across `reset_kwir_stats()` so blocks compiled before reset retain exact
-    /// `partial_handback` / `handback_op` attribution; evicted on `release_native_block`.
+    /// `partial_handback` / `handback_op` / `n_insn` attribution; evicted on `release_native_block`.
     fn_wire_meta: FxHashMap<usize, BlockWireStatsMeta>,
 }
 
@@ -280,6 +335,7 @@ fn parse_wire_stats_meta(wire_bytes: &[u8]) -> Option<BlockWireStatsMeta> {
         if wire_bytes.len() < KWIR_HEADER_SIZE {
             return None;
         }
+        let n_insn = u16::from_le_bytes([wire_bytes[12], wire_bytes[13]]);
         let pc_base = u64::from_le_bytes(wire_bytes[16..24].try_into().ok()?);
         let start_pc_offset = u16::from_le_bytes([wire_bytes[24], wire_bytes[25]]);
         let raw_handback = u16::from_le_bytes([wire_bytes[26], wire_bytes[27]]);
@@ -291,6 +347,7 @@ fn parse_wire_stats_meta(wire_bytes: &[u8]) -> Option<BlockWireStatsMeta> {
             is_region: false,
             members: Box::new([MemberWireStatsMeta {
                 start_pc,
+                n_insn,
                 partial_handback,
                 handback_op,
                 handback_h,
@@ -310,12 +367,14 @@ fn parse_wire_stats_meta(wire_bytes: &[u8]) -> Option<BlockWireStatsMeta> {
         for m in 0..n_members {
             let base = KWIR_V2_HEADER_SIZE + m * KWIR_V2_MEMBER_SIZE;
             let m_flags = u16::from_le_bytes([wire_bytes[base], wire_bytes[base + 1]]);
+            let n_insn = u16::from_le_bytes([wire_bytes[base + 6], wire_bytes[base + 7]]);
             let raw_handback = u16::from_le_bytes([wire_bytes[base + 10], wire_bytes[base + 11]]);
             let handback_op = (raw_handback & 0xff) as u8;
             let handback_h = (raw_handback >> 8) as u8;
             let start_pc = u64::from_le_bytes(wire_bytes[base + 16..base + 24].try_into().ok()?);
             members.push(MemberWireStatsMeta {
                 start_pc,
+                n_insn,
                 partial_handback: (m_flags & FLAG_PARTIAL_HANDBACK) != 0,
                 handback_op,
                 handback_h,
@@ -860,16 +919,86 @@ fn stats_record_non_chain_exit(
     }
 }
 
-/// Reset all KWIR attribution counters and top-10 site tables (preserving live
+#[cold]
+#[inline(never)]
+fn stats_flush_enter_time(
+    hop0: Option<Hop0TimeSample>,
+    extra: Option<FxHashMap<TimeSiteKey, (u64, u64, u64)>>,
+) {
+    let mut total_insns: u64 = 0;
+    let mut maps = lock_or_recover(kwir_stats_maps());
+    if let Some(h0) = hop0 {
+        let member_meta = maps.fn_wire_meta.get(&h0.fn_addr).and_then(|meta| {
+            let idx = if meta.is_region {
+                h0.entry_m as usize
+            } else {
+                0
+            };
+            meta.members.get(idx).copied()
+        });
+        let resolved_n_insn = if h0.n_insn != 0 {
+            h0.n_insn
+        } else {
+            member_meta.map_or(0, |mm| mm.n_insn)
+        };
+        let resolved_pc = if h0.pc != 0 {
+            h0.pc
+        } else {
+            member_meta.map_or(0, |mm| mm.start_pc)
+        };
+        let insns = if h0.needs_meta_n_insn {
+            (i64::from(resolved_n_insn) + h0.insns_or_delta).max(0) as u64
+        } else {
+            h0.insns_or_delta.max(0) as u64
+        };
+        total_insns = total_insns.saturating_add(insns);
+        let key: TimeSiteKey = (
+            resolved_pc,
+            h0.slot,
+            h0.is_region,
+            h0.ro_sealed,
+            resolved_n_insn,
+        );
+        if let Some(entry) = maps.time_sites.get_mut(&key) {
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(h0.total_ns);
+            entry.2 = entry.2.saturating_add(insns);
+        } else if maps.time_sites.len() < MAX_KWIR_TIME_SITE_KEYS {
+            maps.time_sites.insert(key, (1, h0.total_ns, insns));
+        }
+    }
+    if let Some(extra_map) = extra {
+        for (key, (calls, dt_ns, insns)) in extra_map {
+            total_insns = total_insns.saturating_add(insns);
+            if let Some(entry) = maps.time_sites.get_mut(&key) {
+                entry.0 = entry.0.saturating_add(calls);
+                entry.1 = entry.1.saturating_add(dt_ns);
+                entry.2 = entry.2.saturating_add(insns);
+            } else if maps.time_sites.len() < MAX_KWIR_TIME_SITE_KEYS {
+                maps.time_sites.insert(key, (calls, dt_ns, insns));
+            }
+        }
+    }
+    drop(maps);
+    if total_insns > 0 {
+        KWIR_COUNTERS
+            .total_guest_insns
+            .fetch_add(total_insns, Ordering::Relaxed);
+    }
+}
+
+/// Reset all KWIR attribution counters and top-N site tables (preserving live
 /// compiled block wire-header metadata so already-compiled blocks keep exact
-/// `partial_handback` attribution).
+/// `partial_handback` / `n_insn` attribution).
 pub fn reset_kwir_stats() {
     KWIR_COUNTERS.reset();
+    KWIR_STATS_RESET_NS.store(stats_now_ns(), Ordering::Relaxed);
     if let Some(maps_lock) = KWIR_STATS_MAPS.get() {
         let mut maps = lock_or_recover(maps_lock);
         maps.stop66_sites.clear();
         maps.handback_sites.clear();
         maps.taillink_miss_targets.clear();
+        maps.time_sites.clear();
     }
 }
 
@@ -948,7 +1077,36 @@ pub fn format_kwir_stats_summary(label: Option<&str>) -> String {
     let target_skip_total = target_v1 + target_non_ro;
     let src_open_skip = KWIR_COUNTERS.source_open_slot_skip.load(Ordering::Relaxed);
 
-    let (mut top_stop66, mut top_handback, mut top_taillink) =
+    let reset_ns = KWIR_STATS_RESET_NS.load(Ordering::Relaxed);
+    let raw_wall_ns = stats_now_ns().saturating_sub(reset_ns);
+    let wall_ns = raw_wall_ns.max(1);
+    let native_jit_ns = KWIR_COUNTERS.native_jit_ns.load(Ordering::Relaxed);
+    let host_loop_ns = KWIR_COUNTERS.host_loop_ns.load(Ordering::Relaxed);
+    let compile_ns = KWIR_COUNTERS.compile_ns.load(Ordering::Relaxed);
+    let syscall_fast_ns = KWIR_COUNTERS.syscall_fast_ns.load(Ordering::Relaxed);
+    let total_guest_insns = KWIR_COUNTERS.total_guest_insns.load(Ordering::Relaxed);
+    let wasm_kernel_interp_ns = raw_wall_ns.saturating_sub(
+        native_jit_ns
+            .saturating_add(host_loop_ns)
+            .saturating_add(compile_ns),
+    );
+    let wall_f = wall_ns as f64;
+    let wall_ms = raw_wall_ns as f64 / 1e6;
+    let native_jit_ms = native_jit_ns as f64 / 1e6;
+    let native_jit_pct = native_jit_ns as f64 / wall_f * 100.0;
+    let host_loop_ms = host_loop_ns as f64 / 1e6;
+    let host_loop_pct = host_loop_ns as f64 / wall_f * 100.0;
+    let compile_ms = compile_ns as f64 / 1e6;
+    let compile_pct = compile_ns as f64 / wall_f * 100.0;
+    let wasm_kernel_interp_ms = wasm_kernel_interp_ns as f64 / 1e6;
+    let wasm_kernel_interp_pct = wasm_kernel_interp_ns as f64 / wall_f * 100.0;
+    let avg_ns_per_insn = if total_guest_insns > 0 {
+        native_jit_ns as f64 / total_guest_insns as f64
+    } else {
+        0.0
+    };
+
+    let (mut top_stop66, mut top_handback, mut top_taillink, mut top_time) =
         if let Some(maps_lock) = KWIR_STATS_MAPS.get() {
             let maps = lock_or_recover(maps_lock);
             let s66: Vec<_> = maps
@@ -966,30 +1124,79 @@ pub fn format_kwir_stats_summary(label: Option<&str>) -> String {
                 .iter()
                 .map(|(&k, &v)| (k, v))
                 .collect();
-            (s66, hb, tl)
+            let tm: Vec<_> = maps
+                .time_sites
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            (s66, hb, tl, tm)
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
 
+    let top_n: usize = std::env::var("NANOCELL_OS_KWIR_STATS_TOP")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 500))
+        .unwrap_or(50);
+
     top_stop66.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.0.cmp(&b.0.0)));
-    top_stop66.truncate(10);
+    top_stop66.truncate(top_n);
 
     top_handback.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.0.cmp(&b.0.0)));
-    top_handback.truncate(10);
+    top_handback.truncate(top_n);
 
     top_taillink.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.0.cmp(&b.0.0)));
-    top_taillink.truncate(10);
+    top_taillink.truncate(top_n);
 
-    let mut out = String::with_capacity(2048);
+    top_time.sort_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.0.cmp(&b.0.0)));
+    top_time.truncate(top_n);
+
+    let mut out = String::with_capacity(8192);
     if let Some(lbl) = label {
         let _ = writeln!(out, "=== KWIR Attribution Stats [{lbl}] ===");
     } else {
         let _ = writeln!(out, "=== KWIR Attribution Stats ===");
     }
+    let trap_sites_now = kwemu_clif::registered_trap_site_count();
+    let trap_hits_total = kwemu_clif::trap_hit_count();
     let _ = writeln!(
         out,
-        "overview: enter={enter_calls} native_hops={native_hops} host_chain_hops={host_chain_hops} syscall67={syscall_exits} compiles={compile_total} (cache_hits={compile_cache_hits}, disk_hits={compile_disk_hits}, tier1_promos={tier1_promotions})"
+        "overview: enter={enter_calls} native_hops={native_hops} host_chain_hops={host_chain_hops} syscall67={syscall_exits} compiles={compile_total} (cache_hits={compile_cache_hits}, disk_hits={compile_disk_hits}, tier1_promos={tier1_promotions}) guard_page=(sites={trap_sites_now}, hits={trap_hits_total})"
     );
+    if syscall_fast_ns > 0 {
+        let syscall_fast_ms = syscall_fast_ns as f64 / 1e6;
+        let _ = writeln!(
+            out,
+            "time_breakdown: wall_ms={wall_ms:.2} native_jit_ms={native_jit_ms:.2} ({native_jit_pct:.2}%) host_loop_ms={host_loop_ms:.2} ({host_loop_pct:.2}%) compile_ms={compile_ms:.2} ({compile_pct:.2}%) wasm_kernel_interp_ms={wasm_kernel_interp_ms:.2} ({wasm_kernel_interp_pct:.2}%) total_guest_insns={total_guest_insns} avg_ns_per_insn={avg_ns_per_insn:.2} syscall_fast_ms={syscall_fast_ms:.2}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "time_breakdown: wall_ms={wall_ms:.2} native_jit_ms={native_jit_ms:.2} ({native_jit_pct:.2}%) host_loop_ms={host_loop_ms:.2} ({host_loop_pct:.2}%) compile_ms={compile_ms:.2} ({compile_pct:.2}%) wasm_kernel_interp_ms={wasm_kernel_interp_ms:.2} ({wasm_kernel_interp_pct:.2}%) total_guest_insns={total_guest_insns} avg_ns_per_insn={avg_ns_per_insn:.2}"
+        );
+    }
+    if top_time.is_empty() {
+        let _ = writeln!(out, "  top-{top_n} hottest PCs by native time: (none)");
+    } else {
+        let _ = writeln!(out, "  top-{top_n} hottest PCs by native time:");
+        for (i, ((pc, slot, is_region, ro_sealed, n_insn), (calls, total_ns, guest_insns))) in
+            top_time.iter().enumerate()
+        {
+            let total_ms = *total_ns as f64 / 1e6;
+            let ns_per_insn = if *guest_insns > 0 {
+                *total_ns as f64 / *guest_insns as f64
+            } else {
+                0.0
+            };
+            let pct_of_process = *total_ns as f64 / wall_f * 100.0;
+            let _ = writeln!(
+                out,
+                "    #{:<2} pc=0x{pc:016x} slot={slot} is_region={is_region} ro_sealed={ro_sealed} n_insn={n_insn} calls={calls} guest_insns={guest_insns} total_ms={total_ms:.3} ns_per_insn={ns_per_insn:.2} pct_of_process={pct_of_process:.2}%",
+                i + 1
+            );
+        }
+    }
     let _ = writeln!(
         out,
         "exits: code64={exit_code64} code65={exit_code65} code>=128={exit_code_ge128} stop66={stop66_total} handback(<64)={hb_total} (code0={hb_c0_total}) syscall67={syscall_exits}"
@@ -999,9 +1206,9 @@ pub fn format_kwir_stats_summary(label: Option<&str>) -> String {
         "stop66 (total={stop66_total}): irq_pending={stop66_irq} budget_low={stop66_budget} non_ro_stale={stop66_non_ro} other={stop66_other}"
     );
     if top_stop66.is_empty() {
-        let _ = writeln!(out, "  top-10 stop66 sites: (none)");
+        let _ = writeln!(out, "  top-{top_n} stop66 sites: (none)");
     } else {
-        let _ = writeln!(out, "  top-10 stop66 sites:");
+        let _ = writeln!(out, "  top-{top_n} stop66 sites:");
         for (i, ((pc, slot, is_region, ro_sealed), (count, sample_jl))) in
             top_stop66.iter().enumerate()
         {
@@ -1017,9 +1224,9 @@ pub fn format_kwir_stats_summary(label: Option<&str>) -> String {
         "handback (total={hb_total}, code0={hb_c0_total}): partial_handback={hb_partial} (code0={hb_c0_partial}) mem_miss={hb_mem_miss} (code0={hb_c0_mem_miss}) host_non_ro_setup_fail={hb_host_non_ro} host_cur_entry_oob={hb_host_ce_oob} host_chain_setup_fail={hb_host_chain_fail} other={hb_other} (code0={hb_c0_other})"
     );
     if top_handback.is_empty() {
-        let _ = writeln!(out, "  top-10 handback sites: (none)");
+        let _ = writeln!(out, "  top-{top_n} handback sites: (none)");
     } else {
-        let _ = writeln!(out, "  top-10 handback sites:");
+        let _ = writeln!(out, "  top-{top_n} handback sites:");
         for (i, ((pc, slot, handback_op, handback_h, insn), count)) in top_handback.iter().enumerate() {
             let insn_hex = match insn {
                 Some(w) => format!("0x{w:08x}"),
@@ -1041,9 +1248,9 @@ pub fn format_kwir_stats_summary(label: Option<&str>) -> String {
         "taillink: patched={tl_patched} already_filled_pic_miss={tl_pic_miss} native_xfer_patched={nx_patched} native_xfer_collision_skip={nx_coll_skip} target_not_ro_or_not_region_skip={target_skip_total} (target_is_v1={target_v1}, target_not_ro_sealed={target_non_ro}) source_open_slot_skip={src_open_skip}"
     );
     if top_taillink.is_empty() {
-        let _ = writeln!(out, "  top-10 taillink/xfer miss targets: (none)");
+        let _ = writeln!(out, "  top-{top_n} taillink/xfer miss targets: (none)");
     } else {
-        let _ = writeln!(out, "  top-10 taillink/xfer miss targets:");
+        let _ = writeln!(out, "  top-{top_n} taillink/xfer miss targets:");
         for (i, ((target_pc, reason), count)) in top_taillink.iter().enumerate() {
             let _ = writeln!(
                 out,
@@ -1087,10 +1294,10 @@ const SW_DTLB_LEN: usize = 16_384;
 /// Maximum queued background Tier-1 `speed` recompilation jobs (bounded, non-blocking).
 const TIER1_QUEUE_CAP: usize = 128;
 
-/// Default execution-hit threshold before a `v2` region is promoted to background
-/// Tier-1 `speed` recompilation (filters out 1-shot cold regions in `python3 import`
-/// while immediately promoting any region hit twice or linked into a closed loop).
-const DEFAULT_TIER1_HOT_THRESHOLD: u32 = 2;
+/// Default execution-hit threshold before a looping `v2` region is promoted to
+/// background Tier-1 `speed` recompilation (non-looping DAG regions require 4×
+/// this threshold = 512).
+const DEFAULT_TIER1_HOT_THRESHOLD: u32 = 128;
 
 /// Sentinel stored in `AtomicNativeSlot::hot_hits` when a slot is ineligible for
 /// Tier-1 promotion, already queued/promoted, or cleared.
@@ -1151,6 +1358,11 @@ struct Tier1Job {
     /// returned `Some`), so Tier-1 upgrades the exact same `<tier0_isa_tag>/<canon_sha256>.kwbin`
     /// file and rebases relocations to `pc_base`.
     disk_key: Option<(String, [u8; 32], u64)>,
+    /// Guest `pc_base` extracted from the wire header (bytes 16..24 for both v1 & v2).
+    pc_base: u64,
+    /// Whether Hardware Guard Page emission is allowed for this Tier-1 compile (`false`
+    /// when auto-falling back a hot 4 KiB-only trapping slot to `LoopPage` + SW D-TLB).
+    allow_guard_page: bool,
     transferred: bool,
 }
 
@@ -1168,9 +1380,8 @@ enum ReadySpeedCode {
     Raw(Vec<u8>),
     Relocatable {
         artifact: RelocatableKwirArtifact,
-        isa_abi_tag: String,
-        canon_sha256: [u8; 32],
         pc_base: u64,
+        disk_persist: Option<(String, [u8; 32])>,
     },
 }
 
@@ -1184,18 +1395,23 @@ struct ReadySpeedBlock {
     template_blk: CompiledNativeBlock,
 }
 
-/// Returns `true` when opt-in `v1_tail_links` emission is enabled via
-/// `NANOCELL_OS_V1_TAIL_LINKS=1|true|on` (defaults to `false` for A/B testing).
+/// Returns `true` when `v1_tail_links` emission is enabled (defaults to `true`;
+/// opt out via `NANOCELL_OS_V1_TAIL_LINKS=0|false|off|no`).
 #[inline]
 fn v1_tail_links_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("NANOCELL_OS_V1_TAIL_LINKS")
-            .ok()
-            .is_some_and(|v| {
-                let s = v.trim();
-                s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
-            })
+        if let Ok(v) = std::env::var("NANOCELL_OS_V1_TAIL_LINKS") {
+            let s = v.trim();
+            if s == "0"
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("no")
+            {
+                return false;
+            }
+        }
+        true
     })
 }
 
@@ -1203,13 +1419,12 @@ fn tier1_worker_tx() -> Option<&'static mpsc::SyncSender<Tier1Job>> {
     static WORKER: OnceLock<Option<mpsc::SyncSender<Tier1Job>>> = OnceLock::new();
     WORKER
         .get_or_init(|| {
-            // Cranelift's x86_64 backend currently requires `preserve_frame_pointers = true`
-            // for `CallConv::Tail` (`return_call_indirect`) emission.
             let tuning = NativeJitTuning {
                 preserve_frame_pointers: cfg!(target_arch = "x86_64"),
                 full_hw_perm: true,
                 va_limit_is_4gib: true,
                 v1_tail_links: v1_tail_links_enabled(),
+                hw_mmu_guard_page: super::hw_guard_page_enabled(),
                 ..Default::default()
             };
             let mut recompiler = SpeedRecompiler::new(tuning).ok()?;
@@ -1217,6 +1432,7 @@ fn tier1_worker_tx() -> Option<&'static mpsc::SyncSender<Tier1Job>> {
             let spawn_res = std::thread::Builder::new()
                 .name("nanocell-kwir-tier1".into())
                 .spawn(move || {
+                    set_utility_qos_self();
                     while let Ok(mut job) = rx.recv() {
                         // Fast staleness check before spending CPU on Cranelift `speed` pass.
                         let still_live = job
@@ -1234,14 +1450,36 @@ fn tier1_worker_tx() -> Option<&'static mpsc::SyncSender<Tier1Job>> {
                         let ready_code =
                             if let Some((isa_abi_tag, canon_sha256, pc_base)) = job.disk_key.take()
                             {
-                                recompiler.recompile_relocatable(&job.wire_bytes).ok().map(
-                                    |artifact| ReadySpeedCode::Relocatable {
+                                recompiler
+                                    .recompile_relocatable_with_guard_page(
+                                        &job.wire_bytes,
+                                        job.allow_guard_page,
+                                    )
+                                    .ok()
+                                    .map(|artifact| ReadySpeedCode::Relocatable {
                                         artifact,
-                                        isa_abi_tag,
-                                        canon_sha256,
                                         pc_base,
-                                    },
-                                )
+                                        disk_persist: if job.allow_guard_page {
+                                            Some((isa_abi_tag, canon_sha256))
+                                        } else {
+                                            None
+                                        },
+                                    })
+                            } else if super::hw_guard_page_enabled() || !job.allow_guard_page {
+                                // Use relocatable output so Hardware Guard Page `trap_sites`
+                                // (and explicit `allow_guard_page = false` fallbacks) survive
+                                // Tier-1 hot-swap even when `.kwbin` disk cache is disabled.
+                                recompiler
+                                    .recompile_relocatable_with_guard_page(
+                                        &job.wire_bytes,
+                                        job.allow_guard_page,
+                                    )
+                                    .ok()
+                                    .map(|artifact| ReadySpeedCode::Relocatable {
+                                        artifact,
+                                        pc_base: job.pc_base,
+                                        disk_persist: None,
+                                    })
                             } else {
                                 recompiler
                                     .recompile_with_existing_links(
@@ -1264,7 +1502,7 @@ fn tier1_worker_tx() -> Option<&'static mpsc::SyncSender<Tier1Job>> {
                             };
                             let mut q = lock_or_recover(&job.engine.ready_queue);
                             q.push(ready);
-                            job.engine.has_ready_tier1.store(true, Ordering::Release);
+                            job.engine.set_has_ready_tier1(true);
                             // Transfer ownership of the pinned `old_fn` refcount to `ReadySpeedBlock`.
                             job.transferred = true;
                         }
@@ -1290,12 +1528,12 @@ pub(crate) fn is_kwir_stream(bytes: &[u8]) -> bool {
 #[inline]
 fn fast_wire_hash64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
-    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let (chunks, rem) = bytes.as_chunks::<8>();
     for &c in chunks {
         let w = u64::from_le_bytes(c);
         h = (h ^ w).wrapping_mul(0x0100_0000_01b3);
     }
-    for &b in remainder {
+    for &b in rem {
         h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
     h ^ (h >> 33)
@@ -1356,11 +1594,37 @@ pub(crate) struct DirectFdSlot {
     pub perms: u8,
 }
 
+/// Packed per-engine state word read with ONE `Acquire` load at the top of `enter()`:
+/// - bit 0:       `has_ready_tier1`
+/// - bit 1:       `linked_hw_mmu`
+/// - bit 2:       `linked_sw_dtlb`
+/// - bit 3:       `direct_fd_active`
+/// - bit 4:       `runtime_ready` (`cold_sw_*` + `native_xfer` published)
+/// - bits 5..36:  `chain_meta_gen` (31-bit wrapping counter bumped on chain / `no_grow` mutation)
+/// - bits 36..64: `xfer_epoch_sat` (28-bit saturating mirror of `last_xfer_epoch`;
+///   `ENTER_STATE_XFER_EPOCH_SATURATED` falls back to full 64-bit load)
+const ENTER_STATE_HAS_READY_TIER1: u64 = 1 << 0;
+const ENTER_STATE_LINKED_HW_MMU: u64 = 1 << 1;
+const ENTER_STATE_LINKED_SW_DTLB: u64 = 1 << 2;
+const ENTER_STATE_DIRECT_FD_ACTIVE: u64 = 1 << 3;
+const ENTER_STATE_RUNTIME_READY: u64 = 1 << 4;
+const ENTER_STATE_CHAIN_GEN_SHIFT: u32 = 5;
+const ENTER_STATE_CHAIN_GEN_MASK: u64 = (1u64 << 31) - 1;
+const ENTER_STATE_XFER_EPOCH_SHIFT: u32 = 36;
+const ENTER_STATE_XFER_EPOCH_MASK: u64 = (1u64 << 28) - 1;
+const ENTER_STATE_XFER_EPOCH_SATURATED: u64 = ENTER_STATE_XFER_EPOCH_MASK;
+
+static NEXT_KWIR_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Lock-free fixed-size Direct FD table on `KwirEngine`.
 ///
 /// Starts completely empty (`active_count == 0`, zero overhead on `enter()`) until
 /// `kernel.wasm` explicitly registers safe non-blocking host FDs (preserving 100%
 /// Linux `close`/`dup`/`fork`/`O_APPEND`/`ptrace` semantics).
+///
+/// Holds the engine's packed `enter_state_word` inline so `register_fd` / `invalidate_fd` /
+/// `clear_all` keep bit 3 (`ENTER_STATE_DIRECT_FD_ACTIVE`) synchronized with zero pointer
+/// indirection on `enter()`.
 pub(crate) struct DirectFdTable {
     /// Packed atomic slots:
     /// - bit 0: active
@@ -1368,6 +1632,8 @@ pub(crate) struct DirectFdTable {
     /// - bits 32..64: `host_fd as u32`
     slots: [AtomicU64; MAX_DIRECT_FDS],
     active_count: AtomicU32,
+    enter_state_word: AtomicU64,
+    mutate_lock: Mutex<()>,
 }
 
 impl Default for DirectFdTable {
@@ -1381,12 +1647,16 @@ impl DirectFdTable {
         Self {
             slots: std::array::from_fn(|_| AtomicU64::new(0)),
             active_count: AtomicU32::new(0),
+            enter_state_word: AtomicU64::new(0),
+            mutate_lock: Mutex::new(()),
         }
     }
 
     #[inline]
     pub(crate) fn has_active(&self) -> bool {
-        self.active_count.load(Ordering::Acquire) != 0
+        // Fast empty check uses `Relaxed`; when non-zero, `load_slot(fd)` performs
+        // an `Acquire` load on `self.slots[fd]`.
+        self.active_count.load(Ordering::Relaxed) != 0
     }
 
     #[inline]
@@ -1405,6 +1675,17 @@ impl DirectFdTable {
         }
     }
 
+    #[inline]
+    fn sync_direct_fd_state_bit_locked(&self) {
+        if self.active_count.load(Ordering::Relaxed) != 0 {
+            self.enter_state_word
+                .fetch_or(ENTER_STATE_DIRECT_FD_ACTIVE, Ordering::Release);
+        } else {
+            self.enter_state_word
+                .fetch_and(!ENTER_STATE_DIRECT_FD_ACTIVE, Ordering::Release);
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn register_fd(&self, fd: u32, host_fd: i32, perms: u8) -> bool {
         let idx = fd as usize;
@@ -1412,11 +1693,13 @@ impl DirectFdTable {
         if idx >= MAX_DIRECT_FDS || host_fd < 0 || masked_perms == 0 {
             return false;
         }
+        let _guard = lock_or_recover(&self.mutate_lock);
         let packed = 1u64 | (u64::from(masked_perms) << 1) | (u64::from(host_fd as u32) << 32);
         let prev = self.slots[idx].swap(packed, Ordering::AcqRel);
         if (prev & 1) == 0 {
             self.active_count.fetch_add(1, Ordering::Release);
         }
+        self.sync_direct_fd_state_bit_locked();
         true
     }
 
@@ -1426,10 +1709,12 @@ impl DirectFdTable {
         if idx >= MAX_DIRECT_FDS {
             return;
         }
+        let _guard = lock_or_recover(&self.mutate_lock);
         let prev = self.slots[idx].swap(0, Ordering::AcqRel);
         if (prev & 1) != 0 {
             self.active_count.fetch_sub(1, Ordering::Release);
         }
+        self.sync_direct_fd_state_bit_locked();
     }
 
     #[allow(dead_code)]
@@ -1437,12 +1722,14 @@ impl DirectFdTable {
         if !self.has_active() {
             return;
         }
+        let _guard = lock_or_recover(&self.mutate_lock);
         for slot in &self.slots {
             let prev = slot.swap(0, Ordering::AcqRel);
             if (prev & 1) != 0 {
                 self.active_count.fetch_sub(1, Ordering::Release);
             }
         }
+        self.sync_direct_fd_state_bit_locked();
     }
 }
 
@@ -1525,6 +1812,19 @@ unsafe fn nanocell_guest_slice_mut(
 /// Optional Direct FD fast-path for `nanocell-os` (ONLY wired when `DirectFdTable`
 /// has active registered FDs; otherwise `syscall_fast_fn == 0`).
 unsafe extern "C" fn nanocell_kwir_fast_syscall(ctx_ptr: *mut NativeCtx) -> i32 {
+    if !kwir_stats_enabled() {
+        return unsafe { nanocell_kwir_fast_syscall_inner(ctx_ptr) };
+    }
+    let t0 = stats_now_ns();
+    let rc = unsafe { nanocell_kwir_fast_syscall_inner(ctx_ptr) };
+    KWIR_COUNTERS
+        .syscall_fast_ns
+        .fetch_add(stats_now_ns().saturating_sub(t0), Ordering::Relaxed);
+    rc
+}
+
+#[inline]
+unsafe fn nanocell_kwir_fast_syscall_inner(ctx_ptr: *mut NativeCtx) -> i32 {
     if ctx_ptr.is_null() {
         return 0;
     }
@@ -1597,74 +1897,182 @@ unsafe extern "C" fn nanocell_kwir_fast_syscall(ctx_ptr: *mut NativeCtx) -> i32 
     }
 }
 
-/// Lock-free atomic container for `KwirChainMeta` + `KwirDtlbMeta` + `KwirNonRoMeta`
-/// (written once on op 12/13/14/15, read on every `enter`).
+/// Immutable snapshot of all registered `KwirChainMeta` / `KwirDtlbMeta` / `KwirNonRoMeta`
+/// offsets plus pre-validated relative end offsets and prepacked non-RO masks, published via
+/// a single `Release` pointer store so `enter()` reads the entire configuration with ONE
+/// `Acquire` load and ZERO redundant `checked_add`/`checked_mul` validations.
+#[derive(Clone, Copy, Default)]
+struct KwirChainSnapshot {
+    chain: Option<KwirChainMeta>,
+    /// `max(xfer_off + XFER_BYTES, cur_slot_off + 4, slot_ref_off + npool_max, grow_thresh_off + 4)`
+    chain_core_max_end: Option<usize>,
+    chain_ce_end: Option<usize>,
+    chain_cur_end: Option<usize>,
+    chain_hw_perm_end: Option<usize>,
+    xfer_epoch_off: usize,
+    xfer_epoch_end: Option<usize>,
+    dtlb: Option<KwirDtlbMeta>,
+    /// `max(tlb_r_off + dtlb_bytes, tlb_w_off + dtlb_bytes)` when `dtlb_len == SW_DTLB_LEN`.
+    dtlb_max_end: Option<usize>,
+    non_ro: Option<KwirNonRoMeta>,
+    /// `tlb_x_off + xtlb_sets * 2 * sizeof_xtlb`
+    non_ro_xtlb_end: Option<usize>,
+    non_ro_xtlb_set_mask: u64,
+    non_ro_block_op_tgen_off: u64,
+    non_ro_xtlb_stride_gen: u64,
+}
+
+/// Owned heap pointer for retired `KwirChainSnapshot`s kept alive until
+/// `AtomicKwirChainMeta` drops (`register_*` runs at most ~5 times per VM).
+struct OwnedSnapshotPtr(*mut KwirChainSnapshot);
+
+// SAFETY: `KwirChainSnapshot` is immutable once published via `AtomicPtr::store(..., Release)`,
+// and `OwnedSnapshotPtr` is only mutated/dropped inside `Mutex<ChainMetaWriteState>` / `Drop`.
+unsafe impl Send for OwnedSnapshotPtr {}
+
+impl Drop for OwnedSnapshotPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: pointer originated from `Box::into_raw` and is dropped only when
+            // `AtomicKwirChainMeta` itself is dropped (no concurrent readers remain).
+            unsafe {
+                drop(Box::from_raw(self.0));
+            }
+        }
+    }
+}
+
 #[derive(Default)]
+struct ChainMetaWriteState {
+    reg1: bool,
+    reg2: bool,
+    raw_chain: KwirChainMeta,
+    xfer_epoch_off: usize,
+    dtlb: Option<KwirDtlbMeta>,
+    non_ro: Option<KwirNonRoMeta>,
+    retired: Vec<OwnedSnapshotPtr>,
+}
+
+/// Lock-free atomic container for `KwirChainMeta` + `KwirDtlbMeta` + `KwirNonRoMeta`
+/// (written once on op 12/13/14/15/16, read with a single `Acquire` load on every `enter`).
 struct AtomicKwirChainMeta {
-    reg1: AtomicBool,
-    reg2: AtomicBool,
-    reg3: AtomicBool,
-    reg4: AtomicBool,
-    xfer_off: AtomicUsize,
-    cur_slot_off: AtomicUsize,
-    cur_entry_off: AtomicUsize,
-    cur_off: AtomicUsize,
-    slot_ref_off: AtomicUsize,
-    grow_thresh_off: AtomicUsize,
-    hw_perm_off: AtomicUsize,
-    block_hits_off: AtomicUsize,
-    npool_max: AtomicUsize,
-    chain_grow_shift: AtomicU32,
-    tlb_r_off: AtomicUsize,
-    tlb_w_off: AtomicUsize,
-    dtlb_len: AtomicUsize,
-    is_mem32: AtomicBool,
-    block_op_off: AtomicUsize,
-    block_tgen_off: AtomicUsize,
-    tlb_x_off: AtomicUsize,
-    xtlb_sets: AtomicUsize,
-    sizeof_block: AtomicUsize,
-    sizeof_xtlb: AtomicUsize,
-    xtlb_gen_off: AtomicUsize,
-    xfer_epoch_off: AtomicUsize,
+    snapshot: AtomicPtr<KwirChainSnapshot>,
+    chain_meta_gen: AtomicU64,
+    write_lock: Mutex<ChainMetaWriteState>,
+}
+
+impl Default for AtomicKwirChainMeta {
+    fn default() -> Self {
+        Self {
+            snapshot: AtomicPtr::new(ptr::null_mut()),
+            chain_meta_gen: AtomicU64::new(0),
+            write_lock: Mutex::new(ChainMetaWriteState::default()),
+        }
+    }
 }
 
 impl AtomicKwirChainMeta {
+    fn publish_locked(&self, ws: &mut ChainMetaWriteState) {
+        let chain = if ws.reg1 && ws.reg2 {
+            let mut c = ws.raw_chain;
+            c.xfer_epoch_off = ws.xfer_epoch_off;
+            Some(c)
+        } else {
+            None
+        };
+        let chain_core_max_end = chain.and_then(|c| {
+            let e1 = c.xfer_off.checked_add(XFER_BYTES)?;
+            let e2 = c.cur_slot_off.checked_add(4)?;
+            let e3 = c.slot_ref_off.checked_add(c.npool_max)?;
+            let e4 = c.grow_thresh_off.checked_add(4)?;
+            Some(e1.max(e2).max(e3).max(e4))
+        });
+        let chain_ce_end = chain.and_then(|c| c.cur_entry_off.checked_add(4));
+        let chain_cur_end = chain.and_then(|c| c.cur_off.checked_add(8));
+        let chain_hw_perm_end = chain
+            .filter(|c| c.hw_perm_off != 0)
+            .and_then(|c| c.hw_perm_off.checked_add(16));
+        let xfer_epoch_end = (ws.xfer_epoch_off != 0)
+            .then(|| ws.xfer_epoch_off.checked_add(8))
+            .flatten();
+        let dtlb_max_end = ws
+            .dtlb
+            .filter(|d| d.dtlb_len == SW_DTLB_LEN)
+            .and_then(|d| {
+                let bytes = d.dtlb_len.saturating_mul(16);
+                let er = d.tlb_r_off.checked_add(bytes)?;
+                let ew = d.tlb_w_off.checked_add(bytes)?;
+                Some(er.max(ew))
+            });
+        let mut non_ro_xtlb_end = None;
+        let mut non_ro_xtlb_set_mask = 0u64;
+        let mut non_ro_block_op_tgen_off = 0u64;
+        let mut non_ro_xtlb_stride_gen = 0u64;
+        if let Some(nr) = ws.non_ro {
+            non_ro_xtlb_end = nr
+                .xtlb_sets
+                .checked_mul(2)
+                .and_then(|n| n.checked_mul(nr.sizeof_xtlb))
+                .and_then(|xb| nr.tlb_x_off.checked_add(xb));
+            non_ro_xtlb_set_mask = (nr.xtlb_sets - 1) as u64;
+            non_ro_block_op_tgen_off =
+                (nr.block_op_off as u64) | ((nr.block_tgen_off as u64) << 32);
+            non_ro_xtlb_stride_gen =
+                (nr.sizeof_xtlb as u64) | ((nr.xtlb_gen_off as u64) << 32);
+        }
+        let snap = KwirChainSnapshot {
+            chain,
+            chain_core_max_end,
+            chain_ce_end,
+            chain_cur_end,
+            chain_hw_perm_end,
+            xfer_epoch_off: ws.xfer_epoch_off,
+            xfer_epoch_end,
+            dtlb: ws.dtlb,
+            dtlb_max_end,
+            non_ro: ws.non_ro,
+            non_ro_xtlb_end,
+            non_ro_xtlb_set_mask,
+            non_ro_block_op_tgen_off,
+            non_ro_xtlb_stride_gen,
+        };
+        let raw = Box::into_raw(Box::new(snap));
+        ws.retired.push(OwnedSnapshotPtr(raw));
+        self.snapshot.store(raw, Ordering::Release);
+        self.chain_meta_gen.fetch_add(1, Ordering::Release);
+    }
+
     fn register_1(&self, a: u64, b: u64, c: u64) {
-        self.xfer_off
-            .store((a & 0xffff_ffff) as usize, Ordering::Relaxed);
-        self.cur_slot_off
-            .store((a >> 32) as usize, Ordering::Relaxed);
-        self.cur_entry_off
-            .store((b & 0xffff_ffff) as usize, Ordering::Relaxed);
-        self.cur_off.store((b >> 32) as usize, Ordering::Relaxed);
-        self.slot_ref_off
-            .store((c & 0xffff_ffff) as usize, Ordering::Relaxed);
-        self.grow_thresh_off
-            .store((c >> 32) as usize, Ordering::Relaxed);
-        self.reg1.store(true, Ordering::Release);
+        let mut ws = lock_or_recover(&self.write_lock);
+        ws.raw_chain.xfer_off = (a & 0xffff_ffff) as usize;
+        ws.raw_chain.cur_slot_off = (a >> 32) as usize;
+        ws.raw_chain.cur_entry_off = (b & 0xffff_ffff) as usize;
+        ws.raw_chain.cur_off = (b >> 32) as usize;
+        ws.raw_chain.slot_ref_off = (c & 0xffff_ffff) as usize;
+        ws.raw_chain.grow_thresh_off = (c >> 32) as usize;
+        ws.reg1 = true;
+        self.publish_locked(&mut ws);
     }
 
     fn register_2(&self, a: u64, b: u64, _c: u64) {
-        self.hw_perm_off
-            .store((a & 0xffff_ffff) as usize, Ordering::Relaxed);
-        self.block_hits_off
-            .store((a >> 32) as usize, Ordering::Relaxed);
-        self.npool_max
-            .store((b & 0xffff_ffff) as usize, Ordering::Relaxed);
-        self.chain_grow_shift
-            .store(((b >> 32) as u32).min(16), Ordering::Relaxed);
-        self.reg2.store(true, Ordering::Release);
+        let mut ws = lock_or_recover(&self.write_lock);
+        ws.raw_chain.hw_perm_off = (a & 0xffff_ffff) as usize;
+        ws.raw_chain.block_hits_off = (a >> 32) as usize;
+        ws.raw_chain.npool_max = (b & 0xffff_ffff) as usize;
+        ws.raw_chain.chain_grow_shift = ((b >> 32) as u32).min(16);
+        ws.reg2 = true;
+        self.publish_locked(&mut ws);
     }
 
     fn register_3(&self, a: u64, b: u64, _c: u64) {
-        self.tlb_r_off
-            .store((a & 0xffff_ffff) as usize, Ordering::Relaxed);
-        self.tlb_w_off.store((a >> 32) as usize, Ordering::Relaxed);
-        self.is_mem32
-            .store((b & 0xffff_ffff) != 0, Ordering::Relaxed);
-        self.dtlb_len.store((b >> 32) as usize, Ordering::Relaxed);
-        self.reg3.store(true, Ordering::Release);
+        let mut ws = lock_or_recover(&self.write_lock);
+        ws.dtlb = Some(KwirDtlbMeta {
+            tlb_r_off: (a & 0xffff_ffff) as usize,
+            tlb_w_off: (a >> 32) as usize,
+            is_mem32: (b & 0xffff_ffff) != 0,
+            dtlb_len: (b >> 32) as usize,
+        });
+        self.publish_locked(&mut ws);
     }
 
     fn register_4(&self, a: u64, b: u64, c: u64) {
@@ -1689,74 +2097,48 @@ impl AtomicKwirChainMeta {
                 .checked_add(8)
                 .is_some_and(|e| e <= sizeof_xtlb)
         {
-            self.block_op_off.store(block_op_off, Ordering::Relaxed);
-            self.block_tgen_off.store(block_tgen_off, Ordering::Relaxed);
-            self.tlb_x_off.store(tlb_x_off, Ordering::Relaxed);
-            self.xtlb_sets.store(xtlb_sets, Ordering::Relaxed);
-            self.sizeof_block.store(sizeof_block, Ordering::Relaxed);
-            self.sizeof_xtlb.store(sizeof_xtlb, Ordering::Relaxed);
-            self.xtlb_gen_off.store(xtlb_gen_off, Ordering::Relaxed);
-            self.reg4.store(true, Ordering::Release);
+            let mut ws = lock_or_recover(&self.write_lock);
+            ws.non_ro = Some(KwirNonRoMeta {
+                block_op_off,
+                block_tgen_off,
+                tlb_x_off,
+                xtlb_sets,
+                sizeof_block,
+                sizeof_xtlb,
+                xtlb_gen_off,
+            });
+            self.publish_locked(&mut ws);
         }
     }
 
     fn register_xfer_epoch(&self, off: u64) {
-        self.xfer_epoch_off
-            .store(usize::try_from(off).unwrap_or(0), Ordering::Release);
+        let mut ws = lock_or_recover(&self.write_lock);
+        ws.xfer_epoch_off = usize::try_from(off).unwrap_or(0);
+        self.publish_locked(&mut ws);
     }
 
+    /// Load the latest immutable metadata snapshot with a single `Acquire` load.
     #[inline(always)]
-    fn load_xfer_epoch_off(&self) -> usize {
-        self.xfer_epoch_off.load(Ordering::Acquire)
+    fn load_snapshot(&self) -> Option<&KwirChainSnapshot> {
+        let ptr = self.snapshot.load(Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `ptr` is an immutable `Box::into_raw` snapshot kept alive in
+            // `self.write_lock.retired` until `self` drops.
+            Some(unsafe { &*ptr })
+        }
     }
 
     #[inline]
-    fn load_if_ready(&self) -> Option<KwirChainMeta> {
-        if !(self.reg1.load(Ordering::Acquire) && self.reg2.load(Ordering::Acquire)) {
-            return None;
-        }
-        Some(KwirChainMeta {
-            xfer_off: self.xfer_off.load(Ordering::Relaxed),
-            cur_slot_off: self.cur_slot_off.load(Ordering::Relaxed),
-            cur_entry_off: self.cur_entry_off.load(Ordering::Relaxed),
-            cur_off: self.cur_off.load(Ordering::Relaxed),
-            slot_ref_off: self.slot_ref_off.load(Ordering::Relaxed),
-            grow_thresh_off: self.grow_thresh_off.load(Ordering::Relaxed),
-            hw_perm_off: self.hw_perm_off.load(Ordering::Relaxed),
-            block_hits_off: self.block_hits_off.load(Ordering::Relaxed),
-            npool_max: self.npool_max.load(Ordering::Relaxed),
-            chain_grow_shift: self.chain_grow_shift.load(Ordering::Relaxed),
-            xfer_epoch_off: self.xfer_epoch_off.load(Ordering::Acquire),
-        })
+    fn has_non_ro(&self) -> bool {
+        self.load_snapshot().is_some_and(|s| s.non_ro.is_some())
     }
 
+    #[cfg(test)]
     #[inline]
-    fn load_dtlb_if_ready(&self) -> Option<KwirDtlbMeta> {
-        if !self.reg3.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(KwirDtlbMeta {
-            tlb_r_off: self.tlb_r_off.load(Ordering::Relaxed),
-            tlb_w_off: self.tlb_w_off.load(Ordering::Relaxed),
-            dtlb_len: self.dtlb_len.load(Ordering::Relaxed),
-            is_mem32: self.is_mem32.load(Ordering::Relaxed),
-        })
-    }
-
-    #[inline]
-    fn load_non_ro_if_ready(&self) -> Option<KwirNonRoMeta> {
-        if !self.reg4.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(KwirNonRoMeta {
-            block_op_off: self.block_op_off.load(Ordering::Relaxed),
-            block_tgen_off: self.block_tgen_off.load(Ordering::Relaxed),
-            tlb_x_off: self.tlb_x_off.load(Ordering::Relaxed),
-            xtlb_sets: self.xtlb_sets.load(Ordering::Relaxed),
-            sizeof_block: self.sizeof_block.load(Ordering::Relaxed),
-            sizeof_xtlb: self.sizeof_xtlb.load(Ordering::Relaxed),
-            xtlb_gen_off: self.xtlb_gen_off.load(Ordering::Relaxed),
-        })
+    fn meta_gen(&self) -> u64 {
+        self.chain_meta_gen.load(Ordering::Acquire)
     }
 }
 
@@ -1771,7 +2153,7 @@ fn kwir_grow_scale(wire_len: usize, n_members: u16) -> u16 {
     } else {
         0
     };
-    ((kb << extra_shift).max(2)).min(u16::MAX as u32) as u16
+    (kb << extra_shift).min(u16::MAX as u32) as u16
 }
 
 /// Host-side dispatch metadata for a compiled native KWIR slot (hot-path subset).
@@ -1780,10 +2162,13 @@ struct NativeSlotMeta {
     func: usize,
     n_insn: u16,
     is_region: bool,
+    has_side_exit: bool,
     no_budget: bool,
     has_mem: bool,
     is_hw_mmu: bool,
     ro_sealed: bool,
+    #[cfg(test)]
+    has_intra_loop: bool,
     grow_scale: u16,
     max_block_off: u32,
 }
@@ -1806,6 +2191,7 @@ struct AtomicNativeSlot {
     /// - bit 18:      `has_mem`
     /// - bit 19:      `is_hw_mmu`
     /// - bit 20:      `ro_sealed`
+    /// - bit 21:      `has_side_exit`
     /// - bits 32..48: `grow_scale` (`u16`)
     meta: AtomicU64,
     max_block_off: AtomicU32,
@@ -1816,7 +2202,14 @@ struct AtomicNativeSlot {
     /// `v2` regions (when `tier1_hot_threshold() > 0`), or `TIER1_DONE_SENTINEL` when
     /// ineligible, already promoted/queued, or cleared.
     hot_hits: AtomicU32,
+    /// Number of Hardware Guard Page traps (`SIGBUS`/`SIGSEGV`) recorded on this slot.
+    /// Once it hits `GUARD_PAGE_TRAP_FALLBACK_THRESH` (16), the slot is automatically
+    /// recompiled with `allow_guard_page = false` (`LoopPage` + cold SW D-TLB) so hot
+    /// 4 KiB-only pages on 16 KiB hosts incur zero steady-state OS signal overhead.
+    trap_faults: AtomicU32,
 }
+
+const GUARD_PAGE_TRAP_FALLBACK_THRESH: u32 = 16;
 
 impl AtomicNativeSlot {
     #[inline]
@@ -1828,17 +2221,27 @@ impl AtomicNativeSlot {
             max_block_off: AtomicU32::new(0),
             known_entry_mask: AtomicU32::new(0),
             hot_hits: AtomicU32::new(TIER1_DONE_SENTINEL),
+            trap_faults: AtomicU32::new(0),
         }
     }
 
     #[inline]
+    fn bump_trap_faults(&self) -> bool {
+        let prev = self.trap_faults.fetch_add(1, Ordering::Relaxed);
+        prev + 1 == GUARD_PAGE_TRAP_FALLBACK_THRESH
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn pack_meta(
         n_insn: u16,
         is_region: bool,
+        has_side_exit: bool,
         no_budget: bool,
         has_mem: bool,
         is_hw_mmu: bool,
         ro_sealed: bool,
+        has_intra_loop: bool,
         grow_scale: u16,
     ) -> u64 {
         u64::from(n_insn)
@@ -1847,6 +2250,8 @@ impl AtomicNativeSlot {
             | (u64::from(has_mem) << 18)
             | (u64::from(is_hw_mmu) << 19)
             | (u64::from(ro_sealed) << 20)
+            | (u64::from(has_side_exit) << 21)
+            | (u64::from(has_intra_loop) << 22)
             | (u64::from(grow_scale) << 32)
     }
 
@@ -1858,10 +2263,12 @@ impl AtomicNativeSlot {
         slot_gen: u64,
         n_insn: u16,
         is_region: bool,
+        has_side_exit: bool,
         no_budget: bool,
         has_mem: bool,
         is_hw_mmu: bool,
         ro_sealed: bool,
+        has_intra_loop: bool,
         grow_scale: u16,
         max_block_off: u32,
         eligible_tier1: bool,
@@ -1870,10 +2277,12 @@ impl AtomicNativeSlot {
             Self::pack_meta(
                 n_insn,
                 is_region,
+                has_side_exit,
                 no_budget,
                 has_mem,
                 is_hw_mmu,
                 ro_sealed,
+                has_intra_loop,
                 grow_scale,
             ),
             Ordering::Relaxed,
@@ -1889,6 +2298,7 @@ impl AtomicNativeSlot {
             Ordering::Relaxed,
         );
         self.slot_gen.store(slot_gen, Ordering::Relaxed);
+        self.trap_faults.store(0, Ordering::Relaxed);
         self.func.store(func, Ordering::Release);
     }
 
@@ -1897,16 +2307,27 @@ impl AtomicNativeSlot {
         self.func.store(0, Ordering::Release);
         self.known_entry_mask.store(0, Ordering::Relaxed);
         self.hot_hits.store(TIER1_DONE_SENTINEL, Ordering::Relaxed);
+        self.trap_faults.store(0, Ordering::Relaxed);
     }
 
     /// Bump per-slot hotness counter using a single relaxed load + store on the
-    /// hot path (no RMW) and claim Tier-1 promotion via CAS once `thresh` is hit.
+    /// hot path (no RMW) and claim Tier-1 promotion via CAS once `eff_thresh` is hit.
+    /// Looping `v2` regions (`has_intra_loop`, bit 22) promote at `thresh` (128);
+    /// non-looping DAG regions require `4 × thresh` (512) to prevent cold-DAG Tier-1 storms.
     #[inline(always)]
     fn bump_hot_hits(&self, thresh: u32, can_claim: bool) -> bool {
         let h = self.hot_hits.load(Ordering::Relaxed);
-        if h < thresh {
+        if h == TIER1_DONE_SENTINEL {
+            return false;
+        }
+        let eff_thresh = if (self.meta.load(Ordering::Relaxed) & (1 << 22)) != 0 {
+            thresh
+        } else {
+            thresh.saturating_mul(4).min(TIER1_DONE_SENTINEL - 1)
+        };
+        if h < eff_thresh {
             let next_h = h + 1;
-            if next_h >= thresh {
+            if next_h >= eff_thresh {
                 if can_claim
                     && self
                         .hot_hits
@@ -1938,10 +2359,13 @@ impl AtomicNativeSlot {
             func,
             n_insn: (packed & 0xffff) as u16,
             is_region: (packed & (1 << 16)) != 0,
+            has_side_exit: (packed & (1 << 21)) != 0,
             no_budget: (packed & (1 << 17)) != 0,
             has_mem: (packed & (1 << 18)) != 0,
             is_hw_mmu: (packed & (1 << 19)) != 0,
             ro_sealed: (packed & (1 << 20)) != 0,
+            #[cfg(test)]
+            has_intra_loop: (packed & (1 << 22)) != 0,
             grow_scale: ((packed >> 32) & 0xffff) as u16,
             max_block_off: self.max_block_off.load(Ordering::Relaxed),
         }
@@ -1957,6 +2381,14 @@ struct SendNativeCompiler(NativeJitCompiler);
 unsafe impl Send for SendNativeCompiler {}
 
 type KwirCacheBucket = Vec<(Box<[u8]>, CompiledNativeBlock)>;
+
+#[derive(Clone, Copy)]
+enum CachedDiskKey {
+    /// Not yet computed (e.g., in-memory `st.cache` hit or disk cache disabled at Tier-0).
+    Unknown,
+    /// Already computed at Tier-0: either ineligible (`None`) or `(canon_sha256, pc_base)`.
+    Known(Option<([u8; 32], u64)>),
+}
 
 struct KwirCompilerState {
     compiler: Option<SendNativeCompiler>,
@@ -1982,9 +2414,10 @@ struct KwirCompilerState {
     tier1_in_flight: FxHashSet<usize>,
     /// Function addresses already compiled at Tier-1 `speed` (skip re-enqueueing).
     tier1_promoted_fns: FxHashSet<usize>,
-    /// Deferred Tier-1 metadata `(wire_hash, template_blk)` for hotness-gated slots
-    /// (reuses `wire_bytes` already stored in `cache` with zero extra allocation on Tier-0).
-    slot_tier1_meta: FxHashMap<u32, (u64, CompiledNativeBlock)>,
+    /// Deferred Tier-1 metadata `(wire_hash, template_blk, cached_disk_key)` for hotness-gated
+    /// slots (reuses `wire_bytes` already stored in `cache` and avoids recomputing
+    /// `canonical_kwir_disk_key` on Tier-1 promotion).
+    slot_tier1_meta: FxHashMap<u32, (u64, CompiledNativeBlock, CachedDiskKey)>,
     /// Per-slot outgoing `TailLink` ranges `(link_start, link_end)` cleared on overwrite/free.
     slot_link_ranges: FxHashMap<u32, (u32, u32)>,
     /// Outgoing `TailLink` pointers owned by each caller `slot` -> `Vec<(target_slot, link_ptr)>`,
@@ -2000,6 +2433,10 @@ struct KwirCompilerState {
     known_targets: FxHashMap<u64, (u32, usize, u32, u32, u32)>,
     /// Reverse index `slot -> Vec<pc>` for O(1) SMC cleanup of `known_targets`.
     slot_known_pcs: FxHashMap<u32, Vec<u64>>,
+    /// Wire hashes that hit >= `GUARD_PAGE_TRAP_FALLBACK_THRESH` hardware traps
+    /// (e.g. hot 4 KiB-only pages on 16 KiB Apple Silicon) and should stay on
+    /// software `LoopPage` + cold SW D-TLB instead of Hardware Guard Pages.
+    no_guard_page_hashes: FxHashSet<u64>,
 }
 
 impl Default for KwirCompilerState {
@@ -2023,6 +2460,7 @@ impl Default for KwirCompilerState {
             slot_incoming_links: FxHashMap::default(),
             known_targets: FxHashMap::default(),
             slot_known_pcs: FxHashMap::default(),
+            no_guard_page_hashes: FxHashSet::default(),
         }
     }
 }
@@ -2170,17 +2608,32 @@ pub(crate) struct KwirSlot {
     pub(crate) lease: Arc<KwirBlockLease>,
 }
 
-/// Stable-address heap-allocated per-vCPU direct-mapped `TailLink` hash table
-/// (`NATIVE_XFER_LEN * 32 B = 64 KiB`) probed by compiled native code on
-/// megamorphic 2-way PIC misses (`BR xReg`) so indirect dispatch stays in native
-/// machine code without returning to the host.
+/// Number of direct-mapped buckets in `NativeXferTable`'s lock-free collision streak tracker.
+const NATIVE_XFER_COLLIDE_SLOTS: usize = 64;
+/// Consecutive `native_xfer` collisions on the same `(set, pc)` required before evicting a
+/// round-robin victim way. Protects against 1..7-shot cold PCs while unblocking genuinely hot
+/// colliding PCs from permanent fill-once lockout.
+const NATIVE_XFER_EVICT_STREAK: u8 = 8;
+
+/// Stable-address heap-allocated per-vCPU set-associative `TailLink` hash
+/// table (`512 sets x 4 ways = NATIVE_XFER_LEN * 32 B = 64 KiB`) probed by
+/// compiled native code on megamorphic 2-way PIC misses (`BR xReg`) so indirect
+/// dispatch stays in native machine code without returning to the host.
 ///
 /// SAFETY: `target_fn` is published/invalidated atomically (`Release`/`Acquire`);
 /// metadata fields (`target_pc`, `entry_and_ninsn`, `slot_word`) are written only
 /// after storing `target_fn = 0` on the owning vCPU thread. The backing slice is
 /// initialized once inside `OnceLock` and stays at a fixed address for the entire
 /// lifetime of `KwirEngine`.
-struct NativeXferTable(Box<[UnsafeCell<TailLink>]>);
+struct NativeXferTable {
+    entries: Box<[UnsafeCell<TailLink>]>,
+    /// Round-robin victim way selector when a hot colliding PC reaches `NATIVE_XFER_EVICT_STREAK`.
+    evict_rr: AtomicUsize,
+    /// Direct-mapped `(set & 63)` collision PC tracker.
+    collide_pc: [AtomicU64; NATIVE_XFER_COLLIDE_SLOTS],
+    /// Direct-mapped `(set & 63)` consecutive collision streak counter.
+    collide_cnt: [AtomicU8; NATIVE_XFER_COLLIDE_SLOTS],
+}
 
 unsafe impl Send for NativeXferTable {}
 unsafe impl Sync for NativeXferTable {}
@@ -2190,38 +2643,186 @@ impl NativeXferTable {
         let entries: Vec<UnsafeCell<TailLink>> = (0..NATIVE_XFER_LEN)
             .map(|_| UnsafeCell::new(TailLink::default()))
             .collect();
-        Self(entries.into_boxed_slice())
+        Self {
+            entries: entries.into_boxed_slice(),
+            evict_rr: AtomicUsize::new(0),
+            collide_pc: std::array::from_fn(|_| AtomicU64::new(0)),
+            collide_cnt: std::array::from_fn(|_| AtomicU8::new(0)),
+        }
     }
 
     #[inline]
     fn as_ptr(&self) -> *const TailLink {
-        UnsafeCell::raw_get(self.0.as_ptr()) as *const TailLink
+        UnsafeCell::raw_get(self.entries.as_ptr()) as *const TailLink
     }
 
     #[inline]
     fn as_mut_ptr(&self) -> *mut TailLink {
-        UnsafeCell::raw_get(self.0.as_ptr())
+        UnsafeCell::raw_get(self.entries.as_ptr())
+    }
+
+    /// Record a full-set `native_xfer` collision for `(set, npc)`.
+    /// Returns `Some(victim_way)` once `npc` reaches `NATIVE_XFER_EVICT_STREAK` (8)
+    /// consecutive collisions in `set & 63`, resetting the streak to `0`.
+    #[inline]
+    fn record_collision(&self, set: usize, npc: u64) -> Option<usize> {
+        let idx = set & (NATIVE_XFER_COLLIDE_SLOTS - 1);
+        let prev_pc = self.collide_pc[idx].load(Ordering::Relaxed);
+        if prev_pc == npc {
+            let cnt = self.collide_cnt[idx].load(Ordering::Relaxed).saturating_add(1);
+            if cnt >= NATIVE_XFER_EVICT_STREAK {
+                self.collide_cnt[idx].store(0, Ordering::Relaxed);
+                let way = self.evict_rr.fetch_add(1, Ordering::Relaxed) % NATIVE_XFER_WAYS;
+                return Some(way);
+            }
+            self.collide_cnt[idx].store(cnt, Ordering::Relaxed);
+        } else {
+            self.collide_pc[idx].store(npc, Ordering::Relaxed);
+            self.collide_cnt[idx].store(1, Ordering::Relaxed);
+        }
+        None
+    }
+
+    fn clear_collisions(&self) {
+        for i in 0..NATIVE_XFER_COLLIDE_SLOTS {
+            self.collide_pc[i].store(0, Ordering::Relaxed);
+            self.collide_cnt[i].store(0, Ordering::Relaxed);
+        }
     }
 }
 
 /// Per-vCPU Phase 2 KWIR native JIT engine.
 ///
 /// Lazily initializes `NativeJitCompiler`, the lock-free `AtomicNativeSlot` table, and the
-/// 64 KiB `native_xfer` direct-mapped `TailLink` table on the first `KWIR` compile so non-KWIR
+/// 64 KiB set-associative `native_xfer` `TailLink` table on the first `KWIR` compile so non-KWIR
 /// runs incur zero heap allocation and zero executable `mmap`.
 pub(crate) struct KwirEngine {
+    engine_id: u64,
     chain: AtomicKwirChainMeta,
     direct_fds: DirectFdTable,
     has_live_slots: AtomicBool,
     has_any_links: AtomicBool,
     has_linked_hw_mmu: AtomicBool,
     has_linked_sw_dtlb: AtomicBool,
+    /// Packed mirror of `(has_linked_hw_mmu as u8) | ((has_linked_sw_dtlb as u8) << 1)`
+    /// (also mirrored into `enter_state_word` bits 1..=2 for single-load `enter()`).
+    linked_mmu_bits: AtomicU8,
+    no_grow: AtomicBool,
     last_xfer_epoch: AtomicU64,
     has_ready_tier1: AtomicBool,
     ready_queue: Mutex<Vec<ReadySpeedBlock>>,
+    cold_sw_probe_fn: AtomicUsize,
+    cold_sw_straddle_fn: AtomicUsize,
     slots: OnceLock<Box<[AtomicNativeSlot]>>,
     native_xfer: OnceLock<NativeXferTable>,
     compiler: Mutex<KwirCompilerState>,
+}
+
+/// Thread-local cached `NativeCtx` template + validated chain pointers for steady-state
+/// `enter()` calls (eliminates `chain.load_snapshot()`, bounds `checked_add`, and offset
+/// pointer arithmetic on ~99.99% of enters).
+struct EnterCtxCache {
+    engine_id: u64,
+    cpu_guest_addr: u64,
+    data_ptr: usize,
+    data_len: usize,
+    state_word: u64,
+    hw_perm_off: u32,
+    probe_hw_mmu: bool,
+    gva_ptr: usize,
+    gva_len: u64,
+    eff_ce_off: usize,
+    eff_cur_off: usize,
+    eff_hw_perm_off: usize,
+    eff_hw_perm_end: Option<usize>,
+    xfer_epoch_off: usize,
+    xfer_epoch_valid: bool,
+    chain: KwirChainMeta,
+    is_mem32: bool,
+    non_ro_sizeof_block: usize,
+    xfer_ptr: *const u8,
+    grow_thresh_ptr: *const u32,
+    ctx_template: NativeCtx,
+}
+
+impl EnterCtxCache {
+    fn empty() -> Self {
+        Self {
+            engine_id: 0,
+            cpu_guest_addr: 0,
+            data_ptr: 0,
+            data_len: 0,
+            state_word: 0,
+            hw_perm_off: 0,
+            probe_hw_mmu: false,
+            gva_ptr: 0,
+            gva_len: 0,
+            eff_ce_off: 0,
+            eff_cur_off: 0,
+            eff_hw_perm_off: 0,
+            eff_hw_perm_end: None,
+            xfer_epoch_off: 0,
+            xfer_epoch_valid: false,
+            chain: KwirChainMeta::default(),
+            is_mem32: true,
+            non_ro_sizeof_block: 0,
+            xfer_ptr: ptr::null(),
+            grow_thresh_ptr: ptr::null(),
+            ctx_template: NativeCtx::default(),
+        }
+    }
+}
+
+struct EnterCtxHit {
+    ctx: NativeCtx,
+    xfer_epoch_off: usize,
+    xfer_epoch_valid: bool,
+    eff_hw_perm_off: usize,
+    eff_hw_perm_end: Option<usize>,
+    chain: KwirChainMeta,
+    is_mem32: bool,
+    non_ro_sizeof_block: usize,
+    xfer_ptr: *const u8,
+    grow_thresh_ptr: *const u32,
+}
+
+thread_local! {
+    static ENTER_CTX_CACHE: RefCell<EnterCtxCache> = RefCell::new(EnterCtxCache::empty());
+}
+
+#[inline(always)]
+fn clone_native_ctx_template(src: &NativeCtx) -> NativeCtx {
+    // SAFETY: `NativeCtx` is `#[repr(C)]` containing only plain scalars, raw pointers,
+    // and `MaybeUninit<TailLink>` with no `Drop` impl, so bitwise copy is sound.
+    unsafe { ptr::read(src as *const NativeCtx) }
+}
+
+/// Live-read and validate `hw_perm_base` + `hw_va_limit` from `Cpu` in guest `mem0`.
+#[inline(always)]
+unsafe fn read_hw_perm_live(
+    data_ptr: *mut u8,
+    data_len: usize,
+    cpu_base_ptr: *mut u8,
+    cpu_rem_len: usize,
+    gva_len: u64,
+    eff_hw_perm_off: usize,
+    eff_hw_perm_end: Option<usize>,
+) -> (*const u8, u64) {
+    if gva_len >= (1u64 << 32) && eff_hw_perm_end.is_some_and(|e| e <= cpu_rem_len) {
+        let meta_ptr = unsafe { cpu_base_ptr.add(eff_hw_perm_off) };
+        let perm_base =
+            unsafe { u64::from_le(ptr::read_unaligned(meta_ptr as *const u64)) } as usize;
+        let va_lim = unsafe { u64::from_le(ptr::read_unaligned(meta_ptr.add(8) as *const u64)) };
+        if perm_base != 0
+            && va_lim == (1u64 << 32)
+            && perm_base
+                .checked_add(HW_PERM_FULL_BYTES)
+                .is_some_and(|pe| pe <= data_len)
+        {
+            return (unsafe { data_ptr.add(perm_base) as *const u8 }, va_lim);
+        }
+    }
+    (ptr::null(), 0)
 }
 
 impl Drop for KwirEngine {
@@ -2241,29 +2842,92 @@ impl Drop for KwirEngine {
 impl KwirEngine {
     pub(crate) fn new() -> Arc<Self> {
         init_kwir_stats_from_env_once();
+        let engine_id = NEXT_KWIR_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
         Arc::new(Self {
+            engine_id,
             chain: AtomicKwirChainMeta::default(),
             direct_fds: DirectFdTable::new(),
             has_live_slots: AtomicBool::new(false),
             has_any_links: AtomicBool::new(false),
             has_linked_hw_mmu: AtomicBool::new(false),
             has_linked_sw_dtlb: AtomicBool::new(false),
+            linked_mmu_bits: AtomicU8::new(0),
+            no_grow: AtomicBool::new(super::no_grow_enabled_for_ir_wire(true)),
             last_xfer_epoch: AtomicU64::new(0),
             has_ready_tier1: AtomicBool::new(false),
             ready_queue: Mutex::new(Vec::new()),
+            cold_sw_probe_fn: AtomicUsize::new(0),
+            cold_sw_straddle_fn: AtomicUsize::new(0),
             slots: OnceLock::new(),
             native_xfer: OnceLock::new(),
             compiler: Mutex::new(KwirCompilerState::default()),
         })
     }
 
+    #[inline(always)]
+    fn enter_state_word(&self) -> &AtomicU64 {
+        &self.direct_fds.enter_state_word
+    }
+
+    #[inline]
+    fn set_has_ready_tier1(&self, ready: bool) {
+        self.has_ready_tier1.store(ready, Ordering::Release);
+        if ready {
+            self.enter_state_word()
+                .fetch_or(ENTER_STATE_HAS_READY_TIER1, Ordering::Release);
+        } else {
+            self.enter_state_word()
+                .fetch_and(!ENTER_STATE_HAS_READY_TIER1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn bump_enter_state_chain_gen(&self) {
+        let _ = self.enter_state_word().try_update(
+            Ordering::Release,
+            Ordering::Relaxed,
+            |old| {
+                let next_gen = ((old >> ENTER_STATE_CHAIN_GEN_SHIFT) & ENTER_STATE_CHAIN_GEN_MASK)
+                    .wrapping_add(1)
+                    & ENTER_STATE_CHAIN_GEN_MASK;
+                Some(
+                    (old & !(ENTER_STATE_CHAIN_GEN_MASK << ENTER_STATE_CHAIN_GEN_SHIFT))
+                        | (next_gen << ENTER_STATE_CHAIN_GEN_SHIFT),
+                )
+            },
+        );
+    }
+
+    #[inline]
+    fn mark_enter_state_runtime_ready(&self) {
+        if (self.enter_state_word().load(Ordering::Relaxed) & ENTER_STATE_RUNTIME_READY) == 0 {
+            self.enter_state_word()
+                .fetch_or(ENTER_STATE_RUNTIME_READY, Ordering::Release);
+        }
+    }
+
+    /// Synchronize whether `CAP_NO_GROW` is advertised to `jitcore.zig` (when `true`,
+    /// every compiled KWIR slot is installed `page_closed` so compile-time `prelink_range`
+    /// can safely pre-link all static `TailLink`s and cross-region RAS `ret_link`s).
+    #[inline]
+    pub(crate) fn set_no_grow(&self, enabled: bool) {
+        self.no_grow.store(enabled, Ordering::Release);
+        self.bump_enter_state_chain_gen();
+    }
+
     #[inline]
     fn note_linked_target_mmu(&self, has_mem: bool, is_hw_mmu: bool) {
         if has_mem {
-            if is_hw_mmu {
-                self.has_linked_hw_mmu.store(true, Ordering::Release);
-            } else {
-                self.has_linked_sw_dtlb.store(true, Ordering::Release);
+            let bit = if is_hw_mmu { 1u8 } else { 2u8 };
+            if (self.linked_mmu_bits.load(Ordering::Relaxed) & bit) == 0 {
+                if is_hw_mmu {
+                    self.has_linked_hw_mmu.store(true, Ordering::Release);
+                } else {
+                    self.has_linked_sw_dtlb.store(true, Ordering::Release);
+                }
+                self.linked_mmu_bits.fetch_or(bit, Ordering::Release);
+                self.enter_state_word()
+                    .fetch_or(u64::from(bit) << 1, Ordering::Release);
             }
         }
     }
@@ -2276,8 +2940,7 @@ impl KwirEngine {
             return;
         }
         if !self.has_any_links.load(Ordering::Acquire)
-            && !self.has_linked_hw_mmu.load(Ordering::Acquire)
-            && !self.has_linked_sw_dtlb.load(Ordering::Acquire)
+            && self.linked_mmu_bits.load(Ordering::Acquire) == 0
         {
             return;
         }
@@ -2307,6 +2970,7 @@ impl KwirEngine {
                     AtomicUsize::from_ptr(fn_ptr).store(0, Ordering::Release);
                 }
             }
+            nx.clear_collisions();
         }
         slot_incoming_links.clear();
         slot_outgoing_targets.clear();
@@ -2321,6 +2985,11 @@ impl KwirEngine {
         }
         self.has_linked_hw_mmu.store(false, Ordering::Release);
         self.has_linked_sw_dtlb.store(false, Ordering::Release);
+        self.linked_mmu_bits.store(0, Ordering::Release);
+        self.enter_state_word().fetch_and(
+            !(ENTER_STATE_LINKED_HW_MMU | ENTER_STATE_LINKED_SW_DTLB),
+            Ordering::Release,
+        );
         self.has_any_links.store(false, Ordering::Release);
     }
 
@@ -2329,6 +2998,17 @@ impl KwirEngine {
     fn sync_xfer_epoch(&self, cur_epoch: u64) {
         self.invalidate_all_links();
         self.last_xfer_epoch.store(cur_epoch, Ordering::Release);
+        let encoded = cur_epoch.min(ENTER_STATE_XFER_EPOCH_SATURATED);
+        let _ = self.enter_state_word().try_update(
+            Ordering::Release,
+            Ordering::Relaxed,
+            |old| {
+                Some(
+                    (old & !(ENTER_STATE_XFER_EPOCH_MASK << ENTER_STATE_XFER_EPOCH_SHIFT))
+                        | (encoded << ENTER_STATE_XFER_EPOCH_SHIFT),
+                )
+            },
+        );
     }
 
     #[inline]
@@ -2343,6 +3023,7 @@ impl KwirEngine {
             .map_or(ptr::null(), NativeXferTable::as_ptr)
     }
 
+    #[cfg(test)]
     #[inline]
     fn native_xfer_mut_ptr(&self) -> *mut TailLink {
         self.native_xfer
@@ -2364,7 +3045,7 @@ impl KwirEngine {
         let ready = {
             let mut q = lock_or_recover(&self.ready_queue);
             let items = std::mem::take(&mut *q);
-            self.has_ready_tier1.store(false, Ordering::Release);
+            self.set_has_ready_tier1(false);
             items
         };
         if ready.is_empty() {
@@ -2375,78 +3056,116 @@ impl KwirEngine {
             Vec::new();
         {
             let mut st = lock_or_recover(&self.compiler);
+
+            // Phase 1: Filter stale jobs and batch-install all ready Tier-1 native code
+            // inside a single arena write batch (one W^X transition + icache flush).
+            let mut to_install = Vec::with_capacity(ready.len());
             for job in ready {
                 st.tier1_in_flight.remove(&job.old_fn);
                 let is_current = st.slot_gen.get(&job.slot) == Some(&job.slot_gen)
                     && st.slot_funcs.get(&job.slot) == Some(&job.old_fn);
-                if !is_current {
+                if !is_current || st.compiler.is_none() {
                     st.release_native_block(job.old_fn);
                     continue;
                 }
-                let Some(ref mut c) = st.compiler else {
-                    st.release_native_block(job.old_fn);
-                    continue;
-                };
-                let (install_res, persist_item) = match job.code {
-                    ReadySpeedCode::Raw(code) => (
-                        c.0.install_precompiled_code(&code, job.template_blk),
-                        None,
-                    ),
-                    ReadySpeedCode::Relocatable {
-                        artifact,
-                        isa_abi_tag,
-                        canon_sha256,
-                        pc_base,
-                    } => {
-                        let res = c.0.install_relocatable_artifact_with_existing_links_at(
-                            &artifact,
-                            job.template_blk,
-                            pc_base,
-                        );
-                        (res, Some((isa_abi_tag, canon_sha256, artifact)))
+                to_install.push(job);
+            }
+
+            let mut installed = Vec::with_capacity(to_install.len());
+            let mut failed_old_fns = Vec::new();
+            if !to_install.is_empty()
+                && let Some(ref mut c) = st.compiler
+            {
+                c.0.with_write_batch(|compiler| {
+                    for job in to_install {
+                        let (install_res, persist_item) = match job.code {
+                            ReadySpeedCode::Raw(code) => (
+                                compiler.install_precompiled_code(&code, job.template_blk),
+                                None,
+                            ),
+                            ReadySpeedCode::Relocatable {
+                                artifact,
+                                pc_base,
+                                disk_persist,
+                            } => {
+                                let res = compiler
+                                    .install_relocatable_artifact_with_existing_links_at(
+                                        &artifact,
+                                        job.template_blk,
+                                        pc_base,
+                                    );
+                                let persist = disk_persist
+                                    .map(|(isa_abi_tag, canon_sha256)| {
+                                        (isa_abi_tag, canon_sha256, artifact)
+                                    });
+                                (res, persist)
+                            }
+                        };
+                        match install_res {
+                            Ok(new_blk) => {
+                                if let Some(item) = persist_item {
+                                    pending_disk_persists.push(item);
+                                }
+                                installed.push((
+                                    job.slot,
+                                    job.slot_gen,
+                                    job.old_fn,
+                                    job.wire_hash,
+                                    job.wire_bytes_len,
+                                    new_blk,
+                                ));
+                            }
+                            Err(_) => {
+                                failed_old_fns.push(job.old_fn);
+                            }
+                        }
                     }
-                };
-                let Ok(new_blk) = install_res else {
-                    st.release_native_block(job.old_fn);
-                    continue;
-                };
-                if let Some(item) = persist_item {
-                    pending_disk_persists.push(item);
-                }
+                });
+            }
+            for old_fn in failed_old_fns {
+                st.release_native_block(old_fn);
+            }
+
+            // Phase 2: Now that `with_write_batch` has restored RX permissions and flushed
+            // icache, atomically publish each upgraded `new_fn` into `slots`, `st.cache`,
+            // live incoming `TailLink`s, and `st.known_targets`.
+            for (slot, slot_gen, old_fn, wire_hash, wire_bytes_len, new_blk) in installed {
                 let new_fn = new_blk.func as usize;
                 st.tier1_promoted_fns.insert(new_fn);
                 if kwir_stats_enabled() {
-                    stats_record_tier1_promotion(job.old_fn, new_fn);
+                    stats_record_tier1_promotion(old_fn, new_fn);
                 }
                 // Retain `new_fn` for `slot` before releasing `old_fn`'s slot ref.
                 st.retain_native_block(new_fn, new_blk.code_len);
 
                 if let Some(slots) = self.slots.get()
-                    && let Some(cell) = slots.get(job.slot as usize)
+                    && let Some(cell) = slots.get(slot as usize)
                 {
-                    let grow_scale = kwir_grow_scale(job.wire_bytes_len, new_blk.n_members);
+                    let grow_scale = kwir_grow_scale(wire_bytes_len, new_blk.n_members);
                     cell.store(
                         new_fn,
-                        job.slot_gen,
+                        slot_gen,
                         new_blk.n_insn,
                         new_blk.is_region,
+                        new_blk.has_side_exit,
                         new_blk.no_budget,
                         new_blk.has_mem,
                         new_blk.is_hw_mmu,
                         new_blk.ro_sealed,
+                        new_blk.has_intra_loop,
                         grow_scale,
                         new_blk.max_block_off,
                         false,
                     );
                 }
-                st.slot_funcs.insert(job.slot, new_fn);
-                st.slot_tier1_meta.remove(&job.slot);
+                st.slot_funcs.insert(slot, new_fn);
+                st.slot_tier1_meta.remove(&slot);
 
                 // Upgrade `st.cache` entry so future cache hits get Tier-1 `speed` directly.
                 let mut replaced_in_cache = false;
-                if let Some(bucket) = st.cache.get_mut(&job.wire_hash) {
+                if let Some(bucket) = st.cache.get_mut(&wire_hash) {
                     for (wire_b, blk) in bucket.iter_mut() {
-                        if blk.func as usize == job.old_fn && wire_b.len() == job.wire_bytes_len {
+                        if blk.func as usize == old_fn && wire_b.len() == wire_bytes_len {
                             *blk = new_blk;
                             replaced_in_cache = true;
                             break;
@@ -2455,19 +3174,19 @@ impl KwirEngine {
                 }
                 if replaced_in_cache {
                     for entry in st.cache_order.iter_mut() {
-                        if entry.0 == job.wire_hash && entry.1 == job.old_fn {
+                        if entry.0 == wire_hash && entry.1 == old_fn {
                             entry.1 = new_fn;
                             break;
                         }
                     }
                     st.retain_native_block(new_fn, new_blk.code_len);
-                    st.release_native_block(job.old_fn);
+                    st.release_native_block(old_fn);
                 }
 
                 // Hot-patch ALL live incoming `TailLink`s (including `native_xfer` entries)
-                // still pointing to `old_fn` (verify both `slot_word >> 16 == job.slot` and
+                // still pointing to `old_fn` (verify both `slot_word >> 16 == slot` and
                 // `old_fn` before storing to preserve recycled/collided entries).
-                if let Some(links) = st.slot_incoming_links.get(&job.slot) {
+                if let Some(links) = st.slot_incoming_links.get(&slot) {
                     for &lptr in links {
                         // SAFETY: `lptr` points into stable-address `TailLinkPool` owned by
                         // `st.compiler` or `KwirEngine::native_xfer`, and `target_fn` is
@@ -2475,13 +3194,13 @@ impl KwirEngine {
                         unsafe {
                             let link = lptr as *mut TailLink;
                             let sw = u32::from_le(ptr::read(&raw const (*link).slot_word) as u32);
-                            if (sw >> 16) != job.slot {
+                            if (sw >> 16) != slot {
                                 continue;
                             }
                             let fn_ptr = &raw mut (*link).target_fn;
                             let atomic = AtomicUsize::from_ptr(fn_ptr);
                             let _ = atomic.compare_exchange(
-                                job.old_fn,
+                                old_fn,
                                 new_fn,
                                 Ordering::AcqRel,
                                 Ordering::Acquire,
@@ -2491,11 +3210,11 @@ impl KwirEngine {
                 }
 
                 // Update `st.known_targets` so future compile-time pre-links target `new_fn`.
-                if let Some(pcs) = st.slot_known_pcs.get(&job.slot).cloned() {
+                if let Some(pcs) = st.slot_known_pcs.get(&slot).cloned() {
                     for pc in pcs {
                         if let Some(entry) = st.known_targets.get_mut(&pc)
-                            && entry.0 == job.slot
-                            && entry.1 == job.old_fn
+                            && entry.0 == slot
+                            && entry.1 == old_fn
                         {
                             entry.1 = new_fn;
                         }
@@ -2504,18 +3223,19 @@ impl KwirEngine {
 
                 // Release `old_fn`'s slot refcount AND this job's pinned refcount.
                 // Any live `Func::wrap` / `KwirSlot` `KwirBlockLease` keeps `old_fn` alive until dropped.
-                st.release_native_block(job.old_fn);
-                st.release_native_block(job.old_fn);
+                st.release_native_block(old_fn);
+                st.release_native_block(old_fn);
             }
         }
 
-        // Persist upgraded Tier-1 `.kwbin` artifacts outside `self.compiler` mutex.
+        // Persist upgraded Tier-1 `.kwbin` artifacts outside `self.compiler` mutex
+        // (`artifact.to_bytes()` serialization runs on the background disk writer thread).
         for (isa_abi_tag, canon_sha256, artifact) in pending_disk_persists {
-            enqueue_async_kwbin_persist(
+            enqueue_async_kwbin_persist_artifact(
                 isa_abi_tag,
                 canon_sha256,
                 KWBIN_FLAG_TIER1,
-                artifact.to_bytes(),
+                artifact,
             );
         }
     }
@@ -2533,26 +3253,31 @@ impl KwirEngine {
     /// Register `jitcore.State` offsets part 1 (`kw_host_jit_mmu` op 12).
     pub(crate) fn register_chain_1(&self, a: u64, b: u64, c: u64) {
         self.chain.register_1(a, b, c);
+        self.bump_enter_state_chain_gen();
     }
 
     /// Register `jitcore.State` offsets part 2 (`kw_host_jit_mmu` op 13).
     pub(crate) fn register_chain_2(&self, a: u64, b: u64, c: u64) {
         self.chain.register_2(a, b, c);
+        self.bump_enter_state_chain_gen();
     }
 
     /// Register Software D-TLB offsets (`kw_host_jit_mmu` op 14).
     pub(crate) fn register_chain_3(&self, a: u64, b: u64, c: u64) {
         self.chain.register_3(a, b, c);
+        self.bump_enter_state_chain_gen();
     }
 
     /// Register non-`ro_sealed` `Block`/`XTlb` layout (`kw_host_jit_mmu` op 15).
     pub(crate) fn register_chain_4(&self, a: u64, b: u64, c: u64) {
         self.chain.register_4(a, b, c);
+        self.bump_enter_state_chain_gen();
     }
 
     /// Register `jitcore.State.xfer_epoch` offset (`kw_host_jit_mmu` op 16).
     pub(crate) fn register_xfer_epoch(&self, off: u64) {
         self.chain.register_xfer_epoch(off);
+        self.bump_enter_state_chain_gen();
     }
 
     /// Compile a `KWIR` v1/v2 stream (or hit the per-vCPU dedup cache), invalidate any prior
@@ -2574,13 +3299,34 @@ impl KwirEngine {
         wire_bytes: &[u8],
         try_reserve_native: impl FnOnce(usize) -> bool,
     ) -> Result<KwirCompiledResult, String> {
-        if self.has_ready_tier1.load(Ordering::Acquire) {
-            self.drain_ready_tier1();
+        enum PendingDiskPersist {
+            Hashed {
+                isa_abi_tag: String,
+                wire_sha256: [u8; 32],
+                flags: u32,
+                artifact: RelocatableKwirArtifact,
+            },
+            DeferredWire {
+                isa_abi_tag: String,
+                flags: u32,
+                artifact: RelocatableKwirArtifact,
+            },
         }
+
+        let stats_on = kwir_stats_enabled();
+        let t_compile_start = if stats_on { stats_now_ns() } else { 0 };
         let fast_h = fast_wire_hash64(wire_bytes);
         let disk_cache_enabled = is_kwir_disk_cache_enabled();
-        let mut pending_disk_persist: Option<(String, [u8; 32], u32, RelocatableKwirArtifact)> =
-            None;
+        let disk_may_have_entries = disk_cache_enabled && kwir_disk_cache_may_have_entries();
+        // Compute canonical SHA-256 OUTSIDE `self.compiler` Mutex when the disk cache may
+        // contain entries (warm dir / initial probe), and SKIP completely on confirmed-empty
+        // cold directories (canonical hashing is deferred to the async disk writer thread!).
+        let precomputed_disk_key = if disk_may_have_entries {
+            Some(canonical_kwir_disk_key(wire_bytes))
+        } else {
+            None
+        };
+        let mut pending_disk_persist: Option<PendingDiskPersist> = None;
         let mut st = lock_or_recover(&self.compiler);
 
         let cached_blk = st.cache.get(&fast_h).and_then(|bucket| {
@@ -2606,22 +3352,21 @@ impl KwirEngine {
             })
         });
 
-        let (blk, cache_hit, disk_hit) = if let Some(blk) = cached_blk {
+        let (blk, cache_hit, disk_hit, cached_disk_key) = if let Some(blk) = cached_blk {
             // Clear any previously patched outgoing `TailLink`s on cached reuse so
             // open-region growth accounting (`own_slot < 0x8000`) is preserved.
             if let Some(ref mut c) = st.compiler {
                 c.0.clear_link_range(blk.link_start, blk.link_end);
             }
-            (blk, true, false)
+            (blk, true, false, CachedDiskKey::Unknown)
         } else {
             if st.compiler.is_none() {
-                // Cranelift's x86_64 backend currently requires `preserve_frame_pointers = true`
-                // for `CallConv::Tail` (`return_call_indirect`) emission.
                 let mut tuning = NativeJitTuning {
                     preserve_frame_pointers: cfg!(target_arch = "x86_64"),
                     full_hw_perm: true,
                     va_limit_is_4gib: true,
                     v1_tail_links: v1_tail_links_enabled(),
+                    hw_mmu_guard_page: super::hw_guard_page_enabled(),
                     ..Default::default()
                 };
                 if let Ok(opt) = std::env::var("NANOCELL_OS_KWIR_OPT") {
@@ -2660,25 +3405,48 @@ impl KwirEngine {
 
             let mut loaded_from_disk: Option<(CompiledNativeBlock, bool)> = None;
             let mut disk_miss_key: Option<(String, [u8; 32])> = None;
+            let mut deferred_disk_isa_tag: Option<String> = None;
+            let mut cached_disk_key = CachedDiskKey::Unknown;
 
-            if disk_cache_enabled
-                && let Some(isa_tag) = st.isa_abi_tag.clone()
-                && let Some((canon_sha256, meta)) = canonical_kwir_disk_key(wire_bytes)
-            {
-                if let Some(loaded) = try_load_kwbin(&isa_tag, &canon_sha256)
-                    && let Ok(artifact) = RelocatableKwirArtifact::from_bytes(&loaded.payload)
-                    && let Ok(installed) = st
-                        .compiler
-                        .as_mut()
-                        .expect("compiler initialized")
-                        .0
-                        .install_relocatable_artifact_at(&artifact, meta.pc_base)
-                {
-                    let is_tier1 = (loaded.flags & KWBIN_FLAG_TIER1) != 0;
-                    loaded_from_disk = Some((installed, is_tier1));
+            let allow_guard_page = !st.no_guard_page_hashes.contains(&fast_h);
+            if let Some(key_opt) = precomputed_disk_key {
+                if let Some((canon_sha256, meta)) = key_opt {
+                    cached_disk_key = CachedDiskKey::Known(Some((canon_sha256, meta.pc_base)));
+                    let loaded = if allow_guard_page {
+                        st.isa_abi_tag
+                            .as_deref()
+                            .and_then(|isa_tag| try_load_kwbin_artifact(isa_tag, &canon_sha256))
+                    } else {
+                        None
+                    };
+                    if let Some(loaded) = loaded
+                        && let Ok(installed) = st
+                            .compiler
+                            .as_mut()
+                            .expect("compiler initialized")
+                            .0
+                            .install_relocatable_artifact_at(&loaded.artifact, meta.pc_base)
+                    {
+                        let is_tier1 = (loaded.flags & KWBIN_FLAG_TIER1) != 0;
+                        loaded_from_disk = Some((installed, is_tier1));
+                    }
+                    if loaded_from_disk.is_none()
+                        && allow_guard_page
+                        && let Some(isa_tag) = st.isa_abi_tag.clone()
+                    {
+                        disk_miss_key = Some((isa_tag, canon_sha256));
+                    }
+                } else {
+                    cached_disk_key = CachedDiskKey::Known(None);
                 }
-                if loaded_from_disk.is_none() {
-                    disk_miss_key = Some((isa_tag, canon_sha256));
+            } else if disk_cache_enabled && allow_guard_page {
+                // Confirmed empty cold directory: skip foreground SHA-256 and disk read
+                // completely; if the header is eligible, compile relocatable and defer
+                // canonical SHA-256 to the background async writer thread.
+                if wire_stream_disk_cache_eligible(wire_bytes) {
+                    deferred_disk_isa_tag = st.isa_abi_tag.clone();
+                } else {
+                    cached_disk_key = CachedDiskKey::Known(None);
                 }
             }
 
@@ -2691,9 +3459,37 @@ impl KwirEngine {
                         .as_mut()
                         .expect("compiler initialized")
                         .0
-                        .compile_kwir_relocatable(wire_bytes)
+                        .compile_kwir_relocatable_with_guard_page(wire_bytes, allow_guard_page)
                         .map_err(|e| format!("KWIR compile failed (slot {slot}): {e}"))?;
-                    pending_disk_persist = Some((isa_tag, canon_sha256, 0u32, artifact));
+                    pending_disk_persist = Some(PendingDiskPersist::Hashed {
+                        isa_abi_tag: isa_tag,
+                        wire_sha256: canon_sha256,
+                        flags: 0u32,
+                        artifact,
+                    });
+                    (compiled, false, false)
+                } else if let Some(isa_tag) = deferred_disk_isa_tag {
+                    let (compiled, artifact) = st
+                        .compiler
+                        .as_mut()
+                        .expect("compiler initialized")
+                        .0
+                        .compile_kwir_relocatable_with_guard_page(wire_bytes, allow_guard_page)
+                        .map_err(|e| format!("KWIR compile failed (slot {slot}): {e}"))?;
+                    pending_disk_persist = Some(PendingDiskPersist::DeferredWire {
+                        isa_abi_tag: isa_tag,
+                        flags: 0u32,
+                        artifact,
+                    });
+                    (compiled, false, false)
+                } else if !allow_guard_page {
+                    let (compiled, _) = st
+                        .compiler
+                        .as_mut()
+                        .expect("compiler initialized")
+                        .0
+                        .compile_kwir_relocatable_with_guard_page(wire_bytes, false)
+                        .map_err(|e| format!("KWIR compile failed (slot {slot}): {e}"))?;
                     (compiled, false, false)
                 } else {
                     let compiled = st
@@ -2750,15 +3546,25 @@ impl KwirEngine {
                 st.cache_order.push_back((fast_h, fn_addr));
                 st.retain_native_block(fn_addr, compiled.code_len);
             }
-            (compiled, false, is_disk_hit)
+            (compiled, false, is_disk_hit, cached_disk_key)
         };
 
-        let tail_entry = st
-            .compiler
-            .as_ref()
-            .expect("compiler initialized")
-            .0
-            .entry_trampoline();
+        let (tail_entry, cold_probe_fn, cold_straddle_fn) = {
+            let comp = &st.compiler.as_ref().expect("compiler initialized").0;
+            (
+                comp.entry_trampoline(),
+                comp.cold_sw_probe_fn(),
+                comp.cold_sw_straddle_fn(),
+            )
+        };
+        if cold_probe_fn != 0 {
+            self.cold_sw_probe_fn
+                .store(cold_probe_fn, Ordering::Release);
+        }
+        if cold_straddle_fn != 0 {
+            self.cold_sw_straddle_fn
+                .store(cold_straddle_fn, Ordering::Release);
+        }
 
         let fn_addr = blk.func as usize;
         // Retain refs for the new slot occupant AND the returned `KwirBlockLease` BEFORE
@@ -2779,32 +3585,44 @@ impl KwirEngine {
 
         let grow_scale = kwir_grow_scale(wire_bytes.len(), blk.n_members);
         // Demand-driven Tier-1 eligibility: ONLY compact/medium multi-member `v2`
-        // regions (`is_region && n_members >= 4 && code_len <= 16 KiB`) are eligible:
+        // regions (`is_region && n_members >= 4 && wire_bytes.len() <= 16 KiB`) are eligible:
         // - Excludes `v1 self_loop`s (avoids LICM register spills on SHA-256 & DGEMM);
-        // - Excludes giant 16-member switch/dispatch regions (> 16 KiB, e.g. CPython
+        // - Excludes giant 16-member switch/dispatch regions (> 16 KiB IR wire, e.g. CPython
         //   `sre_match` & SQLite `VdbeExec`) where `egraph + 3C` causes register spills;
-        // - Promotes compact hot loops (`awk`, B-tree/JSON inner loops) to `speed + 3C`.
+        // - Gates on IR `wire_bytes.len()` rather than `blk.code_len` so `HW_MMU=1` inline
+        //   `cold_sw_blk` code bloat does not starve compact hot loops (`awk`, JSON, regex)
+        //   of Tier-1 `speed + 3C` promotions.
+        let hot_thresh = tier1_hot_threshold();
+        // Demand-driven Tier-1 eligibility:
+        // - Only compact/medium multi-member `v2` regions (`n_members >= 4`, `<= 16 KiB` IR);
+        // - When `hot_thresh > 0` (production lazy mode), looping `v2` regions promote at
+        //   `hot_thresh` (128), while non-looping DAG regions (both SW D-TLB and HW MMU)
+        //   require `4 × hot_thresh` (512) hits inside `bump_hot_hits` — preventing cold
+        //   startup DAG Tier-1 storms while still promoting genuinely hot cross-region loops
+        //   (e.g. `sqlite3VdbeExec` and Python bytecode dispatch in `regex`).
         let eligible_tier1 = tier1_enabled()
             && !st.tier1_promoted_fns.contains(&fn_addr)
             && !st.tier1_in_flight.contains(&fn_addr)
             && blk.is_region
             && blk.n_members >= 4
-            && blk.code_len <= 16_384;
-        let hot_thresh = tier1_hot_threshold();
+            && wire_bytes.len() <= 16_384;
         let lazy_tier1 = eligible_tier1 && hot_thresh > 0;
 
         let slots = self.ensure_slots();
         let _ = self.ensure_native_xfer();
+        self.mark_enter_state_runtime_ready();
         if let Some(cell) = slots.get(slot as usize) {
             cell.store(
                 fn_addr,
                 cur_gen,
                 blk.n_insn,
                 blk.is_region,
+                blk.has_side_exit,
                 blk.no_budget,
                 blk.has_mem,
                 blk.is_hw_mmu,
                 blk.ro_sealed,
+                blk.has_intra_loop,
                 grow_scale,
                 blk.max_block_off,
                 lazy_tier1,
@@ -2814,9 +3632,19 @@ impl KwirEngine {
         if blk.link_start < blk.link_end {
             st.slot_link_ranges
                 .insert(slot, (blk.link_start, blk.link_end));
-            // Only pre-link closed full regions (`n_members >= 32`); regions with
-            // `16..31` members are still open and need exit-growth accounting.
-            if blk.is_region && blk.n_members >= 32 && !st.known_targets.is_empty() {
+            // Pre-link outgoing static `TailLink`s (including cross-region RAS `ret_link`s)
+            // whenever this slot is closed:
+            // - Always closed when `CAP_NO_GROW` is enabled (default under `CAP_IR_WIRE`);
+            // - Otherwise closed when a `v2` region hits `st.region_max` (`>= 16` members)
+            //   or the 8 KiB wire cap, or for a `v1` self-loop (`jitcore.zig` `page_closed`).
+            // Open slots (`NANOCELL_OS_NO_GROW=0` with `< 16` members) must NOT pre-link
+            // outgoing exits so `source_open_slot` growth accounting (`hits++`) is preserved.
+            let is_closed = self.no_grow.load(Ordering::Acquire)
+                || (blk.is_region && (blk.n_members >= 16 || wire_bytes.len() >= 8192))
+                || (!blk.is_region && blk.is_self_loop);
+            let can_prelink =
+                is_closed && (blk.is_region || (blk.ro_sealed && !blk.has_side_exit));
+            if can_prelink && !st.known_targets.is_empty() {
                 let KwirCompilerState {
                     compiler,
                     known_targets,
@@ -2846,15 +3674,13 @@ impl KwirEngine {
             }
         }
         self.has_live_slots.store(true, Ordering::Release);
-        if kwir_stats_enabled() {
-            stats_record_compile(fn_addr, wire_bytes, cache_hit, disk_hit);
-        }
 
         let tier1_job = if lazy_tier1 {
             // Defer Tier-1 queuing until `hot_hits` reaches `hot_thresh`: zero
             // `Tier1Job` allocation, zero `wire_bytes` clone, zero worker wakeups
             // for one-shot cold regions!
-            st.slot_tier1_meta.insert(slot, (fast_h, blk));
+            st.slot_tier1_meta
+                .insert(slot, (fast_h, blk, cached_disk_key));
             None
         } else if eligible_tier1 {
             // `NANOCELL_OS_KWIR_TIER1_THRESH=0`: eager compile-time queuing.
@@ -2864,12 +3690,21 @@ impl KwirEngine {
             {
                 let disk_key = if disk_cache_enabled {
                     st.isa_abi_tag.as_ref().and_then(|tag| {
-                        canonical_kwir_disk_key(wire_bytes)
-                            .map(|(canon_sha256, meta)| (tag.clone(), canon_sha256, meta.pc_base))
+                        let key_pair = match cached_disk_key {
+                            CachedDiskKey::Known(k) => k,
+                            CachedDiskKey::Unknown => canonical_kwir_disk_key(wire_bytes)
+                                .map(|(canon_sha256, meta)| (canon_sha256, meta.pc_base)),
+                        };
+                        key_pair.map(|(canon_sha256, pc_base)| (tag.clone(), canon_sha256, pc_base))
                     })
                 } else {
                     None
                 };
+                let pc_base = wire_bytes
+                    .get(16..24)
+                    .and_then(|s| s.try_into().ok())
+                    .map_or(0, u64::from_le_bytes);
+                let allow_guard_page = !st.no_guard_page_hashes.contains(&fast_h);
                 st.retain_native_block(fn_addr, blk.code_len);
                 st.tier1_in_flight.insert(fn_addr);
                 Some(Tier1Job {
@@ -2883,6 +3718,8 @@ impl KwirEngine {
                     link_base_addr: link_base as usize,
                     link_len,
                     disk_key,
+                    pc_base,
+                    allow_guard_page,
                     transferred: false,
                 })
             } else {
@@ -2894,17 +3731,42 @@ impl KwirEngine {
 
         drop(st);
 
-        if let Some((isa_tag, canon_sha256, flags, artifact)) = pending_disk_persist {
-            enqueue_async_kwbin_persist(isa_tag, canon_sha256, flags, artifact.to_bytes());
+        if kwir_stats_enabled() {
+            stats_record_compile(fn_addr, wire_bytes, cache_hit, disk_hit);
+        }
+
+        if let Some(persist) = pending_disk_persist {
+            match persist {
+                PendingDiskPersist::Hashed {
+                    isa_abi_tag,
+                    wire_sha256,
+                    flags,
+                    artifact,
+                } => {
+                    enqueue_async_kwbin_persist_artifact(isa_abi_tag, wire_sha256, flags, artifact);
+                }
+                PendingDiskPersist::DeferredWire {
+                    isa_abi_tag,
+                    flags,
+                    artifact,
+                } => {
+                    enqueue_async_kwbin_persist_artifact_deferred(
+                        isa_abi_tag,
+                        wire_bytes.into(),
+                        flags,
+                        artifact,
+                    );
+                }
+            }
         }
 
         if let Some(job) = tier1_job
             && let Some(tx) = tier1_worker_tx()
         {
             let _ = tx.try_send(job);
-            // If `tier1_worker_tx()` is None or `try_send` returned `Err(Full(job))`,
-            // `job` drops cleanly here (with `self.compiler` unlocked) and releases `old_fn`.
         }
+        // If `tier1_worker_tx()` is None or `try_send` returned `Err(Full(job))`,
+        // `job` drops cleanly here (with `self.compiler` unlocked) and releases `old_fn`.
 
         let lease = Arc::new(KwirBlockLease {
             engine: Arc::clone(self),
@@ -2913,6 +3775,13 @@ impl KwirEngine {
             slot_gen: cur_gen,
             grow_scale,
         });
+
+        if stats_on && kwir_stats_enabled() {
+            KWIR_COUNTERS.compile_ns.fetch_add(
+                stats_now_ns().saturating_sub(t_compile_start),
+                Ordering::Relaxed,
+            );
+        }
 
         Ok(KwirCompiledResult {
             block: blk,
@@ -2970,7 +3839,8 @@ impl KwirEngine {
             let Some(&cur_gen) = st.slot_gen.get(&slot) else {
                 return;
             };
-            let Some((wire_hash, template_blk)) = st.slot_tier1_meta.remove(&slot) else {
+            let Some((wire_hash, template_blk, cached_disk_key)) = st.slot_tier1_meta.remove(&slot)
+            else {
                 return;
             };
             if template_blk.func as usize != expected_fn {
@@ -2993,12 +3863,21 @@ impl KwirEngine {
             };
             let disk_key = if disk_cache_enabled {
                 st.isa_abi_tag.as_ref().and_then(|tag| {
-                    canonical_kwir_disk_key(&wire_bytes)
-                        .map(|(canon_sha256, meta)| (tag.clone(), canon_sha256, meta.pc_base))
+                    let key_pair = match cached_disk_key {
+                        CachedDiskKey::Known(k) => k,
+                        CachedDiskKey::Unknown => canonical_kwir_disk_key(&wire_bytes)
+                            .map(|(canon_sha256, meta)| (canon_sha256, meta.pc_base)),
+                    };
+                    key_pair.map(|(canon_sha256, pc_base)| (tag.clone(), canon_sha256, pc_base))
                 })
             } else {
                 None
             };
+            let pc_base = wire_bytes
+                .get(16..24)
+                .and_then(|s| s.try_into().ok())
+                .map_or(0, u64::from_le_bytes);
+            let allow_guard_page = !st.no_guard_page_hashes.contains(&wire_hash);
             st.retain_native_block(expected_fn, template_blk.code_len);
             st.tier1_in_flight.insert(expected_fn);
             Tier1Job {
@@ -3012,6 +3891,8 @@ impl KwirEngine {
                 link_base_addr: link_base as usize,
                 link_len,
                 disk_key,
+                pc_base,
+                allow_guard_page,
                 transferred: false,
             }
         };
@@ -3021,6 +3902,77 @@ impl KwirEngine {
         }
         // If `tier1_worker_tx()` is None or `try_send` returned `Err(Full(job))`,
         // `tier1_job` drops cleanly here (with `self.compiler` unlocked) and releases `old_fn`.
+    }
+
+    /// Cold auto-fallback triggered once a Hardware Guard Page slot accumulates
+    /// `GUARD_PAGE_TRAP_FALLBACK_THRESH` (16) OS `SIGBUS`/`SIGSEGV` faults (e.g.
+    /// hot 4 KiB-only fragmented pages on 16 KiB Apple Silicon): marks its wire
+    /// hash as `no_guard_page` and enqueues a `SpeedRecompiler` recompilation
+    /// with `allow_guard_page = false` (`LoopPage` + inline cold SW D-TLB).
+    #[cold]
+    #[inline(never)]
+    fn fallback_slot_from_guard_page(self: &Arc<Self>, slot: u32, expected_fn: usize) {
+        if expected_fn == 0 {
+            return;
+        }
+        let job_opt = {
+            let mut st = lock_or_recover(&self.compiler);
+            if st.slot_funcs.get(&slot) != Some(&expected_fn)
+                || st.tier1_in_flight.contains(&expected_fn)
+            {
+                return;
+            }
+            let Some(&cur_gen) = st.slot_gen.get(&slot) else {
+                return;
+            };
+            let mut found: Option<(u64, Box<[u8]>, CompiledNativeBlock)> = None;
+            'outer: for (&wh, bucket) in &st.cache {
+                for (wb, blk) in bucket {
+                    if blk.func as usize == expected_fn {
+                        found = Some((wh, wb.clone(), *blk));
+                        break 'outer;
+                    }
+                }
+            }
+            let Some((wire_hash, wire_bytes, template_blk)) = found else {
+                return;
+            };
+            st.no_guard_page_hashes.insert(wire_hash);
+            if !template_blk.has_traps {
+                return;
+            }
+            let Some((link_base, link_len)) = st.compiler.as_ref().and_then(|c| {
+                c.0.link_range_base_ptr(template_blk.link_start, template_blk.link_end)
+            }) else {
+                return;
+            };
+            let pc_base = wire_bytes
+                .get(16..24)
+                .and_then(|s| s.try_into().ok())
+                .map_or(0, u64::from_le_bytes);
+            st.retain_native_block(expected_fn, template_blk.code_len);
+            st.tier1_in_flight.insert(expected_fn);
+            Some(Tier1Job {
+                engine: Arc::clone(self),
+                slot,
+                slot_gen: cur_gen,
+                old_fn: expected_fn,
+                wire_hash,
+                wire_bytes,
+                template_blk,
+                link_base_addr: link_base as usize,
+                link_len,
+                disk_key: None,
+                pc_base,
+                allow_guard_page: false,
+                transferred: false,
+            })
+        };
+        if let Some(job) = job_opt
+            && let Some(tx) = tier1_worker_tx()
+        {
+            let _ = tx.try_send(job);
+        }
     }
 
     /// Flush newly patched incoming `TailLink`s (both per-edge pool slots and
@@ -3073,12 +4025,19 @@ impl KwirEngine {
             self.note_linked_target_mmu(m.has_mem, m.is_hw_mmu);
             recorded_any = true;
         }
+        let has_non_ro = self.chain.has_non_ro();
         for &(pc, tidx, tfn, em, en, sw) in known {
             let still_live = slots
                 .and_then(|s| s.get(tidx as usize))
                 .is_some_and(|c| {
                     let m = c.load();
-                    m.func == tfn && tfn != 0 && m.ro_sealed
+                    m.func == tfn
+                        && tfn != 0
+                        && if m.is_region {
+                            m.ro_sealed || has_non_ro
+                        } else {
+                            m.ro_sealed && em == 0 && !m.has_side_exit
+                        }
                 });
             if still_live {
                 st.known_targets.insert(pc, (tidx, tfn, em, en, sw));
@@ -3106,6 +4065,7 @@ impl KwirEngine {
         lease: Arc<KwirBlockLease>,
     ) -> Func {
         let engine = Arc::clone(self);
+        let engine_id = self.engine_id;
         let entry_slot_idx = lease.slot;
         let native_fn = block.func;
         let has_mem = block.has_mem;
@@ -3119,6 +4079,19 @@ impl KwirEngine {
         let hw_perm_off = block.hw_perm_off as usize;
         let cur_entry_off = block.cur_entry_off as usize;
         let cur_off = block.cur_off as usize;
+        let hot_thresh = tier1_hot_threshold();
+        let blk_hw_perm_end = (hw_perm_off != 0)
+            .then(|| hw_perm_off.checked_add(16))
+            .flatten();
+        let blk_ce_end = cur_entry_off.checked_add(4);
+        let blk_cur_end = cur_off.checked_add(8);
+        let (cached_slots_addr, cached_slots_len) = self
+            .slots
+            .get()
+            .map_or((0usize, 0usize), |b| (b.as_ptr() as usize, b.len()));
+        let cached_nx_addr = self.native_xfer_ptr() as usize;
+        let cached_cold_probe_fn = self.cold_sw_probe_fn.load(Ordering::Acquire);
+        let cached_cold_straddle_fn = self.cold_sw_straddle_fn.load(Ordering::Acquire);
 
         static ZERO_IRQ_HOST: u32 = 0;
 
@@ -3129,34 +4102,50 @@ impl KwirEngine {
                 if cpu == 0 {
                     return 0;
                 }
-                if kwir_stats_enabled() {
+                let stats_on = kwir_stats_enabled();
+                let t_enter_start = if stats_on {
                     KWIR_COUNTERS.enter_calls.fetch_add(1, Ordering::Relaxed);
-                }
-                if engine.has_ready_tier1.load(Ordering::Acquire) {
+                    stats_now_ns()
+                } else {
+                    0
+                };
+                // Single `Acquire` load combines `has_ready_tier1`, `linked_mmu_bits`,
+                // `direct_fd_active`, `runtime_ready`, `chain_meta_gen`, and `xfer_epoch`.
+                let mut state_word = engine.enter_state_word().load(Ordering::Acquire);
+                if (state_word & ENTER_STATE_HAS_READY_TIER1) != 0 {
                     engine.drain_ready_tier1();
+                    state_word = engine.enter_state_word().load(Ordering::Acquire);
                 }
+                let slots_slice: Option<&[AtomicNativeSlot]> = if cached_slots_addr != 0 {
+                    // SAFETY: `engine` (captured by this closure) owns the `OnceLock<Box<[AtomicNativeSlot]>>`
+                    // whose heap slice stays at a fixed address for the entire lifetime of `engine`.
+                    Some(unsafe {
+                        std::slice::from_raw_parts(
+                            cached_slots_addr as *const AtomicNativeSlot,
+                            cached_slots_len,
+                        )
+                    })
+                } else {
+                    engine.slots.get().map(|b| &**b)
+                };
                 // Single atomic load on `enter()`: if Tier-1 hot-swapped `slots[slot]`
                 // for this exact generation, jump directly to the upgraded `speed` code
                 // with zero Wasm `table.set` and zero cross-Store `sync_task`!
-                let (entry_fn, entry_slot_live) = if let Some(slots) = engine.slots.get()
+                let (entry_fn, entry_cell) = if let Some(slots) = slots_slice
                     && let Some(cell) = slots.get(entry_slot_idx as usize)
                 {
                     let live = cell.func.load(Ordering::Acquire);
                     if live != 0 && cell.slot_gen.load(Ordering::Relaxed) == lease.slot_gen {
                         (
                             unsafe { std::mem::transmute::<usize, NativeBlockFn>(live) },
-                            true,
+                            Some(cell),
                         )
                     } else {
-                        (native_fn, false)
+                        (native_fn, None)
                     }
                 } else {
-                    (native_fn, false)
+                    (native_fn, None)
                 };
-                let chain_opt = engine.chain.load_if_ready();
-                let dtlb_opt = engine.chain.load_dtlb_if_ready();
-                let non_ro_opt = engine.chain.load_non_ro_if_ready();
-                let chain_ready = chain_opt.is_some();
 
                 let mem_slice = memory.data();
                 let data_ptr = mem_slice.as_ptr().cast::<u8>().cast_mut();
@@ -3170,407 +4159,802 @@ impl KwirEngine {
                 if x_off.checked_add(KW_REGS_BYTES).is_none_or(|e| e > data_len) {
                     return 0;
                 }
-
-                // P0-1: Check `jitcore.State.xfer_epoch` (registered via op 16) before entering
-                // native code so `switch_mm` / `flushAll` / `flushRange` / `hostReset` atomically
-                // invalidate every live `TailLink` + `native_xfer` entry (~0.5 ns steady-state).
-                let xfer_epoch_off = chain_opt
-                    .map(|c| c.xfer_epoch_off)
-                    .unwrap_or_else(|| engine.chain.load_xfer_epoch_off());
-                if xfer_epoch_off != 0
-                    && let Some(ep_off) = cpu_off.checked_add(xfer_epoch_off)
-                    && ep_off.checked_add(8).is_some_and(|e| e <= data_len)
-                {
-                    let cur_epoch = unsafe {
-                        u64::from_le(ptr::read_unaligned(data_ptr.add(ep_off) as *const u64))
-                    };
-                    if cur_epoch != engine.last_xfer_epoch.load(Ordering::Acquire) {
-                        engine.sync_xfer_epoch(cur_epoch);
-                    }
-                }
-
-                let linked_hw_mmu = engine.has_linked_hw_mmu.load(Ordering::Acquire);
-                let linked_sw_dtlb = engine.has_linked_sw_dtlb.load(Ordering::Acquire);
-
-                let (gva_ptr, gva_len) =
-                    if (has_mem && is_hw_mmu) || chain_ready || linked_hw_mmu {
-                        if let Some(ref gm) = guest_va {
-                            let gd = gm.data();
-                            (gd.as_ptr().cast::<u8>().cast_mut(), gd.len() as u64)
-                        } else {
-                            (ptr::null_mut(), 0u64)
-                        }
-                    } else {
-                        (ptr::null_mut(), 0u64)
-                    };
-
+                let cpu_in_bounds = cpu_off <= data_len;
+                let cpu_rem_len = data_len.saturating_sub(cpu_off);
+                let cpu_base_ptr = if cpu_in_bounds {
+                    unsafe { data_ptr.add(cpu_off) }
+                } else {
+                    ptr::null_mut()
+                };
                 let mem0_ptr = data_ptr;
                 let mem0_safe_limit = data_len.saturating_sub(16) as u64;
                 let x_ptr = unsafe { mem0_ptr.add(x_off) };
 
-                let (tlb_r_ptr, tlb_w_ptr) = if let Some(dtlb) = dtlb_opt
-                    && dtlb.dtlb_len == SW_DTLB_LEN
-                {
-                    let dtlb_bytes = dtlb.dtlb_len.saturating_mul(16);
-                    let r_ok = cpu_off
-                        .checked_add(dtlb.tlb_r_off)
-                        .filter(|o| o.checked_add(dtlb_bytes).is_some_and(|e| e <= data_len));
-                    let w_ok = cpu_off
-                        .checked_add(dtlb.tlb_w_off)
-                        .filter(|o| o.checked_add(dtlb_bytes).is_some_and(|e| e <= data_len));
-                    match (r_ok, w_ok) {
-                        (Some(ro), Some(wo)) => unsafe {
-                            (
-                                data_ptr.add(ro) as *const u8,
-                                data_ptr.add(wo) as *const u8,
-                            )
-                        },
-                        _ => (ptr::null(), ptr::null()),
-                    }
-                } else {
-                    (ptr::null(), ptr::null())
-                };
+                let mut linked_hw_mmu = (state_word & ENTER_STATE_LINKED_HW_MMU) != 0;
+                let mut linked_sw_dtlb = (state_word & ENTER_STATE_LINKED_SW_DTLB) != 0;
+                let direct_fd_active = (state_word & ENTER_STATE_DIRECT_FD_ACTIVE) != 0;
+                let mut need_hw_mmu = (has_mem && is_hw_mmu) || linked_hw_mmu;
+                let mut need_sw_dtlb = (has_mem && !is_hw_mmu) || linked_sw_dtlb;
+                // Only touch `guest_va.data()` / `hw_perm` at entry when HW-MMU is needed
+                // (or Direct FD fast-syscall is active with a `guest_va` memory). Rare host-
+                // chaining hops into HW-MMU targets populate `guest_va`/`hw_perm` lazily below.
+                let mut probe_hw_mmu = need_hw_mmu || (direct_fd_active && guest_va.is_some());
 
-                let eff_hw_perm_off = if hw_perm_off != 0 {
-                    hw_perm_off
-                } else if let Some(chain) = chain_opt {
-                    chain.hw_perm_off
-                } else {
-                    0
-                };
-
-                let (hw_perm_ptr, hw_va_limit) = if eff_hw_perm_off != 0 && gva_len >= (1u64 << 32) {
-                    if let Some(meta_off) = cpu_off.checked_add(eff_hw_perm_off)
-                        && meta_off.checked_add(16).is_some_and(|e| e <= data_len)
-                    {
-                        let perm_base = unsafe {
-                            u64::from_le(ptr::read_unaligned(data_ptr.add(meta_off) as *const u64))
-                        } as usize;
-                        let va_lim = unsafe {
-                            u64::from_le(ptr::read_unaligned(
-                                data_ptr.add(meta_off + 8) as *const u64,
-                            ))
-                        };
-                        if perm_base != 0
-                            && va_lim == (1u64 << 32)
-                            && perm_base
-                                .checked_add(HW_PERM_FULL_BYTES)
-                                .is_some_and(|pe| pe <= data_len)
-                        {
-                            (unsafe { data_ptr.add(perm_base) as *const u8 }, va_lim)
-                        } else {
-                            (ptr::null(), 0)
-                        }
+                let (mut gva_ptr, mut gva_len) = if probe_hw_mmu {
+                    if let Some(ref gm) = guest_va {
+                        let gd = gm.data();
+                        (gd.as_ptr().cast::<u8>().cast_mut(), gd.len() as u64)
                     } else {
-                        (ptr::null(), 0)
+                        (ptr::null_mut(), 0u64)
                     }
                 } else {
-                    (ptr::null(), 0)
+                    (ptr::null_mut(), 0u64)
                 };
 
-                // P0-3: Guard against null MMU pointers not only for the entry block itself
-                // (`has_mem`), but also when ANY live `TailLink`/`native_xfer` edge targets a
-                // `has_mem` HW-MMU or SW-DTLB block reachable via native tail-chaining.
-                let need_hw_mmu = (has_mem && is_hw_mmu) || linked_hw_mmu;
-                let need_sw_dtlb = (has_mem && !is_hw_mmu) || linked_sw_dtlb;
-                if (need_hw_mmu && hw_perm_ptr.is_null())
-                    || (need_sw_dtlb && (tlb_r_ptr.is_null() || tlb_w_ptr.is_null()))
-                {
-                    if kwir_stats_enabled() {
-                        stats_record_handback_host_mem_miss(
-                            x_ptr,
-                            entry_slot_idx,
-                            gva_ptr,
-                            gva_len,
-                            hw_perm_ptr,
-                            hw_va_limit,
-                            tlb_r_ptr,
-                            mem0_ptr,
-                            mem0_safe_limit,
-                            dtlb_opt.is_none_or(|d| d.is_mem32),
-                        );
-                    }
-                    return jl << 8;
-                }
-
-                let cpu_rem_len = data_len.saturating_sub(cpu_off);
-                let non_ro_setup = if let Some(nr) = non_ro_opt
-                    && cpu_off <= data_len
-                {
-                    let xtlb_bytes = nr
-                        .xtlb_sets
-                        .checked_mul(2)
-                        .and_then(|n| n.checked_mul(nr.sizeof_xtlb));
-                    xtlb_bytes.and_then(|xb| {
-                        cpu_off
-                            .checked_add(nr.tlb_x_off)
-                            .filter(|o| o.checked_add(xb).is_some_and(|e| e <= data_len))
-                            .map(|xo| unsafe {
-                                (
-                                    data_ptr.add(cpu_off) as *const u8,
-                                    data_ptr.add(xo) as *const u8,
-                                    (nr.xtlb_sets - 1) as u64,
-                                    (nr.block_op_off as u64) | ((nr.block_tgen_off as u64) << 32),
-                                    (nr.sizeof_xtlb as u64) | ((nr.xtlb_gen_off as u64) << 32),
-                                    nr.sizeof_block,
-                                )
+                // Steady-state thread-local `NativeCtx` template fast path (~99.99% hit rate):
+                // skips `chain.load_snapshot()`, bounds `checked_add`, and offset pointer math.
+                let mut tls_hit: Option<EnterCtxHit> = if cpu_in_bounds && slots_slice.is_some() {
+                    ENTER_CTX_CACHE.with(|cell| {
+                        let c = cell.borrow();
+                        if c.engine_id == engine_id
+                            && c.cpu_guest_addr == cpu as u64
+                            && c.data_ptr == data_ptr as usize
+                            && c.data_len == data_len
+                            && c.state_word == state_word
+                            && c.hw_perm_off == hw_perm_off as u32
+                            && c.probe_hw_mmu == probe_hw_mmu
+                            && c.gva_ptr == gva_ptr as usize
+                            && c.gva_len == gva_len
+                            && if is_region {
+                                c.eff_ce_off == cur_entry_off && c.eff_cur_off == cur_off
+                            } else {
+                                c.eff_ce_off == c.chain.cur_entry_off
+                                    && c.eff_cur_off == c.chain.cur_off
+                            }
+                        {
+                            Some(EnterCtxHit {
+                                ctx: clone_native_ctx_template(&c.ctx_template),
+                                xfer_epoch_off: c.xfer_epoch_off,
+                                xfer_epoch_valid: c.xfer_epoch_valid,
+                                eff_hw_perm_off: c.eff_hw_perm_off,
+                                eff_hw_perm_end: c.eff_hw_perm_end,
+                                chain: c.chain,
+                                is_mem32: c.is_mem32,
+                                non_ro_sizeof_block: c.non_ro_sizeof_block,
+                                xfer_ptr: c.xfer_ptr,
+                                grow_thresh_ptr: c.grow_thresh_ptr,
                             })
+                        } else {
+                            None
+                        }
                     })
                 } else {
                     None
                 };
 
-                if is_region && !blk_ro_sealed {
-                    let ok = non_ro_setup.is_some_and(|(_, _, _, _, _, sb)| {
-                        (blk_max_block_off as usize)
-                            .checked_add(sb)
-                            .is_some_and(|e| e <= cpu_rem_len)
-                    });
-                    if !ok {
-                        if kwir_stats_enabled() {
-                            stats_record_handback_host(
-                                HostHandbackReason::NonRoSetupFail,
-                                x_ptr,
-                                entry_slot_idx,
-                            );
+                // P0-1 (live on every `enter()`): verify guest `jitcore.State.xfer_epoch` in
+                // `mem0` even on TLS hit so `switch_mm`/`flushAll`/`clearXfer` never sees stale links.
+                if let Some(ref hit) = tls_hit
+                    && hit.xfer_epoch_valid
+                {
+                    let cur_epoch = unsafe {
+                        u64::from_le(ptr::read_unaligned(
+                            cpu_base_ptr.add(hit.xfer_epoch_off) as *const u64,
+                        ))
+                    };
+                    let state_epoch = state_word >> ENTER_STATE_XFER_EPOCH_SHIFT;
+                    if (cur_epoch != state_epoch
+                        || state_epoch == ENTER_STATE_XFER_EPOCH_SATURATED)
+                        && cur_epoch != engine.last_xfer_epoch.load(Ordering::Acquire)
+                    {
+                        engine.sync_xfer_epoch(cur_epoch);
+                        state_word = engine.enter_state_word().load(Ordering::Acquire);
+                        linked_hw_mmu = (state_word & ENTER_STATE_LINKED_HW_MMU) != 0;
+                        linked_sw_dtlb = (state_word & ENTER_STATE_LINKED_SW_DTLB) != 0;
+                        need_hw_mmu = (has_mem && is_hw_mmu) || linked_hw_mmu;
+                        need_sw_dtlb = (has_mem && !is_hw_mmu) || linked_sw_dtlb;
+                        probe_hw_mmu = need_hw_mmu || (direct_fd_active && guest_va.is_some());
+                        if !probe_hw_mmu {
+                            gva_ptr = ptr::null_mut();
+                            gva_len = 0;
                         }
-                        return jl << 8;
+                        tls_hit = None;
                     }
                 }
 
                 let mut host_syscall_ctx = NanocellSyscallHostCtx {
                     direct_fds: &raw const engine.direct_fds,
-                    is_mem32: dtlb_opt.is_none_or(|d| d.is_mem32),
-                };
-                let direct_fd_active = engine.direct_fds.has_active();
-
-                let irqp_ptr = if (is_self_loop || is_region || chain_ready) && irqp != 0 {
-                    let ip_off = irqp as u64 as usize;
-                    if ip_off.checked_add(4).is_some_and(|e| e <= data_len) {
-                        unsafe { data_ptr.add(ip_off) as *const u8 }
-                    } else {
-                        (&raw const ZERO_IRQ_HOST) as *const u8
-                    }
-                } else {
-                    (&raw const ZERO_IRQ_HOST) as *const u8
+                    is_mem32: true,
                 };
 
-                let (eff_ce_off, eff_cur_off) = if is_region {
-                    (cur_entry_off, cur_off)
-                } else if let Some(chain) = chain_opt {
-                    (chain.cur_entry_off, chain.cur_off)
-                } else {
-                    (0, 0)
-                };
-
-                let (init_cur_entry, init_cur_ptr, cur_entry_ptr) = if is_region || chain_ready {
-                    let Some(ce_off) = cpu_off
-                        .checked_add(eff_ce_off)
-                        .filter(|o| o.checked_add(4).is_some_and(|e| e <= data_len))
-                    else {
-                        if kwir_stats_enabled() {
-                            stats_record_handback_host(
-                                HostHandbackReason::CurEntryOob,
-                                x_ptr,
-                                entry_slot_idx,
-                            );
-                        }
-                        return jl << 8;
-                    };
-                    let Some(c_off) = cpu_off
-                        .checked_add(eff_cur_off)
-                        .filter(|o| o.checked_add(8).is_some_and(|e| e <= data_len))
-                    else {
-                        if kwir_stats_enabled() {
-                            stats_record_handback_host(
-                                HostHandbackReason::CurEntryOob,
-                                x_ptr,
-                                entry_slot_idx,
-                            );
-                        }
-                        return jl << 8;
-                    };
-                    let ce = unsafe {
-                        u32::from_le(ptr::read_unaligned(data_ptr.add(ce_off) as *const u32))
-                    };
-                    let cp = unsafe { data_ptr.add(c_off) as *mut i64 };
-                    let cep = unsafe { data_ptr.add(ce_off) as *mut u32 };
-                    (ce, cp, cep)
-                } else {
-                    (0u32, ptr::null_mut(), ptr::null_mut())
-                };
-
-                // Validate `xfer` + `cur_slot` + `slot_ref` + `grow_threshold` bounds once
-                // before entering the Native-to-Native cross-region chaining loop.
-                let slots_slice = engine.slots.get().map(|b| &**b);
-                let hot_thresh = tier1_hot_threshold();
-                let mut promote_candidate: Option<(u32, usize)> = None;
-                if entry_slot_live
-                    && hot_thresh > 0
-                    && let Some(slots) = slots_slice
-                    && let Some(cell) = slots.get(entry_slot_idx as usize)
-                    && cell.bump_hot_hits(hot_thresh, true)
-                {
-                    promote_candidate = Some((entry_slot_idx, entry_fn as usize));
-                }
-                let chain_setup = if let (Some(chain), Some(slots)) = (chain_opt, slots_slice)
-                    && !init_cur_ptr.is_null()
-                    && !slots.is_empty()
-                {
-                    let xfer_ok = cpu_off
-                        .checked_add(chain.xfer_off)
-                        .filter(|o| o.checked_add(XFER_BYTES).is_some_and(|e| e <= data_len));
-                    let cslot_ok = cpu_off
-                        .checked_add(chain.cur_slot_off)
-                        .filter(|o| o.checked_add(4).is_some_and(|e| e <= data_len));
-                    let sref_ok = cpu_off
-                        .checked_add(chain.slot_ref_off)
-                        .filter(|o| o.checked_add(chain.npool_max).is_some_and(|e| e <= data_len));
-                    let gth_ok = cpu_off
-                        .checked_add(chain.grow_thresh_off)
-                        .filter(|o| o.checked_add(4).is_some_and(|e| e <= data_len));
-                    match (xfer_ok, cslot_ok, sref_ok, gth_ok) {
-                        (Some(xo), Some(cso), Some(sro), Some(gto)) => unsafe {
-                            Some((
-                                chain,
-                                slots,
-                                data_ptr.add(cpu_off),
-                                data_ptr.add(xo) as *const u8,
-                                data_ptr.add(cso) as *mut u32,
-                                data_ptr.add(sro),
-                                data_ptr.add(gto) as *const u32,
-                            ))
-                        },
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-
-                let Some((
+                let (
+                    mut ctx,
                     chain,
                     slots,
-                    cpu_ptr,
                     xfer_ptr,
                     cur_slot_ptr,
                     slot_ref_ptr,
                     grow_thresh_ptr,
-                )) = chain_setup
-                else {
-                    // P0-2: If chaining was registered (`chain_opt.is_some()`), live blocks may
-                    // hold patched `TailLink`s that dereference `cur_slot_ptr` / `slot_ref_ptr`.
-                    // Hand back cleanly at op 0 instead of entering native code with null pointers!
-                    if chain_opt.is_some() {
-                        if kwir_stats_enabled() {
-                            stats_record_handback_host(
-                                HostHandbackReason::ChainSetupFail,
+                    init_cur_entry,
+                    init_cur_ptr,
+                    cur_entry_ptr,
+                    irqp_ptr,
+                    tlb_r_ptr,
+                    tlb_w_ptr,
+                    mut hw_perm_ptr,
+                    mut hw_va_limit,
+                    eff_hw_perm_off,
+                    eff_hw_perm_end,
+                    is_mem32,
+                    non_ro_sizeof_block,
+                ) = if let Some(mut hit) = tls_hit {
+                    let (hw_perm_ptr, hw_va_limit) = if probe_hw_mmu {
+                        unsafe {
+                            read_hw_perm_live(
+                                data_ptr,
+                                data_len,
+                                cpu_base_ptr,
+                                cpu_rem_len,
+                                gva_len,
+                                hit.eff_hw_perm_off,
+                                hit.eff_hw_perm_end,
+                            )
+                        }
+                    } else {
+                        (ptr::null(), 0)
+                    };
+                    hit.ctx.hw_perm_ptr = hw_perm_ptr;
+                    hit.ctx.hw_va_limit = hw_va_limit;
+
+                    let tlb_r_ptr = hit.ctx.tlb_r_ptr;
+                    let tlb_w_ptr = hit.ctx.tlb_w_ptr;
+                    if (need_hw_mmu && hw_perm_ptr.is_null())
+                        || (need_sw_dtlb && (tlb_r_ptr.is_null() || tlb_w_ptr.is_null()))
+                    {
+                        if stats_on {
+                            stats_record_handback_host_mem_miss(
                                 x_ptr,
                                 entry_slot_idx,
+                                gva_ptr,
+                                gva_len,
+                                hw_perm_ptr,
+                                hw_va_limit,
+                                tlb_r_ptr,
+                                mem0_ptr,
+                                mem0_safe_limit,
+                                hit.is_mem32,
+                            );
+                            KWIR_COUNTERS.host_loop_ns.fetch_add(
+                                stats_now_ns().saturating_sub(t_enter_start),
+                                Ordering::Relaxed,
                             );
                         }
                         return jl << 8;
                     }
-                    let mut ctx = NativeCtx::new_fast(
-                        x_ptr,
-                        gva_ptr,
-                        hw_perm_ptr,
-                        hw_va_limit,
-                        irqp_ptr,
+
+                    if is_region && !blk_ro_sealed {
+                        let ok = hit.non_ro_sizeof_block > 0
+                            && (blk_max_block_off as usize)
+                                .checked_add(hit.non_ro_sizeof_block)
+                                .is_some_and(|e| e <= cpu_rem_len);
+                        if !ok {
+                            if stats_on {
+                                stats_record_handback_host(
+                                    HostHandbackReason::NonRoSetupFail,
+                                    x_ptr,
+                                    entry_slot_idx,
+                                );
+                                KWIR_COUNTERS.host_loop_ns.fetch_add(
+                                    stats_now_ns().saturating_sub(t_enter_start),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            return jl << 8;
+                        }
+                    }
+
+                    let irqp_ptr = if irqp != 0 {
+                        let ip_off = irqp as u64 as usize;
+                        if ip_off.checked_add(4).is_some_and(|e| e <= data_len) {
+                            unsafe { data_ptr.add(ip_off) as *const u8 }
+                        } else {
+                            (&raw const ZERO_IRQ_HOST) as *const u8
+                        }
+                    } else {
+                        (&raw const ZERO_IRQ_HOST) as *const u8
+                    };
+
+                    let init_cur_ptr = hit.ctx.cur_ptr;
+                    let cur_entry_ptr = hit.ctx.cur_entry_ptr;
+                    let cur_slot_ptr = hit.ctx.cur_slot_ptr;
+                    let slot_ref_ptr = hit.ctx.slot_ref_ptr;
+                    let init_cur_entry =
+                        unsafe { u32::from_le(ptr::read_unaligned(cur_entry_ptr as *const u32)) };
+                    hit.ctx.x_ptr = x_ptr;
+                    hit.ctx.irqp_ptr = irqp_ptr;
+                    hit.ctx.cur_entry = init_cur_entry;
+                    hit.ctx.cur_fn = entry_fn as usize;
+                    (
+                        hit.ctx,
+                        hit.chain,
+                        slots_slice.expect("TLS cache only populated when slots_slice is Some"),
+                        hit.xfer_ptr,
+                        cur_slot_ptr,
+                        slot_ref_ptr,
+                        hit.grow_thresh_ptr,
                         init_cur_entry,
-                        0,
                         init_cur_ptr,
                         cur_entry_ptr,
+                        irqp_ptr,
+                        tlb_r_ptr,
+                        tlb_w_ptr,
+                        hw_perm_ptr,
+                        hw_va_limit,
+                        hit.eff_hw_perm_off,
+                        hit.eff_hw_perm_end,
+                        hit.is_mem32,
+                        hit.non_ro_sizeof_block,
+                    )
+                } else {
+                    // Cold / TLS-miss path: load snapshot, validate bounds, and populate TLS cache.
+                    let snap_opt = engine.chain.load_snapshot();
+                    let chain_opt = snap_opt.and_then(|s| s.chain);
+                    let dtlb_opt = snap_opt.and_then(|s| s.dtlb);
+                    let non_ro_opt = snap_opt.and_then(|s| s.non_ro);
+                    let chain_ready = chain_opt.is_some();
+
+                    let (xfer_epoch_off, xfer_epoch_valid) = if cpu_in_bounds
+                        && let Some(snap) = snap_opt
+                        && let Some(ep_end) = snap.xfer_epoch_end
+                        && ep_end <= cpu_rem_len
+                    {
+                        (snap.xfer_epoch_off, true)
+                    } else {
+                        (0, false)
+                    };
+
+                    if xfer_epoch_valid {
+                        let cur_epoch = unsafe {
+                            u64::from_le(ptr::read_unaligned(
+                                cpu_base_ptr.add(xfer_epoch_off) as *const u64,
+                            ))
+                        };
+                        let state_epoch = state_word >> ENTER_STATE_XFER_EPOCH_SHIFT;
+                        if (cur_epoch != state_epoch
+                            || state_epoch == ENTER_STATE_XFER_EPOCH_SATURATED)
+                            && cur_epoch != engine.last_xfer_epoch.load(Ordering::Acquire)
+                        {
+                            engine.sync_xfer_epoch(cur_epoch);
+                            state_word = engine.enter_state_word().load(Ordering::Acquire);
+                            linked_hw_mmu = (state_word & ENTER_STATE_LINKED_HW_MMU) != 0;
+                            linked_sw_dtlb = (state_word & ENTER_STATE_LINKED_SW_DTLB) != 0;
+                            need_hw_mmu = (has_mem && is_hw_mmu) || linked_hw_mmu;
+                            need_sw_dtlb = (has_mem && !is_hw_mmu) || linked_sw_dtlb;
+                            probe_hw_mmu = need_hw_mmu || (direct_fd_active && guest_va.is_some());
+                            if !probe_hw_mmu {
+                                gva_ptr = ptr::null_mut();
+                                gva_len = 0;
+                            }
+                        }
+                    }
+
+                    let (tlb_r_ptr, tlb_w_ptr) = if cpu_in_bounds
+                        && let Some(snap) = snap_opt
+                        && let Some(dtlb) = snap.dtlb
+                        && snap.dtlb_max_end.is_some_and(|e| e <= cpu_rem_len)
+                    {
+                        unsafe {
+                            (
+                                cpu_base_ptr.add(dtlb.tlb_r_off) as *const u8,
+                                cpu_base_ptr.add(dtlb.tlb_w_off) as *const u8,
+                            )
+                        }
+                    } else {
+                        (ptr::null(), ptr::null())
+                    };
+
+                    let (eff_hw_perm_off, eff_hw_perm_end) = if hw_perm_off != 0 {
+                        (hw_perm_off, blk_hw_perm_end)
+                    } else if let Some(snap) = snap_opt
+                        && let Some(chain) = snap.chain
+                    {
+                        (chain.hw_perm_off, snap.chain_hw_perm_end)
+                    } else {
+                        (0, None)
+                    };
+
+                    let (hw_perm_ptr, hw_va_limit) = if cpu_in_bounds && probe_hw_mmu {
+                        unsafe {
+                            read_hw_perm_live(
+                                data_ptr,
+                                data_len,
+                                cpu_base_ptr,
+                                cpu_rem_len,
+                                gva_len,
+                                eff_hw_perm_off,
+                                eff_hw_perm_end,
+                            )
+                        }
+                    } else {
+                        (ptr::null(), 0)
+                    };
+
+                    let is_mem32 = dtlb_opt.is_none_or(|d| d.is_mem32);
+                    // P0-3: Guard against null MMU pointers not only for the entry block itself
+                    // (`has_mem`), but also when ANY live `TailLink`/`native_xfer` edge targets a
+                    // `has_mem` HW-MMU or SW-DTLB block reachable via native tail-chaining.
+                    if (need_hw_mmu && hw_perm_ptr.is_null())
+                        || (need_sw_dtlb && (tlb_r_ptr.is_null() || tlb_w_ptr.is_null()))
+                    {
+                        if stats_on {
+                            stats_record_handback_host_mem_miss(
+                                x_ptr,
+                                entry_slot_idx,
+                                gva_ptr,
+                                gva_len,
+                                hw_perm_ptr,
+                                hw_va_limit,
+                                tlb_r_ptr,
+                                mem0_ptr,
+                                mem0_safe_limit,
+                                is_mem32,
+                            );
+                            KWIR_COUNTERS.host_loop_ns.fetch_add(
+                                stats_now_ns().saturating_sub(t_enter_start),
+                                Ordering::Relaxed,
+                            );
+                        }
+                        return jl << 8;
+                    }
+
+                    let non_ro_setup = if cpu_in_bounds
+                        && let Some(snap) = snap_opt
+                        && let Some(nr) = snap.non_ro
+                        && snap.non_ro_xtlb_end.is_some_and(|e| e <= cpu_rem_len)
+                    {
+                        Some((
+                            cpu_base_ptr as *const u8,
+                            unsafe { cpu_base_ptr.add(nr.tlb_x_off) as *const u8 },
+                            snap.non_ro_xtlb_set_mask,
+                            snap.non_ro_block_op_tgen_off,
+                            snap.non_ro_xtlb_stride_gen,
+                            nr.sizeof_block,
+                        ))
+                    } else {
+                        None
+                    };
+
+                    if is_region && !blk_ro_sealed {
+                        let ok = non_ro_setup.is_some_and(|(_, _, _, _, _, sb)| {
+                            (blk_max_block_off as usize)
+                                .checked_add(sb)
+                                .is_some_and(|e| e <= cpu_rem_len)
+                        });
+                        if !ok {
+                            if stats_on {
+                                stats_record_handback_host(
+                                    HostHandbackReason::NonRoSetupFail,
+                                    x_ptr,
+                                    entry_slot_idx,
+                                );
+                                KWIR_COUNTERS.host_loop_ns.fetch_add(
+                                    stats_now_ns().saturating_sub(t_enter_start),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            return jl << 8;
+                        }
+                    }
+
+                    let irqp_ptr = if (is_self_loop || is_region || chain_ready) && irqp != 0 {
+                        let ip_off = irqp as u64 as usize;
+                        if ip_off.checked_add(4).is_some_and(|e| e <= data_len) {
+                            unsafe { data_ptr.add(ip_off) as *const u8 }
+                        } else {
+                            (&raw const ZERO_IRQ_HOST) as *const u8
+                        }
+                    } else {
+                        (&raw const ZERO_IRQ_HOST) as *const u8
+                    };
+
+                    let (eff_ce_off, eff_ce_end, eff_cur_off, eff_cur_end) = if is_region {
+                        (cur_entry_off, blk_ce_end, cur_off, blk_cur_end)
+                    } else if let Some(snap) = snap_opt
+                        && let Some(chain) = snap.chain
+                    {
+                        (
+                            chain.cur_entry_off,
+                            snap.chain_ce_end,
+                            chain.cur_off,
+                            snap.chain_cur_end,
+                        )
+                    } else {
+                        (0, None, 0, None)
+                    };
+
+                    let (init_cur_entry, init_cur_ptr, cur_entry_ptr) = if is_region || chain_ready
+                    {
+                        if !cpu_in_bounds
+                            || !eff_ce_end.is_some_and(|e| e <= cpu_rem_len)
+                            || !eff_cur_end.is_some_and(|e| e <= cpu_rem_len)
+                        {
+                            if stats_on {
+                                stats_record_handback_host(
+                                    HostHandbackReason::CurEntryOob,
+                                    x_ptr,
+                                    entry_slot_idx,
+                                );
+                                KWIR_COUNTERS.host_loop_ns.fetch_add(
+                                    stats_now_ns().saturating_sub(t_enter_start),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            return jl << 8;
+                        }
+                        let cep = unsafe { cpu_base_ptr.add(eff_ce_off) as *mut u32 };
+                        let cp = unsafe { cpu_base_ptr.add(eff_cur_off) as *mut i64 };
+                        let ce = unsafe { u32::from_le(ptr::read_unaligned(cep as *const u32)) };
+                        (ce, cp, cep)
+                    } else {
+                        (0u32, ptr::null_mut(), ptr::null_mut())
+                    };
+
+                    // If op 15 (`chain.reg4`) is registered on this store, live `TailLink`s /
+                    // `native_xfer` entries may target `!ro_sealed` `v2` regions that dereference
+                    // `ctx.cpu_ptr` / `ctx.tlb_x_ptr`. Guard safely before entering native code!
+                    if non_ro_opt.is_some() && non_ro_setup.is_none() {
+                        if stats_on {
+                            stats_record_handback_host(
+                                HostHandbackReason::NonRoSetupFail,
+                                x_ptr,
+                                entry_slot_idx,
+                            );
+                            KWIR_COUNTERS.host_loop_ns.fetch_add(
+                                stats_now_ns().saturating_sub(t_enter_start),
+                                Ordering::Relaxed,
+                            );
+                        }
+                        return jl << 8;
+                    }
+
+                    // Validate `xfer` + `cur_slot` + `slot_ref` + `grow_threshold` bounds once
+                    // via the precomputed `chain_core_max_end` before entering the chaining loop.
+                    let chain_setup = if cpu_in_bounds
+                        && let Some(snap) = snap_opt
+                        && let (Some(chain), Some(slots)) = (snap.chain, slots_slice)
+                        && !init_cur_ptr.is_null()
+                        && !slots.is_empty()
+                        && snap.chain_core_max_end.is_some_and(|e| e <= cpu_rem_len)
+                    {
+                        unsafe {
+                            Some((
+                                chain,
+                                slots,
+                                cpu_base_ptr.add(chain.xfer_off) as *const u8,
+                                cpu_base_ptr.add(chain.cur_slot_off) as *mut u32,
+                                cpu_base_ptr.add(chain.slot_ref_off),
+                                cpu_base_ptr.add(chain.grow_thresh_off) as *const u32,
+                            ))
+                        }
+                    } else {
+                        None
+                    };
+
+                    let Some((
+                        chain,
+                        slots,
+                        xfer_ptr,
+                        cur_slot_ptr,
+                        slot_ref_ptr,
+                        grow_thresh_ptr,
+                    )) = chain_setup
+                    else {
+                        // P0-2: If chaining was registered (`chain_opt.is_some()`), live blocks may
+                        // hold patched `TailLink`s that dereference `cur_slot_ptr` / `slot_ref_ptr`.
+                        // Hand back cleanly at op 0 instead of entering native code with null pointers!
+                        if chain_opt.is_some() {
+                            if stats_on {
+                                stats_record_handback_host(
+                                    HostHandbackReason::ChainSetupFail,
+                                    x_ptr,
+                                    entry_slot_idx,
+                                );
+                                KWIR_COUNTERS.host_loop_ns.fetch_add(
+                                    stats_now_ns().saturating_sub(t_enter_start),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            return jl << 8;
+                        }
+                        let promote_candidate = if hot_thresh > 0
+                            && let Some(cell) = entry_cell
+                            && cell.bump_hot_hits(hot_thresh, true)
+                        {
+                            Some((entry_slot_idx, entry_fn as usize))
+                        } else {
+                            None
+                        };
+                        let mut ctx = NativeCtx::new_fast(
+                            x_ptr,
+                            gva_ptr,
+                            hw_perm_ptr,
+                            hw_va_limit,
+                            irqp_ptr,
+                            init_cur_entry,
+                            0,
+                            init_cur_ptr,
+                            cur_entry_ptr,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            cpu as u64,
+                            mem0_ptr,
+                            mem0_safe_limit,
+                            tlb_r_ptr,
+                            tlb_w_ptr,
+                            entry_fn as usize,
+                        );
+                        // No chaining registered (`chain_opt.is_none()`): keep `native_xfer_ptr` null.
+                        ctx.native_xfer_ptr = ptr::null();
+                        if let Some((cp, txp, xmask, op_tgen, stride_gen, _)) = non_ro_setup {
+                            ctx.cpu_ptr = cp;
+                            ctx.tlb_x_ptr = txp;
+                            ctx.xtlb_set_mask = xmask;
+                            ctx.block_op_tgen_off = op_tgen;
+                            ctx.xtlb_stride_gen = stride_gen;
+                        }
+                        host_syscall_ctx.is_mem32 = is_mem32;
+                        if direct_fd_active {
+                            ctx.syscall_fast_fn = nanocell_kwir_fast_syscall as *const () as usize;
+                            ctx.syscall_host_data =
+                                (&raw mut host_syscall_ctx) as *mut std::ffi::c_void;
+                        }
+                        let hop0_pc = if stats_on {
+                            unsafe {
+                                u64::from_le(ptr::read_unaligned(x_ptr.add(256) as *const u64))
+                            }
+                        } else {
+                            0
+                        };
+                        let t0 = if stats_on { stats_now_ns() } else { 0 };
+                        let use_trap_frame = super::hw_guard_page_enabled()
+                            && guest_va.is_some()
+                            && kwemu_clif::has_registered_trap_sites();
+                        let (ret, did_trap) = if use_trap_frame {
+                            unsafe {
+                                kwemu_clif::call_with_trap_frame(
+                                    tail_entry,
+                                    entry_fn,
+                                    &mut ctx as *mut NativeCtx,
+                                    jl,
+                                    init_cur_entry,
+                                )
+                            }
+                        } else {
+                            (
+                                unsafe {
+                                    tail_entry(
+                                        entry_fn,
+                                        &mut ctx as *mut NativeCtx,
+                                        jl,
+                                        init_cur_entry,
+                                    )
+                                },
+                                false,
+                            )
+                        };
+                        if did_trap
+                            && let Some(cell) = entry_cell
+                            && cell.bump_trap_faults()
+                        {
+                            engine.fallback_slot_from_guard_page(entry_slot_idx, ctx.cur_fn);
+                        }
+                        let hop_dt = if stats_on {
+                            stats_now_ns().saturating_sub(t0)
+                        } else {
+                            0
+                        };
+                        if stats_on && kwir_stats_enabled() {
+                            let raw_code = (ret & 0xff) as u32;
+                            let mut adj_jl_left = ((ret as u64) >> 8) as i64;
+                            let norm_code = if !is_region && raw_code >= 128 {
+                                let k = (raw_code - 128) as u16;
+                                if !blk_no_budget && blk_n_insn > k + 1 {
+                                    adj_jl_left += i64::from(blk_n_insn - (k + 1));
+                                }
+                                65
+                            } else {
+                                raw_code
+                            };
+                            let (needs_meta_n_insn, insns_or_delta) = if norm_code < 64 {
+                                (
+                                    false,
+                                    jl.saturating_sub(adj_jl_left).max(0) + i64::from(norm_code),
+                                )
+                            } else if is_region && blk_n_insn == 0 {
+                                (true, jl.saturating_sub(adj_jl_left))
+                            } else {
+                                (
+                                    false,
+                                    (i64::from(blk_n_insn) + jl.saturating_sub(adj_jl_left)).max(0),
+                                )
+                            };
+                            stats_record_non_chain_exit(
+                                raw_code,
+                                ((ret as u64) >> 8) as i64,
+                                x_ptr,
+                                irqp_ptr,
+                                init_cur_ptr,
+                                ctx.cur_entry,
+                                ctx.cur_fn,
+                                slots_slice,
+                                entry_slot_idx,
+                                entry_fn as usize,
+                                is_region,
+                                blk_ro_sealed,
+                                blk_n_insn,
+                                has_mem,
+                                gva_ptr,
+                                gva_len,
+                                hw_perm_ptr,
+                                hw_va_limit,
+                                tlb_r_ptr,
+                                mem0_ptr,
+                                mem0_safe_limit,
+                                host_syscall_ctx.is_mem32,
+                            );
+                            stats_flush_enter_time(
+                                Some(Hop0TimeSample {
+                                    pc: hop0_pc,
+                                    slot: entry_slot_idx,
+                                    fn_addr: entry_fn as usize,
+                                    entry_m: init_cur_entry,
+                                    is_region,
+                                    ro_sealed: blk_ro_sealed,
+                                    n_insn: blk_n_insn,
+                                    needs_meta_n_insn,
+                                    total_ns: hop_dt,
+                                    insns_or_delta,
+                                }),
+                                None,
+                            );
+                            KWIR_COUNTERS
+                                .native_jit_ns
+                                .fetch_add(hop_dt, Ordering::Relaxed);
+                            let enter_total_ns = stats_now_ns().saturating_sub(t_enter_start);
+                            KWIR_COUNTERS
+                                .host_loop_ns
+                                .fetch_add(enter_total_ns.saturating_sub(hop_dt), Ordering::Relaxed);
+                        }
+                        if let Some((pslot, pfn)) = promote_candidate {
+                            engine.try_enqueue_tier1_for_slot(pslot, pfn);
+                        }
+                        return ret;
+                    };
+
+                    let mut ctx_template = NativeCtx::new_fast(
                         ptr::null_mut(),
-                        ptr::null_mut(),
+                        gva_ptr,
+                        ptr::null(),
+                        0,
+                        ptr::null(),
+                        0,
+                        chain.npool_max as u32,
+                        init_cur_ptr,
+                        cur_entry_ptr,
+                        cur_slot_ptr,
+                        slot_ref_ptr,
                         cpu as u64,
                         mem0_ptr,
                         mem0_safe_limit,
                         tlb_r_ptr,
                         tlb_w_ptr,
-                        entry_fn as usize,
+                        0,
                     );
-                    // No chaining registered (`chain_opt.is_none()`): keep `native_xfer_ptr` null.
-                    ctx.native_xfer_ptr = ptr::null();
-                    if let Some((cp, txp, xmask, op_tgen, stride_gen, _)) = non_ro_setup {
-                        ctx.cpu_ptr = cp;
-                        ctx.tlb_x_ptr = txp;
-                        ctx.xtlb_set_mask = xmask;
-                        ctx.block_op_tgen_off = op_tgen;
-                        ctx.xtlb_stride_gen = stride_gen;
-                    }
-                    if direct_fd_active {
-                        ctx.syscall_fast_fn = nanocell_kwir_fast_syscall as *const () as usize;
-                        ctx.syscall_host_data =
-                            (&raw mut host_syscall_ctx) as *mut std::ffi::c_void;
-                    }
-                    let ret = unsafe {
-                        tail_entry(entry_fn, &mut ctx as *mut NativeCtx, jl, init_cur_entry)
+                    let eff_cold_probe_fn = if cached_cold_probe_fn != 0 {
+                        cached_cold_probe_fn
+                    } else {
+                        engine.cold_sw_probe_fn.load(Ordering::Acquire)
                     };
-                    if kwir_stats_enabled() {
-                        stats_record_non_chain_exit(
-                            (ret & 0xff) as u32,
-                            ret >> 8,
-                            x_ptr,
-                            irqp_ptr,
-                            init_cur_ptr,
-                            ctx.cur_entry,
-                            ctx.cur_fn,
-                            slots_slice,
-                            entry_slot_idx,
-                            entry_fn as usize,
-                            is_region,
-                            blk_ro_sealed,
-                            blk_n_insn,
-                            has_mem,
-                            gva_ptr,
-                            gva_len,
-                            hw_perm_ptr,
-                            hw_va_limit,
-                            tlb_r_ptr,
-                            mem0_ptr,
-                            mem0_safe_limit,
-                            host_syscall_ctx.is_mem32,
-                        );
+                    let eff_cold_straddle_fn = if cached_cold_straddle_fn != 0 {
+                        cached_cold_straddle_fn
+                    } else {
+                        engine.cold_sw_straddle_fn.load(Ordering::Acquire)
+                    };
+                    ctx_template.set_cold_helpers(eff_cold_probe_fn, eff_cold_straddle_fn);
+                    ctx_template.native_xfer_ptr = if cached_nx_addr != 0 {
+                        cached_nx_addr as *const TailLink
+                    } else {
+                        engine.native_xfer_ptr()
+                    };
+                    let non_ro_sizeof_block =
+                        if let Some((cp, txp, xmask, op_tgen, stride_gen, sb)) = non_ro_setup {
+                            ctx_template.cpu_ptr = cp;
+                            ctx_template.tlb_x_ptr = txp;
+                            ctx_template.xtlb_set_mask = xmask;
+                            ctx_template.block_op_tgen_off = op_tgen;
+                            ctx_template.xtlb_stride_gen = stride_gen;
+                            sb
+                        } else {
+                            0
+                        };
+                    if direct_fd_active {
+                        ctx_template.syscall_fast_fn =
+                            nanocell_kwir_fast_syscall as *const () as usize;
                     }
-                    if let Some((pslot, pfn)) = promote_candidate {
-                        engine.try_enqueue_tier1_for_slot(pslot, pfn);
-                    }
-                    if engine.has_ready_tier1.load(Ordering::Acquire) {
-                        engine.drain_ready_tier1();
-                    }
-                    return ret;
+
+                    let mut ctx = clone_native_ctx_template(&ctx_template);
+                    ctx.x_ptr = x_ptr;
+                    ctx.hw_perm_ptr = hw_perm_ptr;
+                    ctx.hw_va_limit = hw_va_limit;
+                    ctx.irqp_ptr = irqp_ptr;
+                    ctx.cur_entry = init_cur_entry;
+                    ctx.cur_fn = entry_fn as usize;
+
+                    // Store template into thread-local cache for steady-state `enter()` hits.
+                    ENTER_CTX_CACHE.with(|cell| {
+                        let mut c = cell.borrow_mut();
+                        c.engine_id = engine_id;
+                        c.cpu_guest_addr = cpu as u64;
+                        c.data_ptr = data_ptr as usize;
+                        c.data_len = data_len;
+                        c.state_word = state_word;
+                        c.hw_perm_off = hw_perm_off as u32;
+                        c.probe_hw_mmu = probe_hw_mmu;
+                        c.gva_ptr = gva_ptr as usize;
+                        c.gva_len = gva_len;
+                        c.eff_ce_off = eff_ce_off;
+                        c.eff_cur_off = eff_cur_off;
+                        c.eff_hw_perm_off = eff_hw_perm_off;
+                        c.eff_hw_perm_end = eff_hw_perm_end;
+                        c.xfer_epoch_off = xfer_epoch_off;
+                        c.xfer_epoch_valid = xfer_epoch_valid;
+                        c.chain = chain;
+                        c.is_mem32 = is_mem32;
+                        c.non_ro_sizeof_block = non_ro_sizeof_block;
+                        c.xfer_ptr = xfer_ptr;
+                        c.grow_thresh_ptr = grow_thresh_ptr;
+                        c.ctx_template = ctx_template;
+                    });
+
+                    (
+                        ctx,
+                        chain,
+                        slots,
+                        xfer_ptr,
+                        cur_slot_ptr,
+                        slot_ref_ptr,
+                        grow_thresh_ptr,
+                        init_cur_entry,
+                        init_cur_ptr,
+                        cur_entry_ptr,
+                        irqp_ptr,
+                        tlb_r_ptr,
+                        tlb_w_ptr,
+                        hw_perm_ptr,
+                        hw_va_limit,
+                        eff_hw_perm_off,
+                        eff_hw_perm_end,
+                        is_mem32,
+                        non_ro_sizeof_block,
+                    )
                 };
 
-                let mut ctx = NativeCtx::new_fast(
-                    x_ptr,
-                    gva_ptr,
-                    hw_perm_ptr,
-                    hw_va_limit,
-                    irqp_ptr,
-                    init_cur_entry,
-                    chain.npool_max as u32,
-                    init_cur_ptr,
-                    cur_entry_ptr,
-                    cur_slot_ptr,
-                    slot_ref_ptr,
-                    cpu as u64,
-                    mem0_ptr,
-                    mem0_safe_limit,
-                    tlb_r_ptr,
-                    tlb_w_ptr,
-                    entry_fn as usize,
-                );
-                ctx.native_xfer_ptr = engine.native_xfer_ptr();
-                if let Some((cp, txp, xmask, op_tgen, stride_gen, _)) = non_ro_setup {
-                    ctx.cpu_ptr = cp;
-                    ctx.tlb_x_ptr = txp;
-                    ctx.xtlb_set_mask = xmask;
-                    ctx.block_op_tgen_off = op_tgen;
-                    ctx.xtlb_stride_gen = stride_gen;
+                let cpu_ptr = cpu_base_ptr;
+                let mut hw_mmu_probed = probe_hw_mmu;
+                let mut promote_candidate: Option<(u32, usize)> = None;
+                if hot_thresh > 0
+                    && let Some(cell) = entry_cell
+                    && cell.bump_hot_hits(hot_thresh, true)
+                {
+                    promote_candidate = Some((entry_slot_idx, entry_fn as usize));
                 }
+                host_syscall_ctx.is_mem32 = is_mem32;
                 if direct_fd_active {
                     ctx.syscall_fast_fn = nanocell_kwir_fast_syscall as *const () as usize;
                     ctx.syscall_host_data = (&raw mut host_syscall_ctx) as *mut std::ffi::c_void;
+                } else {
+                    ctx.syscall_fast_fn = 0;
+                    ctx.syscall_host_data = ptr::null_mut();
                 }
 
                 let mut cur_fn = entry_fn;
@@ -3583,32 +4967,102 @@ impl KwirEngine {
                 let mut cur_ro_sealed = blk_ro_sealed;
                 let mut cur_has_mem = has_mem;
 
+                // Per-`enter()` local timing accumulators (zero heap alloc / zero mutex lock
+                // in the hot loop; completely skipped when `!stats_on`).
+                let mut enter_native_ns: u64 = 0;
+                let mut hop0_sample: Option<Hop0TimeSample> = None;
+                let mut extra_time_samples: Option<FxHashMap<TimeSiteKey, (u64, u64, u64)>> = None;
+                let mut is_first_hop = true;
+                let mut cur_hop_pc: u64 = if stats_on {
+                    unsafe { u64::from_le(ptr::read_unaligned(x_ptr.add(256) as *const u64)) }
+                } else {
+                    0
+                };
+                let mut cur_hop_n_insn: u16 = blk_n_insn;
+
                 // Stack-resident buffers of newly patched
                 // `(caller_slot, target_tidx, link_ptr, expected_fn)` tuples and newly
                 // discovered `(pc, tidx, func, entry_m, eff_ninsn, slot_word)` targets
                 // flushed into `KwirCompilerState` after the hot loop exits.
-                let mut new_links: [(u32, u32, usize, usize); 16] = [(0, 0, 0, 0); 16];
+                // Left uninitialized (`MaybeUninit`) so hop-0 exits (~98% of `enter()` calls)
+                // avoid ~1.2 KiB of dead stack zeroing before `tail_entry`.
+                type NewLinkEntry = (u32, u32, usize, usize);
+                type NewKnownEntry = (u64, u32, usize, u32, u32, u32);
+                let mut new_links: [MaybeUninit<NewLinkEntry>; 16] =
+                    [const { MaybeUninit::uninit() }; 16];
                 let mut n_new_links: usize = 0;
-                let mut new_known: [(u64, u32, usize, u32, u32, u32); 16] = [(0, 0, 0, 0, 0, 0); 16];
+                let mut new_known: [MaybeUninit<NewKnownEntry>; 16] =
+                    [const { MaybeUninit::uninit() }; 16];
                 let mut n_new_known: usize = 0;
 
                 // 4-entry stack-resident L1 hot-target cache (valid for this single `enter()`
                 // call since no compile/free/mprotect can happen on this vCPU until return).
-                let mut l1_cache: [(u64, u64, u32, NativeSlotMeta); 4] =
-                    [(u64::MAX ^ 1, 0, 0, NativeSlotMeta::default()); 4];
+                // Lazily populated (`l1_len` in `0..=4`) to eliminate eager stack initialization.
+                let mut l1_cache: [MaybeUninit<(u64, u64, u32, NativeSlotMeta)>; 4] =
+                    [const { MaybeUninit::uninit() }; 4];
+                let mut l1_len: usize = 0;
                 let mut cache_idx: usize = 0;
 
+                let use_trap_frame = super::hw_guard_page_enabled()
+                    && guest_va.is_some()
+                    && kwemu_clif::has_registered_trap_sites();
                 let final_ret = loop {
                     ctx.pending_link = ptr::null_mut();
                     ctx.cur_fn = cur_fn as usize;
-                    let ret = unsafe {
-                        tail_entry(cur_fn, &mut ctx as *mut NativeCtx, cur_jl, ctx.cur_entry)
+                    let hop_t0 = if stats_on { stats_now_ns() } else { 0 };
+                    let (ret, did_trap) = if use_trap_frame {
+                        unsafe {
+                            kwemu_clif::call_with_trap_frame(
+                                tail_entry,
+                                cur_fn,
+                                &mut ctx as *mut NativeCtx,
+                                cur_jl,
+                                ctx.cur_entry,
+                            )
+                        }
+                    } else {
+                        (
+                            unsafe {
+                                tail_entry(
+                                    cur_fn,
+                                    &mut ctx as *mut NativeCtx,
+                                    cur_jl,
+                                    ctx.cur_entry,
+                                )
+                            },
+                            false,
+                        )
+                    };
+                    if did_trap {
+                        let fault_fn = ctx.cur_fn;
+                        if fault_fn == cur_fn as usize {
+                            if let Some(cell) = slots.get(cur_slot as usize)
+                                && cell.bump_trap_faults()
+                            {
+                                engine.fallback_slot_from_guard_page(cur_slot, fault_fn);
+                            }
+                        } else if fault_fn != 0 {
+                            for (idx, cell) in slots.iter().enumerate() {
+                                if cell.func.load(Ordering::Relaxed) == fault_fn {
+                                    if cell.bump_trap_faults() {
+                                        engine.fallback_slot_from_guard_page(idx as u32, fault_fn);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let hop_dt = if stats_on {
+                        stats_now_ns().saturating_sub(hop_t0)
+                    } else {
+                        0
                     };
                     let pending_link = ctx.pending_link;
                     let mut code = (ret & 0xff) as u32;
-                    let mut jl_left = ret >> 8;
+                    let mut jl_left = ((ret as u64) >> 8) as i64;
 
-                    if kwir_stats_enabled() {
+                    if stats_on {
+                        enter_native_ns = enter_native_ns.saturating_add(hop_dt);
                         KWIR_COUNTERS.native_hops.fetch_add(1, Ordering::Relaxed);
                         if !cur_is_region && code >= 128 {
                             KWIR_COUNTERS
@@ -3629,8 +5083,59 @@ impl KwirEngine {
                         code = 65; // CODE_DONE_SIDE
                     }
 
+                    if stats_on {
+                        if is_first_hop {
+                            is_first_hop = false;
+                            let (needs_meta_n_insn, insns_or_delta) = if code < 64 {
+                                (
+                                    false,
+                                    cur_jl.saturating_sub(jl_left).max(0) + i64::from(code),
+                                )
+                            } else if cur_is_region && cur_hop_n_insn == 0 {
+                                (true, cur_jl.saturating_sub(jl_left))
+                            } else {
+                                (
+                                    false,
+                                    (i64::from(cur_hop_n_insn) + cur_jl.saturating_sub(jl_left))
+                                        .max(0),
+                                )
+                            };
+                            hop0_sample = Some(Hop0TimeSample {
+                                pc: cur_hop_pc,
+                                slot: cur_slot,
+                                fn_addr: cur_fn as usize,
+                                entry_m: init_cur_entry,
+                                is_region: cur_is_region,
+                                ro_sealed: cur_ro_sealed,
+                                n_insn: cur_hop_n_insn,
+                                needs_meta_n_insn,
+                                total_ns: hop_dt,
+                                insns_or_delta,
+                            });
+                        } else {
+                            let hop_insns = if code < 64 {
+                                (cur_jl.saturating_sub(jl_left).max(0) + i64::from(code)) as u64
+                            } else {
+                                (i64::from(cur_hop_n_insn) + cur_jl.saturating_sub(jl_left))
+                                    .max(0) as u64
+                            };
+                            let key: TimeSiteKey = (
+                                cur_hop_pc,
+                                cur_slot,
+                                cur_is_region,
+                                cur_ro_sealed,
+                                cur_hop_n_insn,
+                            );
+                            let map = extra_time_samples.get_or_insert_with(FxHashMap::default);
+                            let entry = map.entry(key).or_insert((0, 0, 0));
+                            entry.0 += 1;
+                            entry.1 = entry.1.saturating_add(hop_dt);
+                            entry.2 = entry.2.saturating_add(hop_insns);
+                        }
+                    }
+
                     if code != 64 && code != 65 {
-                        if kwir_stats_enabled() {
+                        if stats_on {
                             if code == 66 {
                                 let exiting = resolve_exiting_slot_info(
                                     ctx.cur_fn,
@@ -3681,14 +5186,22 @@ impl KwirEngine {
                     let npc =
                         unsafe { u64::from_le(ptr::read_unaligned(x_ptr.add(256) as *const u64)) };
 
-                    let (info, tidx, next_meta, miss_slot_cell) = if l1_cache[0].0 == npc {
-                        (l1_cache[0].1, l1_cache[0].2, l1_cache[0].3, None)
-                    } else if l1_cache[1].0 == npc {
-                        (l1_cache[1].1, l1_cache[1].2, l1_cache[1].3, None)
-                    } else if l1_cache[2].0 == npc {
-                        (l1_cache[2].1, l1_cache[2].2, l1_cache[2].3, None)
-                    } else if l1_cache[3].0 == npc {
-                        (l1_cache[3].1, l1_cache[3].2, l1_cache[3].3, None)
+                    let mut l1_hit = None;
+                    for slot in &l1_cache[..l1_len] {
+                        // SAFETY: `l1_cache[..l1_len]` entries are initialized in order `0..l1_len`.
+                        let entry = unsafe { slot.assume_init_ref() };
+                        if entry.0 == npc {
+                            l1_hit = Some((entry.1, entry.2, entry.3));
+                            break;
+                        }
+                    }
+                    let (info, tidx, next_meta, miss_slot_cell) = if let Some((
+                        hit_info,
+                        hit_tidx,
+                        hit_meta,
+                    )) = l1_hit
+                    {
+                        (hit_info, hit_tidx, hit_meta, None)
                     } else {
                         // Miss: probe 2-way `cpu.priv.jit.xfer` cache directly in host RAM.
                         let xs = (((npc >> 2) ^ (npc >> 13)) as usize) & 2047;
@@ -3701,7 +5214,7 @@ impl KwirEngine {
                             {
                                 u64::from_le(ptr::read_unaligned(w.add(24) as *const u64))
                             } else {
-                                if kwir_stats_enabled() {
+                                if stats_on {
                                     KWIR_COUNTERS
                                         .xfer_miss_not_compiled
                                         .fetch_add(1, Ordering::Relaxed);
@@ -3715,7 +5228,7 @@ impl KwirEngine {
                         };
                         let tidx = (info >> 48) as usize;
                         let Some(slot_cell) = slots.get(tidx) else {
-                            if kwir_stats_enabled() {
+                            if stats_on {
                                 KWIR_COUNTERS
                                     .xfer_hit_not_kwir
                                     .fetch_add(1, Ordering::Relaxed);
@@ -3725,7 +5238,7 @@ impl KwirEngine {
                         };
                         let next_meta = slot_cell.load();
                         if next_meta.func == 0 {
-                            if kwir_stats_enabled() {
+                            if stats_on {
                                 KWIR_COUNTERS
                                     .xfer_hit_not_kwir
                                     .fetch_add(1, Ordering::Relaxed);
@@ -3733,10 +5246,46 @@ impl KwirEngine {
                             }
                             break (jl_left << 8) | i64::from(code);
                         }
-                        l1_cache[cache_idx & 3] = (npc, info, tidx as u32, next_meta);
+                        l1_cache[cache_idx & 3].write((npc, info, tidx as u32, next_meta));
                         cache_idx = cache_idx.wrapping_add(1);
+                        if l1_len < 4 {
+                            l1_len += 1;
+                        }
                         (info, tidx as u32, next_meta, Some(slot_cell))
                     };
+
+                    // Lazy HW-MMU setup on the rare host-chaining hop from a non-HW-MMU
+                    // entry block into a HW-MMU `has_mem` target (`< 1%` of enters).
+                    if next_meta.has_mem
+                        && next_meta.is_hw_mmu
+                        && hw_perm_ptr.is_null()
+                        && !hw_mmu_probed
+                    {
+                        hw_mmu_probed = true;
+                        if let Some(ref gm) = guest_va {
+                            let gd = gm.data();
+                            gva_ptr = gd.as_ptr().cast::<u8>().cast_mut();
+                            gva_len = gd.len() as u64;
+                        }
+                        let (p, lim) = unsafe {
+                            read_hw_perm_live(
+                                data_ptr,
+                                data_len,
+                                cpu_base_ptr,
+                                cpu_rem_len,
+                                gva_len,
+                                eff_hw_perm_off,
+                                eff_hw_perm_end,
+                            )
+                        };
+                        if !p.is_null() {
+                            hw_perm_ptr = p;
+                            hw_va_limit = lim;
+                            ctx.guest_va_ptr = gva_ptr;
+                            ctx.hw_perm_ptr = hw_perm_ptr;
+                            ctx.hw_va_limit = hw_va_limit;
+                        }
+                    }
 
                     let next_mem_ok = !next_meta.has_mem
                         || if next_meta.is_hw_mmu {
@@ -3746,11 +5295,10 @@ impl KwirEngine {
                         };
                     let next_non_ro_ok = !next_meta.is_region
                         || next_meta.ro_sealed
-                        || non_ro_setup.is_some_and(|(_, _, _, _, _, sb)| {
-                            (next_meta.max_block_off as usize)
-                                .checked_add(sb)
-                                .is_some_and(|e| e <= cpu_rem_len)
-                        });
+                        || (non_ro_sizeof_block > 0
+                            && (next_meta.max_block_off as usize)
+                                .checked_add(non_ro_sizeof_block)
+                                .is_some_and(|e| e <= cpu_rem_len));
                     if next_meta.func == 0 || !next_mem_ok || !next_non_ro_ok {
                         if kwir_stats_enabled() {
                             if next_meta.func == 0 {
@@ -3782,28 +5330,47 @@ impl KwirEngine {
                         target_ninsn as u32
                     };
 
+                    let next_tail_ok = if next_meta.is_region {
+                        // `!ro_sealed` `v2` regions run `emit_non_ro_is_stale` on EVERY
+                        // entry (including via `TailLink` / `native_xfer` / `SharedPicExit`),
+                        // refunding `mem.n_insn` and bailing with `CODE_DONE_STOP (66)` if
+                        // `Block.op` or `tlb_x.gen` is stale; `next_non_ro_ok` above already
+                        // verified `non_ro_sizeof_block > 0` and `max_block_off` bounds.
+                        next_meta.ro_sealed || non_ro_sizeof_block > 0
+                    } else {
+                        next_meta.ro_sealed && entry_m == 0 && !next_meta.has_side_exit
+                    };
+
+                    let mut bumped_this_hop = false;
                     if let Some(slot_cell) = miss_slot_cell {
-                        if hot_thresh > 0
-                            && slot_cell.bump_hot_hits(hot_thresh, promote_candidate.is_none())
-                        {
-                            promote_candidate = Some((tidx, next_meta.func));
+                        if hot_thresh > 0 {
+                            bumped_this_hop = true;
+                            if slot_cell.bump_hot_hits(hot_thresh, promote_candidate.is_none()) {
+                                promote_candidate = Some((tidx, next_meta.func));
+                            }
                         }
-                        // CRITICAL SMC safety & region-growth preservation: ONLY record
-                        // `ro_sealed == true` `v2` regions or CLOSED `v1 self_loop`s
-                        // (`(slot_word & 0x8000) != 0`) into `known_targets` — NEVER open
-                        // straight-line `v1` blocks that still need to grow into `v2` regions!
-                        if next_meta.is_region
-                            && next_meta.ro_sealed
-                            && n_new_known < new_known.len()
-                        {
+                        // CRITICAL SMC safety: ONLY record `v2` regions (`ro_sealed`, or
+                        // `!ro_sealed` with `non_ro_setup` + entry stale check) or `ro_sealed`
+                        // `!has_side_exit` `v1` blocks (`entry_m == 0`, closed OR open) into
+                        // `known_targets` — NEVER `!ro_sealed` `v1` blocks or `v1` blocks with
+                        // legacy `SideExit`! Open `ro_sealed` `v1` targets preserve open-slot
+                        // growth accounting via `*cur_slot_ptr` (bit 15 == 0) on exit, and
+                        // `unlink_slot_locked` clears all incoming links when they grow to `v2`.
+                        if next_tail_ok && n_new_known < new_known.len() {
                             let entry_bit = 1u32 << entry_m;
                             if (slot_cell.known_entry_mask.load(Ordering::Relaxed) & entry_bit) == 0
                             {
                                 slot_cell
                                     .known_entry_mask
                                     .fetch_or(entry_bit, Ordering::Relaxed);
-                                new_known[n_new_known] =
-                                    (npc, tidx, next_meta.func, entry_m, eff_ninsn, slot_word);
+                                new_known[n_new_known].write((
+                                    npc,
+                                    tidx,
+                                    next_meta.func,
+                                    entry_m,
+                                    eff_ninsn,
+                                    slot_word,
+                                ));
                                 n_new_known += 1;
                             }
                         }
@@ -3822,19 +5389,20 @@ impl KwirEngine {
                         }
                         let hits_off = boff.saturating_add(chain.block_hits_off);
                         if hits_off + 4 <= cpu_rem_len {
-                            // P1-8: If native `TailLink` hops changed the active block before
-                            // reaching this open exit, load `grow_scale` from the live slot
-                            // instead of using stale `cur_grow_scale`.
-                            let eff_grow_scale = if ctx.cur_fn != cur_fn as usize {
-                                let live_slot = caller_slot as usize;
-                                slots
-                                    .get(live_slot)
-                                    .map(|c| c.load().grow_scale)
-                                    .filter(|&gs| gs > 0)
-                                    .unwrap_or(cur_grow_scale)
-                            } else {
-                                cur_grow_scale
-                            };
+                            // P1-8 / Wave-4: If native `TailLink` / `native_xfer` hops changed
+                            // the active block (e.g. closed `v2` -> open `v1`) before reaching
+                            // this open exit, load `grow_scale` from the live slot (`caller_slot`)
+                            // instead of reusing the entry block's stale `cur_grow_scale`.
+                            let eff_grow_scale =
+                                if ctx.cur_fn != cur_fn as usize || caller_slot != cur_slot {
+                                    slots
+                                        .get(caller_slot as usize)
+                                        .map(|c| c.load().grow_scale)
+                                        .filter(|&gs| gs > 0)
+                                        .unwrap_or(1)
+                                } else {
+                                    cur_grow_scale
+                                };
                             let hits_ptr = unsafe { cpu_ptr.add(hits_off) as *mut u32 };
                             let h = unsafe {
                                 u32::from_le(ptr::read_unaligned(hits_ptr)).wrapping_add(1)
@@ -3842,7 +5410,7 @@ impl KwirEngine {
                             let gth =
                                 unsafe { u32::from_le(ptr::read_unaligned(grow_thresh_ptr)) };
                             let mult = u32::try_from(
-                                u64::from(eff_grow_scale.max(1))
+                                u64::from(eff_grow_scale.clamp(1, 2))
                                     << chain.chain_grow_shift.min(31),
                             )
                             .unwrap_or(u32::MAX);
@@ -3863,14 +5431,15 @@ impl KwirEngine {
                         }
                     } else if own_slot >= 0x8000
                         && n_new_links < new_links.len()
-                        && next_meta.is_region
-                        && next_meta.ro_sealed
+                        && next_tail_ok
                     {
                         if !pending_link.is_null() {
-                            // Case A: Source region is CLOSED (`own_slot >= 0x8000`) and target
-                            // is an `ro_sealed` `v2` region: patch an empty `TailLink` slot once
-                            // (fill slot 0 once, fill slot 1 once, stop thrashing megamorphic
-                            // `BR xReg` sites).
+                            // Case A: Source region/block is CLOSED (`own_slot >= 0x8000`) and
+                            // target is an `ro_sealed` `v2` region (or `!ro_sealed` `v2` with
+                            // `non_ro_setup`) or `ro_sealed` `!has_side_exit` `v1` block (writes
+                            // `-1` to `*cur_ptr` and never returns `CODE_SIDE`):
+                            // patch an empty `TailLink` slot once (fill slot 0 once, fill slot 1
+                            // once, stop thrashing megamorphic `BR xReg` sites).
                             unsafe {
                                 let fn_ptr = &raw mut (*pending_link).target_fn;
                                 let cur_target_fn =
@@ -3892,12 +5461,12 @@ impl KwirEngine {
                                     );
                                     AtomicUsize::from_ptr(fn_ptr)
                                         .store(next_meta.func, Ordering::Release);
-                                    new_links[n_new_links] = (
+                                    new_links[n_new_links].write((
                                         caller_slot,
                                         tidx,
                                         pending_link as usize,
                                         next_meta.func,
-                                    );
+                                    ));
                                     n_new_links += 1;
                                     if kwir_stats_enabled() {
                                         KWIR_COUNTERS
@@ -3906,8 +5475,10 @@ impl KwirEngine {
                                     }
                                     // A region linked as a closed `TailLink` target will bypass
                                     // `enter()` on future hops; count the link towards Tier-1
-                                    // promotion so hot linked regions still get `speed + 3C`.
-                                    if hot_thresh > 0
+                                    // promotion once per hop (skip if `miss_slot_cell` already
+                                    // counted this hop).
+                                    if !bumped_this_hop
+                                        && hot_thresh > 0
                                         && let Some(tcell) = slots.get(tidx as usize)
                                         && tcell
                                             .bump_hot_hits(hot_thresh, promote_candidate.is_none())
@@ -3928,19 +5499,71 @@ impl KwirEngine {
                             }
                             && (next_meta.no_budget || jl_left >= target_ninsn)
                         {
-                            // Case B: Closed region exited via a megamorphic 2-way PIC miss
-                            // whose `native_xfer` probe missed (NOT a budget/IRQ return).
-                            // Populate an EMPTY `native_xfer[native_xfer_idx(npc)]` slot once
-                            // (`cur_fn == 0`) to prevent hash-collision ping-pong Mutex storms.
-                            let nx_base = engine.native_xfer_mut_ptr();
-                            if !nx_base.is_null() {
-                                let idx = native_xfer_idx(npc);
+                            // Case B: Closed region/block exited via a megamorphic 2-way PIC miss
+                            // whose `NATIVE_XFER_WAYS`-way `native_xfer` probe missed (NOT a
+                            // budget/IRQ return). Populate `native_xfer[set * NATIVE_XFER_WAYS + w]`:
+                            // - If `npc` is already present in any way `0..NATIVE_XFER_WAYS`:
+                            //   update in place if metadata/fn changed (no collision).
+                            // - Else install into the first empty way (`target_fn == 0`).
+                            // - Else (all `NATIVE_XFER_WAYS` ways occupied by other PCs): track
+                            //   the miss streak for `(set, npc)`. Misses 1..7 preserve occupied
+                            //   ways (preventing 1-shot cold thrash); once streak reaches
+                            //   `NATIVE_XFER_EVICT_STREAK` (8), evict a round-robin victim way.
+                            if let Some(nx_table) = engine.native_xfer.get() {
+                                let nx_base = nx_table.as_mut_ptr();
+                                let set = native_xfer_set_idx(npc);
+                                let base = set * NATIVE_XFER_WAYS;
+                                let expected_en =
+                                    u64::from(entry_m) | (u64::from(eff_ninsn) << 32);
+                                let expected_sw = u64::from(slot_word);
                                 unsafe {
-                                    let entry_ptr = nx_base.add(idx);
-                                    let fn_ptr = &raw mut (*entry_ptr).target_fn;
-                                    let fn_atomic = AtomicUsize::from_ptr(fn_ptr);
-                                    let cur_fn = fn_atomic.load(Ordering::Acquire);
-                                    if cur_fn == 0 {
+                                    let mut existing = None;
+                                    let mut first_empty = None;
+                                    for w in 0..NATIVE_XFER_WAYS {
+                                        let entry_ptr = nx_base.add(base + w);
+                                        let fn_atomic =
+                                            AtomicUsize::from_ptr(&raw mut (*entry_ptr).target_fn);
+                                        let way_fn = fn_atomic.load(Ordering::Acquire);
+                                        if way_fn != 0 {
+                                            if ptr::read(&raw const (*entry_ptr).target_pc) == npc {
+                                                existing = Some((entry_ptr, fn_atomic, way_fn));
+                                                break;
+                                            }
+                                        } else if first_empty.is_none() {
+                                            first_empty = Some((entry_ptr, fn_atomic));
+                                        }
+                                    }
+                                    if let Some((entry_ptr, fn_atomic, way_fn)) = existing {
+                                        if way_fn != next_meta.func
+                                            || ptr::read(&raw const (*entry_ptr).entry_and_ninsn)
+                                                != expected_en
+                                            || ptr::read(&raw const (*entry_ptr).slot_word)
+                                                != expected_sw
+                                        {
+                                            engine.note_linked_target_mmu(
+                                                next_meta.has_mem,
+                                                next_meta.is_hw_mmu,
+                                            );
+                                            engine.has_any_links.store(true, Ordering::Release);
+                                            fn_atomic.store(0, Ordering::Release);
+                                            ptr::write(
+                                                &raw mut (*entry_ptr).entry_and_ninsn,
+                                                expected_en,
+                                            );
+                                            ptr::write(
+                                                &raw mut (*entry_ptr).slot_word,
+                                                expected_sw,
+                                            );
+                                            fn_atomic.store(next_meta.func, Ordering::Release);
+                                            new_links[n_new_links].write((
+                                                u32::MAX,
+                                                tidx,
+                                                entry_ptr as usize,
+                                                next_meta.func,
+                                            ));
+                                            n_new_links += 1;
+                                        }
+                                    } else if let Some((entry_ptr, fn_atomic)) = first_empty {
                                         engine.note_linked_target_mmu(
                                             next_meta.has_mem,
                                             next_meta.is_hw_mmu,
@@ -3949,26 +5572,71 @@ impl KwirEngine {
                                         ptr::write(&raw mut (*entry_ptr).target_pc, npc);
                                         ptr::write(
                                             &raw mut (*entry_ptr).entry_and_ninsn,
-                                            u64::from(entry_m) | (u64::from(eff_ninsn) << 32),
+                                            expected_en,
                                         );
                                         ptr::write(
                                             &raw mut (*entry_ptr).slot_word,
-                                            u64::from(slot_word),
+                                            expected_sw,
                                         );
                                         fn_atomic.store(next_meta.func, Ordering::Release);
-                                        new_links[n_new_links] = (
+                                        new_links[n_new_links].write((
                                             u32::MAX,
                                             tidx,
                                             entry_ptr as usize,
                                             next_meta.func,
-                                        );
+                                        ));
                                         n_new_links += 1;
                                         if kwir_stats_enabled() {
                                             KWIR_COUNTERS
                                                 .native_xfer_patched
                                                 .fetch_add(1, Ordering::Relaxed);
                                         }
-                                        if hot_thresh > 0
+                                        if !bumped_this_hop
+                                            && hot_thresh > 0
+                                            && let Some(tcell) = slots.get(tidx as usize)
+                                            && tcell.bump_hot_hits(
+                                                hot_thresh,
+                                                promote_candidate.is_none(),
+                                            )
+                                        {
+                                            promote_candidate = Some((tidx, next_meta.func));
+                                        }
+                                    } else if let Some(victim_way) =
+                                        nx_table.record_collision(set, npc)
+                                    {
+                                        let entry_ptr = nx_base.add(base + victim_way);
+                                        let fn_atomic =
+                                            AtomicUsize::from_ptr(&raw mut (*entry_ptr).target_fn);
+                                        engine.note_linked_target_mmu(
+                                            next_meta.has_mem,
+                                            next_meta.is_hw_mmu,
+                                        );
+                                        engine.has_any_links.store(true, Ordering::Release);
+                                        fn_atomic.store(0, Ordering::Release);
+                                        ptr::write(&raw mut (*entry_ptr).target_pc, npc);
+                                        ptr::write(
+                                            &raw mut (*entry_ptr).entry_and_ninsn,
+                                            expected_en,
+                                        );
+                                        ptr::write(
+                                            &raw mut (*entry_ptr).slot_word,
+                                            expected_sw,
+                                        );
+                                        fn_atomic.store(next_meta.func, Ordering::Release);
+                                        new_links[n_new_links].write((
+                                            u32::MAX,
+                                            tidx,
+                                            entry_ptr as usize,
+                                            next_meta.func,
+                                        ));
+                                        n_new_links += 1;
+                                        if kwir_stats_enabled() {
+                                            KWIR_COUNTERS
+                                                .native_xfer_patched
+                                                .fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        if !bumped_this_hop
+                                            && hot_thresh > 0
                                             && let Some(tcell) = slots.get(tidx as usize)
                                             && tcell.bump_hot_hits(
                                                 hot_thresh,
@@ -3989,7 +5657,7 @@ impl KwirEngine {
                                 }
                             }
                         }
-                    } else if kwir_stats_enabled() {
+                    } else if stats_on {
                         if own_slot < 0x8000 {
                             KWIR_COUNTERS
                                 .source_open_slot_skip
@@ -3997,19 +5665,21 @@ impl KwirEngine {
                             if !pending_link.is_null() {
                                 stats_record_taillink_miss_target(npc, "source_open_slot");
                             }
-                        } else if !next_meta.is_region {
-                            KWIR_COUNTERS
-                                .target_is_v1_skip
-                                .fetch_add(1, Ordering::Relaxed);
-                            if !pending_link.is_null() || code == 64 {
-                                stats_record_taillink_miss_target(npc, "target_is_v1");
-                            }
-                        } else if !next_meta.ro_sealed {
-                            KWIR_COUNTERS
-                                .target_not_ro_sealed_skip
-                                .fetch_add(1, Ordering::Relaxed);
-                            if !pending_link.is_null() || code == 64 {
-                                stats_record_taillink_miss_target(npc, "target_not_ro_sealed");
+                        } else if !next_tail_ok {
+                            if !next_meta.ro_sealed {
+                                KWIR_COUNTERS
+                                    .target_not_ro_sealed_skip
+                                    .fetch_add(1, Ordering::Relaxed);
+                                if !pending_link.is_null() || code == 64 {
+                                    stats_record_taillink_miss_target(npc, "target_not_ro_sealed");
+                                }
+                            } else if !next_meta.is_region {
+                                KWIR_COUNTERS
+                                    .target_is_v1_skip
+                                    .fetch_add(1, Ordering::Relaxed);
+                                if !pending_link.is_null() || code == 64 {
+                                    stats_record_taillink_miss_target(npc, "target_is_v1");
+                                }
                             }
                         }
                     }
@@ -4054,28 +5724,51 @@ impl KwirEngine {
                     cur_n_insn = next_meta.n_insn;
                     cur_no_budget = next_meta.no_budget;
                     cur_grow_scale = next_meta.grow_scale;
+                    cur_slot = tidx;
                     cur_jl = jl_left;
-                    if kwir_stats_enabled() {
+                    if stats_on {
                         KWIR_COUNTERS
                             .host_chain_hops
                             .fetch_add(1, Ordering::Relaxed);
-                        cur_slot = tidx;
                         cur_ro_sealed = next_meta.ro_sealed;
                         cur_has_mem = next_meta.has_mem;
+                        cur_hop_pc = npc;
+                        cur_hop_n_insn = target_ninsn as u16;
                     }
                 };
 
                 if n_new_links > 0 || n_new_known > 0 {
-                    engine.record_links_and_known(
-                        &new_links[..n_new_links],
-                        &new_known[..n_new_known],
-                    );
+                    // SAFETY: `new_links[..n_new_links]` and `new_known[..n_new_known]` were all
+                    // initialized via `.write(...)` inside the chaining loop above.
+                    let links_slice = unsafe {
+                        std::slice::from_raw_parts(
+                            new_links.as_ptr().cast::<NewLinkEntry>(),
+                            n_new_links,
+                        )
+                    };
+                    let known_slice = unsafe {
+                        std::slice::from_raw_parts(
+                            new_known.as_ptr().cast::<NewKnownEntry>(),
+                            n_new_known,
+                        )
+                    };
+                    engine.record_links_and_known(links_slice, known_slice);
                 }
                 if let Some((pslot, pfn)) = promote_candidate {
                     engine.try_enqueue_tier1_for_slot(pslot, pfn);
                 }
-                if engine.has_ready_tier1.load(Ordering::Acquire) {
-                    engine.drain_ready_tier1();
+                if stats_on && kwir_stats_enabled() {
+                    if hop0_sample.is_some() || extra_time_samples.is_some() {
+                        stats_flush_enter_time(hop0_sample, extra_time_samples);
+                    }
+                    KWIR_COUNTERS
+                        .native_jit_ns
+                        .fetch_add(enter_native_ns, Ordering::Relaxed);
+                    let enter_total_ns = stats_now_ns().saturating_sub(t_enter_start);
+                    KWIR_COUNTERS.host_loop_ns.fetch_add(
+                        enter_total_ns.saturating_sub(enter_native_ns),
+                        Ordering::Relaxed,
+                    );
                 }
                 final_ret
             },
@@ -4286,12 +5979,19 @@ mod tests {
         assert!(!compiled1.cache_hit);
         assert_ne!(kwir.slot_func_ptr(7), 0);
 
-        // Compiling identical bytes into another slot hits the dedup cache.
+        // Compiling identical bytes into another live slot: when `v1_tail_links` is enabled,
+        // `arith_wire` owns mutable `TailLink` slots so live-slot isolation allocates a fresh
+        // instance; when disabled, it hits the dedup cache directly.
         let compiled2 = kwir
             .compile_and_register_slot(8, &arith_wire)
-            .expect("compile cached KWIR");
-        assert!(compiled2.cache_hit);
-        assert_eq!(compiled2.block.func as usize, compiled1.block.func as usize);
+            .expect("compile second KWIR slot");
+        if compiled1.block.link_start < compiled1.block.link_end {
+            assert!(!compiled2.cache_hit);
+            assert_ne!(compiled2.block.func as usize, compiled1.block.func as usize);
+        } else {
+            assert!(compiled2.cache_hit);
+            assert_eq!(compiled2.block.func as usize, compiled1.block.func as usize);
+        }
 
         let func = kwir.wrap_slot_func(
             &mut store,
@@ -4675,12 +6375,9 @@ mod tests {
         assert!(matches!(table2.get(&mut store2, 3), Some(Ref::Func(None))));
     }
 
-    type V2TestMember<'a> = (&'a [u64], &'a [TestInst], u64, u16, u16);
+    type TestV2Member<'a> = (&'a [u64], &'a [TestInst], u64, u16, u16);
 
-    fn encode_kwir_v2(
-        flags: u16,
-        members: &[V2TestMember<'_>],
-    ) -> Vec<u8> {
+    fn encode_kwir_v2(flags: u16, members: &[TestV2Member<'_>]) -> Vec<u8> {
         use kwemu_clif::{KWIR_V2_HEADER_SIZE, KWIR_V2_MEMBER_SIZE, KWIR_VERSION_V2};
         let n_members = members.len();
         let mut out = Vec::new();
@@ -4814,12 +6511,18 @@ mod tests {
             .typed::<(i64, i64, i64, i64), i64>(&store)
             .expect("typed f");
 
-        // 2. Execute `thresh - 1` times (still below threshold -> still not queued),
-        //    then hit the `thresh`-th execution to trigger demand-driven Tier-1 promotion!
+        // 2. Execute `eff_thresh - 1` times (still below threshold -> still not queued),
+        //    then hit the `eff_thresh`-th execution to trigger demand-driven Tier-1 promotion!
+        //    Non-looping DAGs require `4 × thresh` (512) hits under Wave-8 tuning.
+        let eff_thresh = if compiled.block.has_intra_loop {
+            thresh
+        } else {
+            thresh.saturating_mul(4)
+        };
         let x_off = 0x1000usize;
         let cpu_off = 0x2000usize;
-        if thresh > 0 {
-            for hit in 1..=thresh {
+        if eff_thresh > 0 {
+            for hit in 1..=eff_thresh {
                 write_u64_shared(&mem0, x_off, 50); // X0 = 50
                 write_u64_shared(&mem0, cpu_off + 0x10, 0); // cur_entry = 0
                 let ret = func
@@ -4827,10 +6530,10 @@ mod tests {
                     .unwrap();
                 assert_eq!(ret, (94 << 8) | 64);
                 assert_eq!(read_u64_shared(&mem0, x_off), 60);
-                if hit < thresh {
+                if hit < eff_thresh {
                     assert!(
                         !kwir.is_tier1_in_flight(old_fn),
-                        "slot 11 must stay unqueued below hotness threshold (hit {hit}/{thresh})"
+                        "slot 11 must stay unqueued below hotness threshold (hit {hit}/{eff_thresh})"
                     );
                 }
             }
@@ -5133,14 +6836,23 @@ mod tests {
         let pc_t0 = 0x4000_1000u64;
         let pc_t1 = 0x4000_2000u64;
         let pc_a = 0x4000_3000u64;
-        let idx_a = native_xfer_idx(pc_a);
-        // Find a distinct 4-byte-aligned PC `pc_b` that hashes to the exact same `native_xfer` bucket.
-        let pc_b = (0u64..65536)
+        let set_a = native_xfer_set_idx(pc_a);
+        let idx_a = set_a * NATIVE_XFER_WAYS;
+        // Find `NATIVE_XFER_WAYS` distinct 4-byte-aligned PCs that hash to the exact same
+        // `native_xfer` set: the first `NATIVE_XFER_WAYS - 1` fill ways `1..NATIVE_XFER_WAYS`,
+        // and the final one (`pc_c`) is the `(NATIVE_XFER_WAYS + 1)`-th colliding PC.
+        let same_set = (0u64..131_072)
             .map(|k| 0x4001_0000u64 + k * 4)
-            .find(|&pc| native_xfer_idx(pc) == idx_a)
-            .expect("find colliding PC for native_xfer");
-        assert_ne!(pc_b, pc_a);
-        assert_eq!(native_xfer_idx(pc_b), idx_a);
+            .filter(|&pc| native_xfer_set_idx(pc) == set_a);
+        let extra_pcs: Vec<u64> = same_set.take(NATIVE_XFER_WAYS).collect();
+        assert_eq!(extra_pcs.len(), NATIVE_XFER_WAYS);
+        let pc_b = extra_pcs[0];
+        let pc_c = extra_pcs[NATIVE_XFER_WAYS - 1];
+        for &pc in &extra_pcs {
+            assert_ne!(pc, pc_a);
+            assert_eq!(native_xfer_set_idx(pc), set_a);
+        }
+        assert_ne!(pc_c, pc_b);
 
         // Slot 13 (`slot_A`): 4-member `ro_sealed` v2 region (eligible for Tier-1 hot-swap!).
         let (am0, an0) = make_step(1, pc_a + 0x10);
@@ -5174,9 +6886,25 @@ mod tests {
         let comp_b = kwir
             .compile_and_register_slot(14, &make_single(pc_b, 99, 0x4000_9004))
             .expect("compile B");
+        let mut mid_compiled = Vec::new();
+        for (idx, &pc_m) in extra_pcs[1..NATIVE_XFER_WAYS - 1].iter().enumerate() {
+            let slot_m = 15 + idx as u32;
+            let delta = 100 + idx as u64;
+            let stop_pc = 0x4000_9010 + idx as u64;
+            let comp_m = kwir
+                .compile_and_register_slot(slot_m, &make_single(pc_m, delta, stop_pc))
+                .expect("compile mid same-set target");
+            mid_compiled.push((slot_m, pc_m, delta, stop_pc, comp_m));
+        }
+        let slot_c = 13 + NATIVE_XFER_WAYS as u32;
+        let comp_c = kwir
+            .compile_and_register_slot(slot_c, &make_single(pc_c, 77, 0x4000_9005))
+            .expect("compile C");
         let fn_a_old = comp_a.block.func as usize;
         let fn_b = comp_b.block.func as usize;
+        let fn_c = comp_c.block.func as usize;
         assert_ne!(fn_a_old, fn_b);
+        assert_ne!(fn_b, fn_c);
 
         insert_xfer(pc_t0, 11, 0, 2);
         insert_xfer(pc_t1, 12, 0, 2);
@@ -5214,21 +6942,21 @@ mod tests {
         assert_eq!(call_d(pc_t0, 100), (98 << 8) | 64);
         assert_eq!(read_u64_shared(&mem0, x_off), 110);
         assert_eq!(read_u64_shared(&mem0, x_off + 256), 0x4000_9001);
-        assert_eq!(read_nx(native_xfer_idx(pc_t0)).target_fn, 0);
+        assert_eq!(read_nx(native_xfer_set_idx(pc_t0) * NATIVE_XFER_WAYS).target_fn, 0);
 
         assert_eq!(call_d(pc_t1, 100), (98 << 8) | 64);
         assert_eq!(read_u64_shared(&mem0, x_off), 120);
         assert_eq!(read_u64_shared(&mem0, x_off + 256), 0x4000_9002);
-        assert_eq!(read_nx(native_xfer_idx(pc_t1)).target_fn, 0);
+        assert_eq!(read_nx(native_xfer_set_idx(pc_t1) * NATIVE_XFER_WAYS).target_fn, 0);
 
-        // 2. Call 3 (3rd distinct target `pc_a`): megamorphic 2-way PIC miss populates `native_xfer[idx_a]`!
+        // 2. Call 3 (3rd distinct target `pc_a`): megamorphic 2-way PIC miss populates way 0 (`idx_a`)!
         assert_eq!(call_d(pc_a, 50), (92 << 8) | 64);
         assert_eq!(read_u64_shared(&mem0, x_off), 60); // 50 + 1 + 2 + 3 + 4
         assert_eq!(read_u64_shared(&mem0, x_off + 256), 0x4000_9003);
         let cur_fn_a = kwir.slot_func_ptr(13);
         assert_ne!(cur_fn_a, 0);
         let nx_a = read_nx(idx_a);
-        assert_eq!(nx_a.target_fn, cur_fn_a, "megamorphic PIC miss must populate native_xfer");
+        assert_eq!(nx_a.target_fn, cur_fn_a, "megamorphic PIC miss must populate native_xfer way 0");
         assert_eq!(nx_a.target_pc, pc_a);
         assert_eq!(nx_a.entry_and_ninsn, 2u64 << 32);
         assert_eq!(nx_a.slot_word, u64::from((13u32 << 16) | 0x800d));
@@ -5272,54 +7000,100 @@ mod tests {
             assert_eq!(read_u64_shared(&mem0, x_off + 256), 0x4000_9003);
         }
 
-        // 5. Hash collision stability: while `slot_A` occupies `native_xfer[idx_a]`, colliding
-        //    `pc_b` MUST NOT ping-pong overwrite `native_xfer[idx_a]` (zero collision Mutex storm),
-        //    yet still executes cleanly via host `xfer`!
+        // 5. `NATIVE_XFER_WAYS`-way associativity & fill-once stability: `pc_b` installs into
+        //    way 1 (`idx_a + 1`) and any remaining ways `2..NATIVE_XFER_WAYS` fill cleanly while
+        //    preserving `pc_a` in way 0; the `(NATIVE_XFER_WAYS + 1)`-th same-set PC `pc_c` MUST
+        //    NOT overwrite any way (zero collision Mutex storm)!
         insert_xfer(pc_b, 14, 0, 2);
         assert_eq!(call_d(pc_b, 1), (98 << 8) | 64);
         assert_eq!(read_u64_shared(&mem0, x_off), 100); // 1 + 99
         assert_eq!(read_u64_shared(&mem0, x_off + 256), 0x4000_9004);
-        assert_eq!(
-            read_nx(idx_a).target_pc,
-            pc_a,
-            "occupied native_xfer slot must not ping-pong thrash on hash collision"
-        );
+        assert_eq!(read_nx(idx_a).target_pc, pc_a);
+        assert_eq!(read_nx(idx_a + 1).target_pc, pc_b);
+        assert_eq!(read_nx(idx_a + 1).target_fn, fn_b);
 
-        // 6. `free_slot(slot_A)` invalidates `native_xfer[idx_a]` (`target_fn == 0`), allowing
-        //    `pc_b` (`slot_B`) to claim `native_xfer[idx_a]` cleanly on its next miss!
-        kwir.free_slot(13);
-        assert_eq!(kwir.slot_func_ptr(13), 0);
-        assert_eq!(read_nx(idx_a).target_fn, 0);
-
-        assert_eq!(call_d(pc_b, 1), (98 << 8) | 64);
-        assert_eq!(read_u64_shared(&mem0, x_off), 100);
-        let nx_b = read_nx(idx_a);
-        assert_eq!(nx_b.target_fn, fn_b);
-        assert_eq!(nx_b.target_pc, pc_b);
-
-        // Defensive `!still_live` in `record_links_and_known` for freed `slot_A` MUST NOT
-        // clobber `slot_B` now occupying `native_xfer[idx_a]`!
-        let entry_ptr = unsafe { kwir.native_xfer_mut_ptr().add(idx_a) } as usize;
-        kwir.record_links_and_known(&[(u32::MAX, 13, entry_ptr, fn_a_old)], &[]);
-        assert_eq!(
-            read_nx(idx_a).target_fn,
-            fn_b,
-            "stale record_links_and_known for freed slot_A must NOT clobber slot_B"
-        );
-
-        // `slot_B` continues executing cleanly via `native_xfer[idx_a]` even without host `xfer`!
+        // `pc_b` executes 100% natively via way 1 even with host `xfer` cleared!
         clear_xfer(pc_b);
         assert_eq!(call_d(pc_b, 2), (98 << 8) | 64);
         assert_eq!(read_u64_shared(&mem0, x_off), 101);
         assert_eq!(read_u64_shared(&mem0, x_off + 256), 0x4000_9004);
 
-        // 7. `free_slot(slot_B)` MUST invalidate `native_xfer[idx_a]` (`target_fn == 0`)!
+        // Fill remaining ways `2..NATIVE_XFER_WAYS` cleanly without touching ways 0 or 1.
+        for (idx, (slot_m, pc_m, delta, stop_pc, comp_m)) in mid_compiled.iter().enumerate() {
+            let way = idx + 2;
+            insert_xfer(*pc_m, *slot_m, 0, 2);
+            assert_eq!(call_d(*pc_m, 1), (98 << 8) | 64);
+            assert_eq!(read_u64_shared(&mem0, x_off), 1 + *delta);
+            assert_eq!(read_u64_shared(&mem0, x_off + 256), *stop_pc);
+            assert_eq!(read_nx(idx_a + way).target_pc, *pc_m);
+            assert_eq!(read_nx(idx_a + way).target_fn, comp_m.block.func as usize);
+        }
+
+        // `(NATIVE_XFER_WAYS + 1)`-th same-set PC `pc_c` executes via host `xfer` without
+        // thrashing any of the `NATIVE_XFER_WAYS` occupied ways.
+        insert_xfer(pc_c, slot_c, 0, 2);
+        assert_eq!(call_d(pc_c, 3), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 80); // 3 + 77
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), 0x4000_9005);
+        assert_eq!(read_nx(idx_a).target_pc, pc_a);
+        assert_eq!(read_nx(idx_a + 1).target_pc, pc_b);
+        for (idx, (_, pc_m, _, _, _)) in mid_compiled.iter().enumerate() {
+            assert_eq!(read_nx(idx_a + idx + 2).target_pc, *pc_m);
+        }
+
+        // 6. `free_slot(slot_A)` invalidates way 0 (`idx_a`) while PRESERVING `slot_B` in way 1
+        //    (and all sibling ways `2..NATIVE_XFER_WAYS`), allowing `pc_c` (`slot_C`) to claim
+        //    way 0 cleanly on its next miss!
+        kwir.free_slot(13);
+        assert_eq!(kwir.slot_func_ptr(13), 0);
+        assert_eq!(read_nx(idx_a).target_fn, 0);
+        assert_eq!(
+            read_nx(idx_a + 1).target_fn,
+            fn_b,
+            "freeing way 0 slot must preserve way 1 in the same set"
+        );
+        for (idx, (_, _, _, _, comp_m)) in mid_compiled.iter().enumerate() {
+            assert_eq!(
+                read_nx(idx_a + idx + 2).target_fn,
+                comp_m.block.func as usize,
+                "freeing way 0 slot must preserve sibling ways in the same set"
+            );
+        }
+
+        assert_eq!(call_d(pc_c, 3), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 80);
+        let nx_c = read_nx(idx_a);
+        assert_eq!(nx_c.target_fn, fn_c);
+        assert_eq!(nx_c.target_pc, pc_c);
+
+        // Defensive `!still_live` in `record_links_and_known` for freed `slot_A` MUST NOT
+        // clobber `slot_C` now occupying `native_xfer[idx_a]`!
+        let entry_ptr = unsafe { kwir.native_xfer_mut_ptr().add(idx_a) } as usize;
+        kwir.record_links_and_known(&[(u32::MAX, 13, entry_ptr, fn_a_old)], &[]);
+        assert_eq!(
+            read_nx(idx_a).target_fn,
+            fn_c,
+            "stale record_links_and_known for freed slot_A must NOT clobber slot_C"
+        );
+
+        // `slot_C` continues executing cleanly via `native_xfer[idx_a]` even without host `xfer`!
+        clear_xfer(pc_c);
+        assert_eq!(call_d(pc_c, 4), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 81);
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), 0x4000_9005);
+
+        // 7. `free_slot(slot_B)` and `free_slot(slot_C)` MUST invalidate their respective ways!
         kwir.free_slot(14);
         assert_eq!(kwir.slot_func_ptr(14), 0);
+        assert_eq!(read_nx(idx_a + 1).target_fn, 0);
+        assert_eq!(read_nx(idx_a).target_fn, fn_c);
+
+        kwir.free_slot(slot_c);
+        assert_eq!(kwir.slot_func_ptr(slot_c), 0);
         assert_eq!(
             read_nx(idx_a).target_fn,
             0,
-            "free_slot(slot_B) must invalidate its own native_xfer entry"
+            "free_slot(slot_C) must invalidate its own native_xfer entry"
         );
     }
 
@@ -5496,11 +7270,17 @@ mod tests {
         assert_eq!(KWIR_COUNTERS.native_hops.load(Ordering::Relaxed), 0);
         assert_eq!(KWIR_COUNTERS.compile_total.load(Ordering::Relaxed), 0);
         assert_eq!(KWIR_COUNTERS.exit_code64.load(Ordering::Relaxed), 0);
+        assert_eq!(KWIR_COUNTERS.native_jit_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(KWIR_COUNTERS.host_loop_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(KWIR_COUNTERS.compile_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(KWIR_COUNTERS.syscall_fast_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(KWIR_COUNTERS.total_guest_insns.load(Ordering::Relaxed), 0);
         if let Some(maps_lock) = KWIR_STATS_MAPS.get() {
             let maps = lock_or_recover(maps_lock);
             assert!(!maps.taillink_miss_targets.contains_key(&(0x7999_0000, "no_chain_setup")));
             assert!(maps.stop66_sites.is_empty());
             assert!(maps.handback_sites.is_empty());
+            assert!(maps.time_sites.is_empty());
         }
     }
 
@@ -5806,7 +7586,7 @@ mod tests {
             .unwrap();
         write_u64_shared(&mem0, x_off + 256, code_page + 0x200);
         write_u64_shared(&mem0, x_off, 0x0000_003f_0000_0000); // unmapped data VA
-        assert_eq!(f_mem.call(&mut store, (x_off as i64, cpu_off as i64, 0, 50)).unwrap(), 50 << 8);
+        assert_eq!(f_mem.call(&mut store, (x_off as i64, cpu_off as i64, 0, 50)).unwrap(), (50 << 8));
         assert!(KWIR_COUNTERS.handback_mem_miss.load(Ordering::Relaxed) >= 1);
         assert!(KWIR_COUNTERS.handback_code0_mem_miss.load(Ordering::Relaxed) >= 1);
 
@@ -5816,7 +7596,7 @@ mod tests {
             1u64 | ((SW_DTLB_LEN as u64) << 32),
             0,
         );
-        assert_eq!(f_mem.call(&mut store, (x_off as i64, cpu_off as i64, 0, 50)).unwrap(), 50 << 8);
+        assert_eq!(f_mem.call(&mut store, (x_off as i64, cpu_off as i64, 0, 50)).unwrap(), (50 << 8));
         assert!(KWIR_COUNTERS.handback_mem_miss.load(Ordering::Relaxed) >= 2);
 
         // 2. `partial_handback` at `handback_op = 0` (code 0) AND `handback_op = 3` (code 3)
@@ -5848,7 +7628,7 @@ mod tests {
             .typed::<(i64, i64, i64, i64), i64>(&store)
             .unwrap();
         write_u64_shared(&mem0, x_off + 256, code_page + 0x100);
-        assert_eq!(f_ph0.call(&mut store, (x_off as i64, cpu_off as i64, 0, 60)).unwrap(), 60 << 8);
+        assert_eq!(f_ph0.call(&mut store, (x_off as i64, cpu_off as i64, 0, 60)).unwrap(), (60 << 8));
 
         let ph3_wire = encode_kwir_v1_exact(
             &ph_insts,
@@ -5933,18 +7713,26 @@ mod tests {
                 ptr::write_unaligned(ptr.add(off) as *mut u32, val.to_le());
             }
         };
-        let insert_xfer = |pc: u64, tidx: u32, pool_slot_word: u64, boff_div8: u64, target_ninsn: u32| {
+        let insert_xfer = |pc: u64,
+                           tidx: u32,
+                           pool_slot_word: u64,
+                           entry_m: u32,
+                           boff_div8: u64,
+                           target_ninsn: u32| {
             let xs = (((pc >> 2) ^ (pc >> 13)) as usize) & 2047;
             let base = cpu_off + xfer_off + xs * 32;
             let info = (u64::from(tidx) << 48)
                 | (pool_slot_word << 32)
                 | (u64::from(target_ninsn) << 25)
+                | (u64::from(entry_m) << 20)
                 | boff_div8;
             let way0_pc = read_u64_shared(&mem0, base);
             if way0_pc == 0 || way0_pc == pc {
                 write_u64_shared(&mem0, base, pc);
                 write_u64_shared(&mem0, base + 8, info);
             } else {
+                let way1_pc = read_u64_shared(&mem0, base + 16);
+                assert!(way1_pc == 0 || way1_pc == pc, "unexpected 2-way xfer collision");
                 write_u64_shared(&mem0, base + 16, pc);
                 write_u64_shared(&mem0, base + 24, info);
             }
@@ -6000,28 +7788,47 @@ mod tests {
         // Compile targets:
         // - slot 51: ro_sealed v2 target T0 (0x7c00_1000 -> uncompiled 0x7c00_9001)
         // - slot 52: ro_sealed v2 target T1 (0x7c00_2000 -> uncompiled 0x7c00_9002)
-        // - slot 53: ro_sealed v2 target A  (0x7c00_3000 -> uncompiled 0x7c00_9003) -> native_xfer
-        // - slot 54: colliding ro_sealed v2 target B -> native_xfer_collision_skip
-        // - slot 55: v1 block target V1 (0x7c00_5000 -> uncompiled 0x7c00_9005) -> target_is_v1_skip
-        // - slot 56: non-ro_sealed v2 target NR (0x7c00_6000) -> xfer_hit_mem_or_non_ro_blocked
+        // - slots 53..(53 + NATIVE_XFER_WAYS): same-set ro_sealed v2 targets -> fill all ways
+        // - slot (53 + NATIVE_XFER_WAYS): `(NATIVE_XFER_WAYS + 1)`-th same-set target C -> collision
+        // - slot 58: open ro_sealed !has_side_exit v1 target (`entry_m == 0`) -> eligible for native_xfer
+        // - slot 59: ro_sealed v1 target with `entry_m == 1` -> target_is_v1_skip (+ irq/budget_break)
+        // - slot 60: non-ro_sealed v2 target NR (0x7c00_6000) -> xfer_hit_mem_or_non_ro_blocked
+        // - slot 61: non-ro_sealed v1 target V1_NR (0x7c00_6800) -> target_not_ro_sealed_skip
         let pc_t0 = 0x7c00_1000u64;
         let pc_t1 = 0x7c00_2000u64;
         let pc_a = 0x7c00_3000u64;
-        let idx_a = native_xfer_idx(pc_a);
-        let pc_b = (0u64..65536)
+        let set_a = native_xfer_set_idx(pc_a);
+        let mut same_set = (0u64..131_072)
             .map(|k| 0x7c01_0000u64 + k * 4)
-            .find(|&pc| native_xfer_idx(pc) == idx_a)
-            .unwrap();
-        let pc_v1 = 0x7c00_5000u64;
+            .filter(|&pc| native_xfer_set_idx(pc) == set_a);
+        let mut nx_fill_pcs = Vec::with_capacity(NATIVE_XFER_WAYS);
+        nx_fill_pcs.push(pc_a);
+        nx_fill_pcs.extend(same_set.by_ref().take(NATIVE_XFER_WAYS - 1));
+        assert_eq!(nx_fill_pcs.len(), NATIVE_XFER_WAYS);
+        let pc_c = same_set.next().unwrap();
+        let pc_v1_open = 0x7c00_5000u64;
+        let pc_v1_em1 = 0x7c00_5800u64;
         let pc_nr = 0x7c00_6000u64;
+        let pc_v1_nr = 0x7c00_6800u64;
         let pc_not_kwir = 0x7c00_7000u64;
         let pc_uncompiled = 0x7c00_8000u64;
 
         let _c51 = kwir.compile_and_register_slot(51, &make_single_v2(pc_t0, 0x7c00_9001, FLAG_RO_SEALED)).unwrap();
         let _c52 = kwir.compile_and_register_slot(52, &make_single_v2(pc_t1, 0x7c00_9002, FLAG_RO_SEALED)).unwrap();
-        let _c53 = kwir.compile_and_register_slot(53, &make_single_v2(pc_a, 0x7c00_9003, FLAG_RO_SEALED)).unwrap();
-        let _c54 = kwir.compile_and_register_slot(54, &make_single_v2(pc_b, 0x7c00_9004, FLAG_RO_SEALED)).unwrap();
-        let v1_imms = [1u64, 0x7c00_9005u64];
+        let mut _nx_fill_compiled = Vec::with_capacity(NATIVE_XFER_WAYS);
+        for (i, &pc) in nx_fill_pcs.iter().enumerate() {
+            let slot = 53 + i as u32;
+            let stop_pc = 0x7c00_9010 + i as u64;
+            let comp = kwir
+                .compile_and_register_slot(slot, &make_single_v2(pc, stop_pc, FLAG_RO_SEALED))
+                .unwrap();
+            _nx_fill_compiled.push(comp);
+            insert_xfer(pc, slot, 0x8000 | u64::from(slot), 0, 0x40 + (i as u64) * 2, 2);
+        }
+        let slot_c = 53 + NATIVE_XFER_WAYS as u32;
+        let _c_coll = kwir
+            .compile_and_register_slot(slot_c, &make_single_v2(pc_c, 0x7c00_9007, FLAG_RO_SEALED))
+            .unwrap();
         let v1_insts = [
             wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
             wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
@@ -6029,18 +7836,28 @@ mod tests {
             wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
             wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1),
         ];
-        let _c55 = kwir
-            .compile_and_register_slot(55, &encode_kwir_v1_exact(&v1_insts, &v1_imms, pc_v1, 0, 0, 0, 2, FLAG_RO_SEALED))
+        let v1_open_imms = [1u64, 0x7c00_9005u64];
+        let _c58 = kwir
+            .compile_and_register_slot(58, &encode_kwir_v1_exact(&v1_insts, &v1_open_imms, pc_v1_open, 0, 0, 0, 2, FLAG_RO_SEALED))
             .unwrap();
-        let _c56 = kwir.compile_and_register_slot(56, &make_single_v2(pc_nr, 0x7c00_9006, 0)).unwrap();
+        let v1_em1_imms = [1u64, 0x7c00_9009u64];
+        let _c59 = kwir
+            .compile_and_register_slot(59, &encode_kwir_v1_exact(&v1_insts, &v1_em1_imms, pc_v1_em1, 0, 0, 0, 2, FLAG_RO_SEALED))
+            .unwrap();
+        let _c60 = kwir.compile_and_register_slot(60, &make_single_v2(pc_nr, 0x7c00_9006, 0)).unwrap();
+        let v1_nr_imms = [1u64, 0x7c00_9008u64];
+        let _c61 = kwir
+            .compile_and_register_slot(61, &encode_kwir_v1_exact(&v1_insts, &v1_nr_imms, pc_v1_nr, 0, 0, 0, 2, 0))
+            .unwrap();
 
-        insert_xfer(pc_t0, 51, 0x8033, 0x20, 2);
-        insert_xfer(pc_t1, 52, 0x8034, 0x22, 2);
-        insert_xfer(pc_a, 53, 0x8035, 0x24, 2);
-        insert_xfer(pc_b, 54, 0x8036, 0x26, 2);
-        insert_xfer(pc_v1, 55, 0x8037, 0x28, 2);
-        insert_xfer(pc_nr, 56, 0x8038, 0x2a, 2);
-        insert_xfer(pc_not_kwir, 99, 0x8063, 0x2c, 2); // slot 99 has func == 0
+        insert_xfer(pc_t0, 51, 0x8033, 0, 0x20, 2);
+        insert_xfer(pc_t1, 52, 0x8034, 0, 0x22, 2);
+        insert_xfer(pc_c, slot_c, 0x8000 | u64::from(slot_c), 0, 0x36, 2);
+        insert_xfer(pc_v1_open, 58, 0x003a, 0, 0x28, 2); // open ro_sealed !has_side_exit v1 -> NOW eligible!
+        insert_xfer(pc_v1_em1, 59, 0x803b, 1, 0x32, 2);  // ro_sealed v1 with entry_m == 1 -> target_is_v1_skip
+        insert_xfer(pc_nr, 60, 0x803c, 0, 0x2a, 2);
+        insert_xfer(pc_v1_nr, 61, 0x803d, 0, 0x30, 2);   // closed !ro_sealed v1 -> target_not_ro_sealed_skip
+        insert_xfer(pc_not_kwir, 99, 0x8063, 0, 0x2c, 2); // slot 99 has func == 0
 
         let mut call_d = |target_pc: u64, slot_word: u32, irq: u32, jl: i64| -> i64 {
             write_u64_shared(&mem0, x_off, 10);
@@ -6063,7 +7880,7 @@ mod tests {
         assert_eq!(call_d(pc_not_kwir, closed_d, 0, 100), (100 << 8) | 64);
         assert!(KWIR_COUNTERS.xfer_hit_not_kwir.load(Ordering::Relaxed) >= 1);
 
-        // 3. `xfer_hit_mem_or_non_ro_blocked` (slot 56 is !ro_sealed and op15 not registered)
+        // 3. `xfer_hit_mem_or_non_ro_blocked` (slot 60 is !ro_sealed and op15 not registered)
         assert_eq!(call_d(pc_nr, closed_d, 0, 100), (100 << 8) | 64);
         assert!(KWIR_COUNTERS.xfer_hit_mem_or_non_ro_blocked.load(Ordering::Relaxed) >= 1);
 
@@ -6079,44 +7896,76 @@ mod tests {
         assert_eq!(call_d(pc_t1, closed_d, 0, 100), (98 << 8) | 64);
         assert!(KWIR_COUNTERS.taillink_patched.load(Ordering::Relaxed) >= 2);
 
-        // 6. `native_xfer_patched` (pc_a) + `native_xfer_collision_skip` (colliding pc_b)
-        assert_eq!(call_d(pc_a, closed_d, 0, 100), (98 << 8) | 64);
-        assert!(KWIR_COUNTERS.native_xfer_patched.load(Ordering::Relaxed) >= 1);
-        assert_eq!(call_d(pc_b, closed_d, 0, 100), (98 << 8) | 64);
+        // 6. `native_xfer_patched` (`0..NATIVE_XFER_WAYS` fill all ways cleanly with 0 collisions)
+        //    + `native_xfer_collision_skip` (`(NATIVE_XFER_WAYS + 1)`-th same-set PC `pc_c`)
+        for &pc in &nx_fill_pcs {
+            assert_eq!(call_d(pc, closed_d, 0, 100), (98 << 8) | 64);
+        }
+        assert!(KWIR_COUNTERS.native_xfer_patched.load(Ordering::Relaxed) >= NATIVE_XFER_WAYS as u64);
+        assert_eq!(KWIR_COUNTERS.native_xfer_collision_skip.load(Ordering::Relaxed), 0);
+        assert_eq!(call_d(pc_c, closed_d, 0, 100), (98 << 8) | 64);
         assert!(KWIR_COUNTERS.native_xfer_collision_skip.load(Ordering::Relaxed) >= 1);
 
-        // 7. `target_is_v1_skip` (closed D -> v1 slot 55)
-        assert_eq!(call_d(pc_v1, closed_d, 0, 100), (98 << 8) | 64);
+        // 7. Open `ro_sealed` `!has_side_exit` v1 (`entry_m == 0`, slot 58) is NOW eligible for
+        //    `native_xfer` (does NOT increment `target_is_v1_skip`), whereas `ro_sealed` v1 with
+        //    `entry_m != 0` (slot 59) hits `target_is_v1_skip`!
+        let nx_before_v1_open = KWIR_COUNTERS.native_xfer_patched.load(Ordering::Relaxed);
+        let v1_skip_before = KWIR_COUNTERS.target_is_v1_skip.load(Ordering::Relaxed);
+        assert_eq!(call_d(pc_v1_open, closed_d, 0, 100), (98 << 8) | 64);
+        assert_eq!(
+            KWIR_COUNTERS.target_is_v1_skip.load(Ordering::Relaxed),
+            v1_skip_before,
+            "open ro_sealed !has_side_exit v1 target must NOT increment target_is_v1_skip"
+        );
+        assert!(
+            KWIR_COUNTERS.native_xfer_patched.load(Ordering::Relaxed) > nx_before_v1_open,
+            "open ro_sealed !has_side_exit v1 target must be patched into native_xfer"
+        );
+        assert_eq!(call_d(pc_v1_em1, closed_d, 0, 100), (98 << 8) | 64);
         assert!(KWIR_COUNTERS.target_is_v1_skip.load(Ordering::Relaxed) >= 1);
 
-        // 8. `target_not_ro_sealed_skip` (register op15 so slot 56 is allowed, then closed D -> non-ro slot 56)
+        // 8. Register op15: `!ro_sealed` `v2` slot 60 is NOW SMC-safe and eligible for
+        //    `native_xfer` / `TailLink` (does NOT increment `target_not_ro_sealed_skip`), while
+        //    closed `!ro_sealed` `v1` slot 61 IS still skipped (`target_not_ro_sealed_skip`)!
         kwir.register_chain_4(
             8u64 << 32,
             0x400u64 | (16u64 << 32),
             32u64 | (16u64 << 16) | (8u64 << 32),
         );
-        // Set block.op = 0 == expected_op and tlb_x gen match so non-ro block executes cleanly.
+        // Set block.op = 0 == expected_op and tlb_x gen match so non-ro v2 block executes cleanly.
         write_u32_shared(cpu_off + 0x80, 0);
+        let nx_before_nr = KWIR_COUNTERS.native_xfer_patched.load(Ordering::Relaxed);
+        let nr_skip_before = KWIR_COUNTERS.target_not_ro_sealed_skip.load(Ordering::Relaxed);
         assert_eq!(call_d(pc_nr, closed_d, 0, 100), (98 << 8) | 64);
+        assert_eq!(
+            KWIR_COUNTERS.target_not_ro_sealed_skip.load(Ordering::Relaxed),
+            nr_skip_before,
+            "!ro_sealed v2 target with reg4 registered must NOT increment target_not_ro_sealed_skip"
+        );
+        assert!(
+            KWIR_COUNTERS.native_xfer_patched.load(Ordering::Relaxed) > nx_before_nr,
+            "!ro_sealed v2 target with reg4 registered must be patched into native_xfer"
+        );
+        assert_eq!(call_d(pc_v1_nr, closed_d, 0, 100), (98 << 8) | 64);
         assert!(KWIR_COUNTERS.target_not_ro_sealed_skip.load(Ordering::Relaxed) >= 1);
 
-        // 9. `irq_break` & `budget_break` on `pc_v1` (not tail-linked, so always reaches host loop)
-        assert_eq!(call_d(pc_v1, closed_d, 1, 100), (100 << 8) | 64);
+        // 9. `irq_break` & `budget_break` on `pc_v1_em1` (not tail-linked, so always reaches host loop)
+        assert_eq!(call_d(pc_v1_em1, closed_d, 1, 100), (100 << 8) | 64);
         assert!(KWIR_COUNTERS.irq_break.load(Ordering::Relaxed) >= 1);
-        assert_eq!(call_d(pc_v1, closed_d, 0, 1), (1 << 8) | 64); // jl=1 < target_ninsn=2
+        assert_eq!(call_d(pc_v1_em1, closed_d, 0, 1), (1 << 8) | 64); // jl=1 < target_ninsn=2
         assert!(KWIR_COUNTERS.budget_break.load(Ordering::Relaxed) >= 1);
 
-        // Verify top-10 miss targets map & summary output.
+        // Verify top-N miss targets map & summary output.
         let maps = lock_or_recover(kwir_stats_maps());
         assert!(maps.taillink_miss_targets.contains_key(&(pc_uncompiled, "xfer_miss_not_compiled")));
         assert!(maps.taillink_miss_targets.contains_key(&(pc_not_kwir, "xfer_hit_not_kwir")));
         assert!(maps.taillink_miss_targets.contains_key(&(pc_nr, "xfer_hit_mem_or_non_ro_blocked")));
         assert!(maps.taillink_miss_targets.contains_key(&(pc_t0, "grow_break")));
-        assert!(maps.taillink_miss_targets.contains_key(&(pc_b, "native_xfer_collision")));
-        assert!(maps.taillink_miss_targets.contains_key(&(pc_v1, "target_is_v1")));
-        assert!(maps.taillink_miss_targets.contains_key(&(pc_nr, "target_not_ro_sealed")));
-        assert!(maps.taillink_miss_targets.contains_key(&(pc_v1, "irq_break")));
-        assert!(maps.taillink_miss_targets.contains_key(&(pc_v1, "budget_break")));
+        assert!(maps.taillink_miss_targets.contains_key(&(pc_c, "native_xfer_collision")));
+        assert!(maps.taillink_miss_targets.contains_key(&(pc_v1_em1, "target_is_v1")));
+        assert!(maps.taillink_miss_targets.contains_key(&(pc_v1_nr, "target_not_ro_sealed")));
+        assert!(maps.taillink_miss_targets.contains_key(&(pc_v1_em1, "irq_break")));
+        assert!(maps.taillink_miss_targets.contains_key(&(pc_v1_em1, "budget_break")));
         drop(maps);
 
         let summary = format_kwir_stats_summary(Some("xfer-test"));
@@ -6237,7 +8086,7 @@ mod tests {
         assert_eq!(call_d(pc_t1), (98 << 8) | 64);
         assert_eq!(call_d(pc_t2), (98 << 8) | 64);
 
-        let idx_t2 = native_xfer_idx(pc_t2);
+        let idx_t2 = native_xfer_set_idx(pc_t2) * NATIVE_XFER_WAYS;
         let nx_before = unsafe { ptr::read(kwir.native_xfer_ptr().add(idx_t2)) };
         assert_ne!(nx_before.target_fn, 0);
         assert!(kwir.known_target_fn(pc_t0).is_some());
@@ -6747,7 +8596,7 @@ mod tests {
     #[test]
     fn kwir_disk_cache_tier1_upgrade_skips_recompilation_on_reload() {
         use super::super::kwir_disk_cache::{
-            flush_pending_async_kwbin_writes, persist_kwbin_sync,
+            flush_pending_async_kwbin_writes, persist_kwbin_sync, try_load_kwbin,
         };
 
         let tmp = tempfile::tempdir().expect("tempdir for kwir tier1 disk cache");
@@ -6902,7 +8751,7 @@ mod tests {
     #[test]
     fn kwir_disk_cache_aslr_shifted_so_hits_disk_and_executes_rebased() {
         use super::super::kwir_disk_cache::{
-            flush_pending_async_kwbin_writes, kwir_disk_cache_stats,
+            flush_pending_async_kwbin_writes, kwir_disk_cache_stats, try_load_kwbin,
         };
 
         let _stats_guard = KwirStatsTestGuard::new(true);
@@ -7208,5 +9057,2021 @@ mod tests {
             try_load_kwbin(&isa_tag2, &raw_sha_non_ro).is_none(),
             "!ro_sealed v2 region must not be persisted to disk cache"
         );
+    }
+
+    #[test]
+    fn atomic_native_slot_packs_and_unpacks_has_side_exit_without_corrupting_meta() {
+        let slot = AtomicNativeSlot::new();
+        assert_eq!(slot.load().func, 0);
+
+        let cases = [
+            (0x1111_2222usize, 1u64, 0u16, false, false, false, false, false, false, 0u16, 0u32),
+            (0x2222_3333usize, 2u64, 0xffffu16, true, true, true, true, true, true, 0xffffu16, 0xdead_beefu32),
+            (0x3333_4444usize, 3u64, 0x1234u16, false, true, false, true, false, true, 0xabcdu16, 0x1234_5678u32),
+            (0x4444_5555usize, 4u64, 0x5678u16, true, false, true, false, true, false, 0x4321u16, 0x8765_4321u32),
+        ];
+
+        for &(
+            func,
+            slot_gen,
+            n_insn,
+            is_region,
+            has_side_exit,
+            no_budget,
+            has_mem,
+            is_hw_mmu,
+            ro_sealed,
+            grow_scale,
+            max_block_off,
+        ) in &cases
+        {
+            let has_intra_loop = is_region && !has_side_exit;
+            slot.store(
+                func,
+                slot_gen,
+                n_insn,
+                is_region,
+                has_side_exit,
+                no_budget,
+                has_mem,
+                is_hw_mmu,
+                ro_sealed,
+                has_intra_loop,
+                grow_scale,
+                max_block_off,
+                false,
+            );
+            let m = slot.load();
+            assert_eq!(m.func, func);
+            assert_eq!(m.n_insn, n_insn);
+            assert_eq!(m.is_region, is_region);
+            assert_eq!(m.has_side_exit, has_side_exit);
+            assert_eq!(m.no_budget, no_budget);
+            assert_eq!(m.has_mem, has_mem);
+            assert_eq!(m.is_hw_mmu, is_hw_mmu);
+            assert_eq!(m.ro_sealed, ro_sealed);
+            assert_eq!(m.has_intra_loop, has_intra_loop);
+            assert_eq!(m.grow_scale, grow_scale);
+            assert_eq!(m.max_block_off, max_block_off);
+
+            // Flipping only `has_side_exit` must change ONLY bit 21 in the packed meta word.
+            let p_orig = AtomicNativeSlot::pack_meta(
+                n_insn,
+                is_region,
+                has_side_exit,
+                no_budget,
+                has_mem,
+                is_hw_mmu,
+                ro_sealed,
+                has_intra_loop,
+                grow_scale,
+            );
+            let p_flip = AtomicNativeSlot::pack_meta(
+                n_insn,
+                is_region,
+                !has_side_exit,
+                no_budget,
+                has_mem,
+                is_hw_mmu,
+                ro_sealed,
+                has_intra_loop,
+                grow_scale,
+            );
+            assert_eq!(p_orig ^ p_flip, 1u64 << 21);
+
+            // Flipping only `has_intra_loop` must change ONLY bit 22 in the packed meta word.
+            let p_loop_flip = AtomicNativeSlot::pack_meta(
+                n_insn,
+                is_region,
+                has_side_exit,
+                no_budget,
+                has_mem,
+                is_hw_mmu,
+                ro_sealed,
+                !has_intra_loop,
+                grow_scale,
+            );
+            assert_eq!(p_orig ^ p_loop_flip, 1u64 << 22);
+        }
+
+        slot.clear();
+        assert_eq!(slot.load().func, 0);
+        assert!(!slot.load().has_side_exit);
+    }
+
+    #[test]
+    fn native_xfer_two_way_places_two_same_set_pcs_and_collides_only_on_third() {
+        let _guard = KwirStatsTestGuard::new(true);
+
+        let mut cfg = Config::new();
+        cfg.shared_memory(true);
+        let engine = Engine::new(&cfg).expect("wasmtime engine");
+        let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).expect("mem0");
+        let mut store = Store::new(&engine, ());
+        let kwir = KwirEngine::new();
+
+        let x_off = 0x1000usize;
+        let cpu_off = 0x2000usize;
+        let cur_entry_off = 0x10usize;
+        let cur_off = 0x18usize;
+        let cur_slot_off = 0x20usize;
+        let grow_thresh_off = 0x24usize;
+        let slot_ref_off = 0x40usize;
+        let xfer_off = 0x1_0000usize;
+
+        kwir.register_chain_1(
+            (xfer_off as u64) | ((cur_slot_off as u64) << 32),
+            (cur_entry_off as u64) | ((cur_off as u64) << 32),
+            (slot_ref_off as u64) | ((grow_thresh_off as u64) << 32),
+        );
+        kwir.register_chain_2(0, 64, 0);
+
+        let write_u32_shared = |off: usize, val: u32| {
+            let ptr = mem0.data().as_ptr().cast::<u8>().cast_mut();
+            unsafe {
+                ptr::write_unaligned(ptr.add(off) as *mut u32, val.to_le());
+            }
+        };
+        let insert_xfer = |pc: u64, tidx: u32| {
+            let xs = (((pc >> 2) ^ (pc >> 13)) as usize) & 2047;
+            let base = cpu_off + xfer_off + xs * 32;
+            let pool_slot_word = 0x8000u64 | u64::from(tidx);
+            let info = (u64::from(tidx) << 48) | (pool_slot_word << 32) | (2u64 << 25) | 1u64;
+            let way0_pc = read_u64_shared(&mem0, base);
+            if way0_pc == 0 || way0_pc == pc {
+                write_u64_shared(&mem0, base, pc);
+                write_u64_shared(&mem0, base + 8, info);
+            } else {
+                write_u64_shared(&mem0, base + 16, pc);
+                write_u64_shared(&mem0, base + 24, info);
+            }
+        };
+        let clear_xfer = |pc: u64| {
+            let xs = (((pc >> 2) ^ (pc >> 13)) as usize) & 2047;
+            let base = cpu_off + xfer_off + xs * 32;
+            if read_u64_shared(&mem0, base) == pc {
+                write_u64_shared(&mem0, base, 0);
+                write_u64_shared(&mem0, base + 8, 0);
+            }
+            if read_u64_shared(&mem0, base + 16) == pc {
+                write_u64_shared(&mem0, base + 16, 0);
+                write_u64_shared(&mem0, base + 24, 0);
+            }
+        };
+
+        let make_single = |start_pc: u64, delta: u64, stop_pc: u64| {
+            let imms = [delta, stop_pc];
+            let insts = [
+                wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+                wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
+                wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1),
+            ];
+            encode_kwir_v2(FLAG_RO_SEALED, &[(&imms, &insts, start_pc, 0x10, 2)])
+        };
+
+        let rd_insts = [
+            wi(IrOp::GetX, IrTy::I64, 2, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::TermIndirect, IrTy::Void, 0, 0, NO_VAL, NO_VAL, 0),
+        ];
+        let rd_wire = encode_kwir_v2(FLAG_RO_SEALED, &[(&[], &rd_insts, 0x7d00_0000, 0x04, 1)]);
+
+        let pc_t0 = 0x7d00_1000u64;
+        let pc_t1 = 0x7d00_2000u64;
+        let pc_a = 0x7d00_3000u64;
+        let set_a = native_xfer_set_idx(pc_a);
+        let base_a = set_a * NATIVE_XFER_WAYS;
+        let same_set = (0u64..131_072)
+            .map(|k| 0x7d01_0000u64 + k * 4)
+            .filter(|&pc| native_xfer_set_idx(pc) == set_a);
+        let mut pcs = Vec::with_capacity(NATIVE_XFER_WAYS + 1);
+        pcs.push(pc_a);
+        pcs.extend(same_set.take(NATIVE_XFER_WAYS));
+        assert_eq!(pcs.len(), NATIVE_XFER_WAYS + 1);
+
+        let comp_d = kwir.compile_and_register_slot(20, &rd_wire).unwrap();
+        let _c21 = kwir.compile_and_register_slot(21, &make_single(pc_t0, 1, 0x7d00_9001)).unwrap();
+        let _c22 = kwir.compile_and_register_slot(22, &make_single(pc_t1, 2, 0x7d00_9002)).unwrap();
+        let mut compiled_targets = Vec::with_capacity(NATIVE_XFER_WAYS + 1);
+        for (i, &pc) in pcs.iter().enumerate() {
+            assert_eq!(native_xfer_set_idx(pc), set_a);
+            let slot = 23 + i as u32;
+            let delta = (i as u64 + 1) * 10;
+            let stop_pc = 0x7d00_9003 + i as u64;
+            let comp = kwir
+                .compile_and_register_slot(slot, &make_single(pc, delta, stop_pc))
+                .unwrap();
+            compiled_targets.push(comp);
+            insert_xfer(pc, slot);
+        }
+
+        insert_xfer(pc_t0, 21);
+        insert_xfer(pc_t1, 22);
+
+        let f_d = kwir
+            .wrap_slot_func(
+                &mut store,
+                mem0.clone(),
+                None,
+                comp_d.block,
+                comp_d.tail_entry,
+                Arc::clone(&comp_d.lease),
+            )
+            .typed::<(i64, i64, i64, i64), i64>(&store)
+            .unwrap();
+
+        let mut call_d = |target_pc: u64, init_x0: u64| -> i64 {
+            write_u64_shared(&mem0, x_off, init_x0);
+            write_u64_shared(&mem0, x_off + 16, target_pc);
+            write_u32_shared(cpu_off + cur_entry_off, 0);
+            write_u32_shared(cpu_off + cur_slot_off, (20u32 << 16) | 0x8014);
+            f_d.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap()
+        };
+
+        let read_nx = |idx: usize| -> TailLink {
+            unsafe { ptr::read(kwir.native_xfer_ptr().add(idx)) }
+        };
+
+        // Fill 2-way inline PIC with T0 and T1.
+        assert_eq!(call_d(pc_t0, 0), (98 << 8) | 64);
+        assert_eq!(call_d(pc_t1, 0), (98 << 8) | 64);
+
+        // First `NATIVE_XFER_WAYS` distinct same-set megamorphic targets fill ways
+        // `0..NATIVE_XFER_WAYS` cleanly with ZERO collisions!
+        for (w, &pc) in pcs.iter().take(NATIVE_XFER_WAYS).enumerate() {
+            let expected_x0 = 5 + (w as u64 + 1) * 10;
+            assert_eq!(call_d(pc, 5), (98 << 8) | 64);
+            assert_eq!(read_u64_shared(&mem0, x_off), expected_x0);
+            for (j, (&j_pc, j_comp)) in pcs
+                .iter()
+                .zip(compiled_targets.iter())
+                .take(w + 1)
+                .enumerate()
+            {
+                assert_eq!(read_nx(base_a + j).target_pc, j_pc);
+                assert_eq!(read_nx(base_a + j).target_fn, j_comp.block.func as usize);
+            }
+            for j in (w + 1)..NATIVE_XFER_WAYS {
+                assert_eq!(read_nx(base_a + j).target_fn, 0);
+            }
+            assert_eq!(
+                KWIR_COUNTERS.native_xfer_collision_skip.load(Ordering::Relaxed),
+                0
+            );
+        }
+
+        // All `NATIVE_XFER_WAYS` ways execute 100% natively without host `xfer`!
+        for &pc in pcs.iter().take(NATIVE_XFER_WAYS) {
+            clear_xfer(pc);
+        }
+        for (w, &pc) in pcs.iter().take(NATIVE_XFER_WAYS).enumerate() {
+            let expected_x0 = 7 + (w as u64 + 1) * 10;
+            assert_eq!(call_d(pc, 7), (98 << 8) | 64);
+            assert_eq!(read_u64_shared(&mem0, x_off), expected_x0);
+        }
+        assert_eq!(
+            KWIR_COUNTERS.native_xfer_collision_skip.load(Ordering::Relaxed),
+            0
+        );
+
+        // `(NATIVE_XFER_WAYS + 1)`-th same-set target -> collides (fill-once preserves all ways)!
+        let pc_overflow = pcs[NATIVE_XFER_WAYS];
+        let expected_overflow_x0 = 5 + (NATIVE_XFER_WAYS as u64 + 1) * 10;
+        assert_eq!(call_d(pc_overflow, 5), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), expected_overflow_x0);
+        for (w, (&w_pc, w_comp)) in pcs
+            .iter()
+            .zip(compiled_targets.iter())
+            .take(NATIVE_XFER_WAYS)
+            .enumerate()
+        {
+            assert_eq!(read_nx(base_a + w).target_pc, w_pc);
+            assert_eq!(read_nx(base_a + w).target_fn, w_comp.block.func as usize);
+        }
+        assert_eq!(
+            KWIR_COUNTERS.native_xfer_collision_skip.load(Ordering::Relaxed),
+            1
+        );
+        let maps = lock_or_recover(kwir_stats_maps());
+        assert_eq!(
+            maps.taillink_miss_targets
+                .get(&(pc_overflow, "native_xfer_collision")),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn v1_taillink_eligibility_accepts_closed_ro_sealed_no_side_exit_and_rejects_side_exit_or_open()
+    {
+        let _guard = KwirStatsTestGuard::new(true);
+
+        let mut cfg = Config::new();
+        cfg.shared_memory(true);
+        let engine = Engine::new(&cfg).expect("wasmtime engine");
+        let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).expect("mem0");
+        let mut store = Store::new(&engine, ());
+        let kwir = KwirEngine::new();
+
+        let x_off = 0x1000usize;
+        let cpu_off = 0x2000usize;
+        let cur_entry_off = 0x10usize;
+        let cur_off = 0x18usize;
+        let cur_slot_off = 0x20usize;
+        let grow_thresh_off = 0x24usize;
+        let slot_ref_off = 0x40usize;
+        let xfer_off = 0x1_0000usize;
+        let block_hits_off = 0x08usize;
+
+        kwir.register_chain_1(
+            (xfer_off as u64) | ((cur_slot_off as u64) << 32),
+            (cur_entry_off as u64) | ((cur_off as u64) << 32),
+            (slot_ref_off as u64) | ((grow_thresh_off as u64) << 32),
+        );
+        kwir.register_chain_2((block_hits_off as u64) << 32, 64, 0);
+
+        let write_u32_shared = |off: usize, val: u32| {
+            let ptr = mem0.data().as_ptr().cast::<u8>().cast_mut();
+            unsafe {
+                ptr::write_unaligned(ptr.add(off) as *mut u32, val.to_le());
+            }
+        };
+        let read_u32_shared = |off: usize| -> u32 {
+            let ptr = mem0.data().as_ptr().cast::<u8>();
+            unsafe { u32::from_le(ptr::read_unaligned(ptr.add(off) as *const u32)) }
+        };
+        let insert_xfer = |pc: u64,
+                           tidx: u32,
+                           pool_slot_word: u64,
+                           entry_m: u32,
+                           boff_div8: u64,
+                           target_ninsn: u32| {
+            let xs = (((pc >> 2) ^ (pc >> 13)) as usize) & 2047;
+            let base = cpu_off + xfer_off + xs * 32;
+            let info = (u64::from(tidx) << 48)
+                | (pool_slot_word << 32)
+                | (u64::from(target_ninsn) << 25)
+                | (u64::from(entry_m) << 20)
+                | boff_div8;
+            let way0_pc = read_u64_shared(&mem0, base);
+            if way0_pc == 0 || way0_pc == pc {
+                write_u64_shared(&mem0, base, pc);
+                write_u64_shared(&mem0, base + 8, info);
+            } else {
+                write_u64_shared(&mem0, base + 16, pc);
+                write_u64_shared(&mem0, base + 24, info);
+            }
+        };
+        let clear_xfer = |pc: u64| {
+            let xs = (((pc >> 2) ^ (pc >> 13)) as usize) & 2047;
+            let base = cpu_off + xfer_off + xs * 32;
+            if read_u64_shared(&mem0, base) == pc {
+                write_u64_shared(&mem0, base, 0);
+                write_u64_shared(&mem0, base + 8, 0);
+            }
+            if read_u64_shared(&mem0, base + 16) == pc {
+                write_u64_shared(&mem0, base + 16, 0);
+                write_u64_shared(&mem0, base + 24, 0);
+            }
+        };
+
+        let make_caller_v2 = |start_pc: u64, target_pc: u64| {
+            let imms = [target_pc];
+            let insts = [wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 0)];
+            encode_kwir_v2(FLAG_RO_SEALED, &[(&imms, &insts, start_pc, 0x04, 1)])
+        };
+
+        let pc_v1_ok = 0x7e00_1000u64;
+        let pc_v1_se = 0x7e00_2000u64;
+        let pc_v1_open = 0x7e00_3000u64;
+        let pc_v1_ph = 0x7e00_4000u64;
+        let pc_v1_has_se = 0x7e00_5000u64;
+        let pc_v1_non_ro = 0x7e00_6000u64;
+        let pc_v1_bad_em = 0x7e00_7000u64;
+        let pc_open_next = 0x7e00_9004u64;
+
+        // 1. Closed `ro_sealed` `!has_side_exit` v1 target (`X0 += 42; goto 0x7e00_9001`).
+        let ok_imms = [42u64, 0x7e00_9001u64];
+        let ok_insts = [
+            wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+            wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
+            wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1),
+        ];
+        let wire_v1_ok = encode_kwir_v1_exact(&ok_insts, &ok_imms, pc_v1_ok, 0, 0, 0, 2, FLAG_RO_SEALED);
+
+        // 2. Closed `ro_sealed` self-refunded `IrOp::SideExit` v1 target (`has_side_exit == false`).
+        let se_imms = [0u64, 0x7e00_9002u64];
+        let se_insts = [
+            wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::Cmp64, IrTy::I32, 0, 0, 1, NO_VAL, 0), // Eq
+            wi(IrOp::SideExit, IrTy::Void, 1, 2, NO_VAL, NO_VAL, 1),
+        ];
+        let wire_v1_se = encode_kwir_v1_exact(&se_insts, &se_imms, pc_v1_se, 0, 0, 0, 3, FLAG_RO_SEALED);
+
+        // 3. Open `ro_sealed` `!has_side_exit` v1 target (`slot_word` bit 15 == 0 -> NOW ACCEPTED!).
+        let open_imms = [7u64, pc_open_next];
+        let wire_v1_open = encode_kwir_v1_exact(&ok_insts, &open_imms, pc_v1_open, 0, 0, 0, 2, FLAG_RO_SEALED);
+
+        // 4. Closed `ro_sealed` `!has_side_exit` v1 target with `FLAG_PARTIAL_HANDBACK` (op 3).
+        let ph_insts = [
+            wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::SetX, IrTy::Void, 1, 0, NO_VAL, NO_VAL, 0),
+        ];
+        let wire_v1_ph = encode_kwir_v1_exact(
+            &ph_insts,
+            &[],
+            pc_v1_ph,
+            0,
+            3,
+            0,
+            4,
+            FLAG_RO_SEALED | FLAG_PARTIAL_HANDBACK,
+        );
+
+        // 5. Rejected v1 targets: `has_side_exit == true`, `!ro_sealed`, and `entry_m != 0`.
+        let has_se_imms = [42u64, 0x7e00_9005u64];
+        let wire_v1_has_se = encode_kwir_v1_exact(&ok_insts, &has_se_imms, pc_v1_has_se, 0, 0, 0, 2, FLAG_RO_SEALED);
+        let non_ro_imms = [42u64, 0x7e00_9006u64];
+        let wire_v1_non_ro = encode_kwir_v1_exact(&ok_insts, &non_ro_imms, pc_v1_non_ro, 0, 0, 0, 2, 0);
+        let bad_em_imms = [42u64, 0x7e00_9007u64];
+        let wire_v1_bad_em = encode_kwir_v1_exact(&ok_insts, &bad_em_imms, pc_v1_bad_em, 0, 0, 0, 2, FLAG_RO_SEALED);
+        let open_next_imms = [100u64, 0x7e00_9998u64];
+        let wire_open_next = encode_kwir_v2(
+            FLAG_RO_SEALED,
+            &[(&open_next_imms, &ok_insts, pc_open_next, 0x10, 2)],
+        );
+
+        let c_caller_ok = kwir.compile_and_register_slot(30, &make_caller_v2(0x7e00_0000, pc_v1_ok)).unwrap();
+        let c_caller_se = kwir.compile_and_register_slot(31, &make_caller_v2(0x7e00_0010, pc_v1_se)).unwrap();
+        let c_caller_open = kwir.compile_and_register_slot(32, &make_caller_v2(0x7e00_0020, pc_v1_open)).unwrap();
+        let c_caller_ph = kwir.compile_and_register_slot(33, &make_caller_v2(0x7e00_0030, pc_v1_ph)).unwrap();
+        let c_caller_has_se = kwir.compile_and_register_slot(42, &make_caller_v2(0x7e00_0040, pc_v1_has_se)).unwrap();
+        let c_caller_non_ro = kwir.compile_and_register_slot(43, &make_caller_v2(0x7e00_0050, pc_v1_non_ro)).unwrap();
+        let c_caller_bad_em = kwir.compile_and_register_slot(44, &make_caller_v2(0x7e00_0060, pc_v1_bad_em)).unwrap();
+
+        let c_v1_ok = kwir.compile_and_register_slot(34, &wire_v1_ok).unwrap();
+        let c_v1_se = kwir.compile_and_register_slot(35, &wire_v1_se).unwrap();
+        let c_v1_open = kwir.compile_and_register_slot(36, &wire_v1_open).unwrap();
+        let c_v1_ph = kwir.compile_and_register_slot(37, &wire_v1_ph).unwrap();
+        let c_v1_has_se = kwir.compile_and_register_slot(38, &wire_v1_has_se).unwrap();
+        let c_v1_non_ro = kwir.compile_and_register_slot(39, &wire_v1_non_ro).unwrap();
+        let c_v1_bad_em = kwir.compile_and_register_slot(40, &wire_v1_bad_em).unwrap();
+        let _c_open_next = kwir.compile_and_register_slot(41, &wire_open_next).unwrap();
+
+        // Mark slot 38 with `has_side_exit = true` to verify the `has_side_exit` rejection gate.
+        {
+            let cell = &kwir.slots.get().unwrap()[38];
+            let m = cell.load();
+            cell.store(
+                m.func,
+                c_v1_has_se.lease.slot_gen,
+                m.n_insn,
+                m.is_region,
+                true,
+                m.no_budget,
+                m.has_mem,
+                m.is_hw_mmu,
+                m.ro_sealed,
+                m.has_intra_loop,
+                m.grow_scale,
+                m.max_block_off,
+                false,
+            );
+            assert!(cell.load().has_side_exit);
+        }
+
+        assert!(!c_v1_ok.block.is_region && c_v1_ok.block.ro_sealed && !c_v1_ok.block.has_side_exit);
+        // Wave-2 `kwemu-clif` self-refunds `v1` `IrOp::SideExit` (never emits legacy `128 + k`),
+        // so `has_side_exit` is `false` and `ro_sealed` `v1` blocks with `SideExit` are
+        // eligible as `TailLink` targets!
+        assert!(!c_v1_se.block.is_region && c_v1_se.block.ro_sealed && !c_v1_se.block.has_side_exit);
+        assert!(!c_v1_open.block.is_region && c_v1_open.block.ro_sealed && !c_v1_open.block.has_side_exit);
+        assert!(!c_v1_ph.block.is_region && c_v1_ph.block.ro_sealed && !c_v1_ph.block.has_side_exit);
+        assert!(!c_v1_non_ro.block.is_region && !c_v1_non_ro.block.ro_sealed);
+        assert!(!c_v1_bad_em.block.is_region && c_v1_bad_em.block.ro_sealed && !c_v1_bad_em.block.has_side_exit);
+
+        insert_xfer(pc_v1_ok, 34, 0x8022, 0, 1, 2);     // CLOSED v1 TermGoto -> ELIGIBLE!
+        insert_xfer(pc_v1_se, 35, 0x8023, 0, 1, 3);     // CLOSED v1 self-refunded SideExit -> ELIGIBLE!
+        insert_xfer(pc_v1_open, 36, 0x0024, 0, 1, 2);   // OPEN   v1 !has_side_exit -> ELIGIBLE!
+        insert_xfer(pc_v1_ph, 37, 0x8025, 0, 1, 4);     // CLOSED v1 partial_handback -> ELIGIBLE!
+        insert_xfer(pc_v1_has_se, 38, 0x8026, 0, 1, 2); // has_side_exit == true -> REJECTED!
+        insert_xfer(pc_v1_non_ro, 39, 0x8027, 0, 1, 2); // !ro_sealed v1 -> REJECTED!
+        insert_xfer(pc_v1_bad_em, 40, 0x8028, 1, 1, 2); // entry_m == 1 != 0 -> REJECTED!
+
+        let wrap = |store: &mut Store<()>, comp: &KwirCompiledResult| {
+            kwir.wrap_slot_func(
+                &mut *store,
+                mem0.clone(),
+                None,
+                comp.block,
+                comp.tail_entry,
+                Arc::clone(&comp.lease),
+            )
+            .typed::<(i64, i64, i64, i64), i64>(&*store)
+            .unwrap()
+        };
+        let f_ok = wrap(&mut store, &c_caller_ok);
+        let f_se = wrap(&mut store, &c_caller_se);
+        // Give `c_caller_open` `grow_scale = 2` on its entry lease so Case 3 also proves
+        // exiting a tail-called open `v1` (`slots[36].grow_scale == 1`) reads `slots[36]`
+        // instead of reusing the caller's stale `cur_grow_scale == 2`.
+        let open_caller_lease = {
+            let mut st = lock_or_recover(&kwir.compiler);
+            st.retain_native_block(
+                c_caller_open.block.func as usize,
+                c_caller_open.block.code_len,
+            );
+            Arc::new(KwirBlockLease {
+                engine: Arc::clone(&kwir),
+                func: c_caller_open.lease.func,
+                slot: c_caller_open.lease.slot,
+                slot_gen: c_caller_open.lease.slot_gen,
+                grow_scale: 2,
+            })
+        };
+        let f_open = kwir
+            .wrap_slot_func(
+                &mut store,
+                mem0.clone(),
+                None,
+                c_caller_open.block,
+                c_caller_open.tail_entry,
+                open_caller_lease,
+            )
+            .typed::<(i64, i64, i64, i64), i64>(&store)
+            .unwrap();
+        let f_ph = wrap(&mut store, &c_caller_ph);
+        let f_has_se = wrap(&mut store, &c_caller_has_se);
+        let f_non_ro = wrap(&mut store, &c_caller_non_ro);
+        let f_bad_em = wrap(&mut store, &c_caller_bad_em);
+
+        // Case 1: Closed `ro_sealed` `!has_side_exit` v1 target IS patched into TailLink + known_targets!
+        write_u64_shared(&mem0, x_off, 100);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (30u32 << 16) | 0x801e);
+        assert_eq!(f_ok.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 142);
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), 0x7e00_9001);
+        assert!(KWIR_COUNTERS.taillink_patched.load(Ordering::Relaxed) >= 1);
+        assert_eq!(kwir.known_target_fn(pc_v1_ok), Some(c_v1_ok.block.func as usize));
+
+        // Clear guest `xfer` and re-run: MUST execute 100% natively via patched TailLink,
+        // updating `*cur_slot_ptr` to v1's slot_word and `*cur_ptr` to `-1`!
+        clear_xfer(pc_v1_ok);
+        write_u64_shared(&mem0, x_off, 200);
+        write_u64_shared(&mem0, cpu_off + cur_off, 0x1234);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (30u32 << 16) | 0x801e);
+        assert_eq!(f_ok.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 242);
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), 0x7e00_9001);
+        assert_eq!(read_u64_shared(&mem0, cpu_off + cur_off) as i64, -1);
+        assert_eq!(read_u32_shared(cpu_off + cur_slot_off), (34u32 << 16) | 0x8022);
+
+        // Case 2: Closed `ro_sealed` `v1` target with self-refunded `IrOp::SideExit` IS
+        // eligible and patched into TailLink + known_targets (refunds `3 - 2 = 1` -> `jl = 98`,
+        // sets `PC = 0x7e00_9002`, and returns code 64 via `v1_tail_links` or 65 if disabled)!
+        let v1_skips_before = KWIR_COUNTERS.target_is_v1_skip.load(Ordering::Relaxed);
+        write_u64_shared(&mem0, x_off, 0); // triggers self-refunded SideExit
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (31u32 << 16) | 0x801f);
+        let expected_se_code = if v1_tail_links_enabled() { 64 } else { 65 };
+        assert_eq!(
+            f_se.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap(),
+            (98 << 8) | expected_se_code
+        );
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), 0x7e00_9002);
+        assert_eq!(KWIR_COUNTERS.taillink_patched.load(Ordering::Relaxed), 2);
+        assert_eq!(KWIR_COUNTERS.target_is_v1_skip.load(Ordering::Relaxed), v1_skips_before);
+        assert_eq!(kwir.known_target_fn(pc_v1_se), Some(c_v1_se.block.func as usize));
+
+        // Clear `xfer`: since TailLink WAS patched, caller executes `v1_se` 100% natively!
+        clear_xfer(pc_v1_se);
+        write_u64_shared(&mem0, x_off, 0);
+        write_u64_shared(&mem0, cpu_off + cur_off, 0x1234);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (31u32 << 16) | 0x801f);
+        assert_eq!(
+            f_se.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap(),
+            (98 << 8) | expected_se_code
+        );
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), 0x7e00_9002);
+        assert_eq!(read_u32_shared(cpu_off + cur_slot_off), (35u32 << 16) | 0x8023);
+
+        // Case 3: Open `ro_sealed` `!has_side_exit` v1 target (`(slot_word & 0x8000) == 0`) IS
+        // NOW accepted into TailLink + known_targets, executes 100% natively with `*cur_slot_ptr`
+        // preserving bit 15 == 0, uses `slots[36].grow_scale` (`2`, NOT caller's `1`) on open
+        // exit growth accounting, and unlinks cleanly when `free_slot(36)` runs!
+        let v1_skips_before_open = KWIR_COUNTERS.target_is_v1_skip.load(Ordering::Relaxed);
+        write_u64_shared(&mem0, x_off, 10);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (32u32 << 16) | 0x8020);
+        assert_eq!(f_open.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 17);
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), pc_open_next);
+        assert_eq!(KWIR_COUNTERS.taillink_patched.load(Ordering::Relaxed), 3);
+        assert_eq!(KWIR_COUNTERS.target_is_v1_skip.load(Ordering::Relaxed), v1_skips_before_open);
+        assert_eq!(kwir.known_target_fn(pc_v1_open), Some(c_v1_open.block.func as usize));
+
+        // Clear `xfer`: caller executes open `v1` 100% natively via patched TailLink, writing
+        // `-1` to `*cur_ptr` and `(36 << 16) | 0x0024` (open!) to `*cur_slot_ptr`!
+        clear_xfer(pc_v1_open);
+        write_u64_shared(&mem0, x_off, 20);
+        write_u64_shared(&mem0, cpu_off + cur_off, 0x1234);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (32u32 << 16) | 0x8020);
+        assert_eq!(f_open.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 27);
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), pc_open_next);
+        assert_eq!(read_u64_shared(&mem0, cpu_off + cur_off) as i64, -1);
+        assert_eq!(read_u32_shared(cpu_off + cur_slot_off), (36u32 << 16) | 0x0024);
+
+        // Verify open `v1` exit-growth accounting loads `slots[36].grow_scale` (`1`) instead of
+        // caller `slot 32`'s stale `cur_grow_scale` (`2`): with `gth = 10`, `need = 10 * 1 = 10`
+        // (stale `cur_grow_scale = 2` would give `need = 20`).
+        // - `hits = 8 -> 9 < 10`: chains cleanly into `slot 41` (+100) without patching open `v1`'s TailLink.
+        // - `hits = 9 -> 10 >= 10`: triggers `grow_break` at `pc_open_next` (`X0 == 17`).
+        assert_eq!(kwir.slots.get().unwrap()[36].load().grow_scale, 1);
+        insert_xfer(pc_open_next, 41, 0x8029, 0, 0x20, 2);
+        write_u32_shared(cpu_off + grow_thresh_off, 10);
+        write_u32_shared(cpu_off + (0x20 * 8) + block_hits_off, 8);
+        write_u64_shared(&mem0, x_off, 10);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (32u32 << 16) | 0x8020);
+        assert_eq!(f_open.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (96 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 117);
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), 0x7e00_9998);
+        assert_eq!(KWIR_COUNTERS.taillink_patched.load(Ordering::Relaxed), 3);
+
+        write_u32_shared(cpu_off + (0x20 * 8) + block_hits_off, 9);
+        write_u64_shared(&mem0, x_off, 10);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (32u32 << 16) | 0x8020);
+        assert_eq!(f_open.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 17);
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), pc_open_next);
+
+        // Simulate open `v1` growing into a `v2` region and freeing its old slot: `unlink_slot_locked`
+        // MUST clear the incoming TailLink and remove `pc_v1_open` from `known_targets`!
+        kwir.free_slot(36);
+        assert_eq!(kwir.known_target_fn(pc_v1_open), None);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (32u32 << 16) | 0x8020);
+        assert_eq!(f_open.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (100 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), pc_v1_open);
+
+        // Case 4: Closed `ro_sealed` `!has_side_exit` v1 target with `partial_handback` (code 3)
+        // tail-called from `v2` exits cleanly with code 3, `*cur_ptr == -1`, and `*cur_slot_ptr == v1_ph`!
+        write_u64_shared(&mem0, x_off, 0x5555);
+        write_u64_shared(&mem0, x_off + 8, 0);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (33u32 << 16) | 0x8021);
+        assert_eq!(f_ph.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (96 << 8) | 3);
+        assert_eq!(read_u64_shared(&mem0, x_off + 8), 0x5555);
+        assert_eq!(KWIR_COUNTERS.taillink_patched.load(Ordering::Relaxed), 4);
+
+        clear_xfer(pc_v1_ph);
+        write_u64_shared(&mem0, x_off, 0x7777);
+        write_u64_shared(&mem0, x_off + 8, 0);
+        write_u64_shared(&mem0, cpu_off + cur_off, 0x1234);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (33u32 << 16) | 0x8021);
+        assert_eq!(f_ph.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (96 << 8) | 3);
+        assert_eq!(read_u64_shared(&mem0, x_off + 8), 0x7777);
+        assert_eq!(read_u64_shared(&mem0, cpu_off + cur_off) as i64, -1);
+        assert_eq!(read_u32_shared(cpu_off + cur_slot_off), (37u32 << 16) | 0x8025);
+
+        // Case 5a: `ro_sealed` v1 target with `has_side_exit == true` MUST be rejected!
+        let v1_skips_before_se = KWIR_COUNTERS.target_is_v1_skip.load(Ordering::Relaxed);
+        write_u64_shared(&mem0, x_off, 10);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (42u32 << 16) | 0x802a);
+        assert_eq!(f_has_se.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 52);
+        assert_eq!(KWIR_COUNTERS.taillink_patched.load(Ordering::Relaxed), 4);
+        assert_eq!(KWIR_COUNTERS.target_is_v1_skip.load(Ordering::Relaxed), v1_skips_before_se + 1);
+        assert_eq!(kwir.known_target_fn(pc_v1_has_se), None);
+        clear_xfer(pc_v1_has_se);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (42u32 << 16) | 0x802a);
+        assert_eq!(f_has_se.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (100 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), pc_v1_has_se);
+
+        // Case 5b: `!ro_sealed` v1 target MUST be rejected!
+        let non_ro_skips_before = KWIR_COUNTERS.target_not_ro_sealed_skip.load(Ordering::Relaxed);
+        write_u64_shared(&mem0, x_off, 10);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (43u32 << 16) | 0x802b);
+        assert_eq!(f_non_ro.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 52);
+        assert_eq!(KWIR_COUNTERS.taillink_patched.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            KWIR_COUNTERS.target_not_ro_sealed_skip.load(Ordering::Relaxed),
+            non_ro_skips_before + 1
+        );
+        assert_eq!(kwir.known_target_fn(pc_v1_non_ro), None);
+        clear_xfer(pc_v1_non_ro);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (43u32 << 16) | 0x802b);
+        assert_eq!(f_non_ro.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (100 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), pc_v1_non_ro);
+
+        // Case 5c: `ro_sealed` `!has_side_exit` v1 target with `entry_m != 0` MUST be rejected!
+        let v1_skips_before_em = KWIR_COUNTERS.target_is_v1_skip.load(Ordering::Relaxed);
+        write_u64_shared(&mem0, x_off, 10);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (44u32 << 16) | 0x802c);
+        assert_eq!(f_bad_em.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 52);
+        assert_eq!(KWIR_COUNTERS.taillink_patched.load(Ordering::Relaxed), 4);
+        assert_eq!(KWIR_COUNTERS.target_is_v1_skip.load(Ordering::Relaxed), v1_skips_before_em + 1);
+        assert_eq!(kwir.known_target_fn(pc_v1_bad_em), None);
+        clear_xfer(pc_v1_bad_em);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (44u32 << 16) | 0x802c);
+        assert_eq!(f_bad_em.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100)).unwrap(), (100 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), pc_v1_bad_em);
+    }
+
+    #[test]
+    fn kwir_non_ro_sealed_v2_taillink_native_execution_and_smc_stale_bail() {
+        let _guard = KwirStatsTestGuard::new(true);
+
+        let mut cfg = Config::new();
+        cfg.shared_memory(true);
+        let engine = Engine::new(&cfg).expect("wasmtime engine");
+        let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).expect("mem0");
+        let mut store = Store::new(&engine, ());
+        let kwir = KwirEngine::new();
+
+        let x_off = 0x1000usize;
+        let cpu_off = 0x2000usize;
+        let cur_entry_off = 0x10usize;
+        let cur_off = 0x18usize;
+        let cur_slot_off = 0x20usize;
+        let grow_thresh_off = 0x24usize;
+        let slot_ref_off = 0x40usize;
+        let xfer_off = 0x1_0000usize;
+
+        kwir.register_chain_1(
+            (xfer_off as u64) | ((cur_slot_off as u64) << 32),
+            (cur_entry_off as u64) | ((cur_off as u64) << 32),
+            (slot_ref_off as u64) | ((grow_thresh_off as u64) << 32),
+        );
+        kwir.register_chain_2(0, 64, 0);
+        // Register op 15 (`reg4`): sizeof_block=32, block_op_off=0, block_tgen_off=8,
+        // tlb_x_off=0x400, xtlb_sets=16, sizeof_xtlb=16, xtlb_gen_off=8.
+        kwir.register_chain_4(
+            8u64 << 32,
+            0x400u64 | (16u64 << 32),
+            32u64 | (16u64 << 16) | (8u64 << 32),
+        );
+
+        let write_u32_shared = |off: usize, val: u32| {
+            let ptr = mem0.data().as_ptr().cast::<u8>().cast_mut();
+            unsafe {
+                ptr::write_unaligned(ptr.add(off) as *mut u32, val.to_le());
+            }
+        };
+        let insert_xfer = |pc: u64, tidx: u32, target_ninsn: u32| {
+            let xs = (((pc >> 2) ^ (pc >> 13)) as usize) & 2047;
+            let base = cpu_off + xfer_off + xs * 32;
+            let pool_slot_word = 0x8000u64 | u64::from(tidx);
+            let info = (u64::from(tidx) << 48)
+                | (pool_slot_word << 32)
+                | (u64::from(target_ninsn) << 25)
+                | 1u64;
+            write_u64_shared(&mem0, base, pc);
+            write_u64_shared(&mem0, base + 8, info);
+        };
+        let clear_xfer = |pc: u64| {
+            let xs = (((pc >> 2) ^ (pc >> 13)) as usize) & 2047;
+            let base = cpu_off + xfer_off + xs * 32;
+            write_u64_shared(&mem0, base, 0);
+            write_u64_shared(&mem0, base + 8, 0);
+        };
+
+        let pc_caller = 0x7f00_0000u64;
+        let pc_nr_target = 0x7f00_1000u64;
+        let pc_stop = 0x7f00_9000u64;
+
+        // Closed `ro_sealed` v2 caller jumping to `!ro_sealed` v2 target.
+        let caller_imms = [pc_nr_target];
+        let caller_insts = [wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 0)];
+        let caller_wire = encode_kwir_v2(
+            FLAG_RO_SEALED,
+            &[(&caller_imms, &caller_insts, pc_caller, 0x04, 1)],
+        );
+
+        // `!ro_sealed` v2 target with `expected_op = 0x1122_3344` at `block_off = 0x80`.
+        let tgt_imms = [33u64, pc_stop];
+        let tgt_insts = [
+            wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+            wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
+            wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1),
+        ];
+        let tgt_wire = encode_kwir_v2_ex(
+            0, // NOT ro_sealed
+            0,
+            cur_entry_off as u32,
+            cur_off as u32,
+            &[V2MemberSpec {
+                mflags: 0,
+                imms: &tgt_imms,
+                insts: &tgt_insts,
+                start_pc: pc_nr_target,
+                end_pc_off: 0x08,
+                n_insn: 2,
+                handback_op: 0,
+                expected_op: 0x1122_3344,
+                block_off: 0x80,
+            }],
+        );
+
+        let c_caller = kwir.compile_and_register_slot(40, &caller_wire).unwrap();
+        let c_tgt = kwir.compile_and_register_slot(41, &tgt_wire).unwrap();
+        assert!(c_tgt.block.is_region && !c_tgt.block.ro_sealed);
+        insert_xfer(pc_nr_target, 41, 2);
+
+        let f_caller = kwir
+            .wrap_slot_func(
+                &mut store,
+                mem0.clone(),
+                None,
+                c_caller.block,
+                c_caller.tail_entry,
+                Arc::clone(&c_caller.lease),
+            )
+            .typed::<(i64, i64, i64, i64), i64>(&store)
+            .unwrap();
+
+        // 1. Fresh block.op == expected_op (0x1122_3344): patches TailLink + known_targets!
+        write_u32_shared(cpu_off + 0x80, 0x1122_3344);
+        write_u64_shared(&mem0, x_off, 100);
+        write_u64_shared(&mem0, x_off + 256, pc_caller);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (40u32 << 16) | 0x8028);
+        assert_eq!(
+            f_caller
+                .call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap(),
+            (98 << 8) | 64
+        );
+        assert_eq!(read_u64_shared(&mem0, x_off), 133);
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), pc_stop);
+        assert!(KWIR_COUNTERS.taillink_patched.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            kwir.known_target_fn(pc_nr_target),
+            Some(c_tgt.block.func as usize)
+        );
+
+        // 2. Clear host `xfer`: executes 100% natively via patched TailLink into `!ro_sealed` v2!
+        clear_xfer(pc_nr_target);
+        write_u64_shared(&mem0, x_off, 200);
+        write_u64_shared(&mem0, x_off + 256, pc_caller);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (40u32 << 16) | 0x8028);
+        assert_eq!(
+            f_caller
+                .call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap(),
+            (98 << 8) | 64
+        );
+        assert_eq!(read_u64_shared(&mem0, x_off), 233);
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), pc_stop);
+
+        // 3. SMC invalidation (`block.op != expected_op`): tail-linked `!ro_sealed` target
+        //    MUST detect staleness on entry, refund `n_insn = 2`, and bail with `stop66`!
+        write_u32_shared(cpu_off + 0x80, 0xdead_beef);
+        write_u64_shared(&mem0, x_off, 300);
+        write_u64_shared(&mem0, x_off + 256, pc_caller);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (40u32 << 16) | 0x8028);
+        assert_eq!(
+            f_caller
+                .call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap(),
+            (100 << 8) | 66
+        );
+        assert_eq!(
+            read_u64_shared(&mem0, x_off),
+            300,
+            "stale !ro_sealed v2 target must NOT execute guest body"
+        );
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), pc_nr_target);
+    }
+
+    #[test]
+    fn kwir_stats_time_breakdown_and_top50_per_pc_timing() {
+        let _guard = KwirStatsTestGuard::new(true);
+
+        let mut cfg = Config::new();
+        cfg.shared_memory(true);
+        let engine = Engine::new(&cfg).expect("wasmtime engine");
+        let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).expect("mem0");
+        let mut store = Store::new(&engine, ());
+        let kwir = KwirEngine::new();
+
+        let x_off = 0x1000usize;
+        let cpu_off = 0x2000usize;
+        let cur_entry_off = 0x10usize;
+        let cur_off = 0x18usize;
+        let cur_slot_off = 0x20usize;
+        let grow_thresh_off = 0x24usize;
+        let slot_ref_off = 0x40usize;
+        let xfer_off = 0x1_0000usize;
+
+        kwir.register_chain_1(
+            (xfer_off as u64) | ((cur_slot_off as u64) << 32),
+            (cur_entry_off as u64) | ((cur_off as u64) << 32),
+            (slot_ref_off as u64) | ((grow_thresh_off as u64) << 32),
+        );
+        kwir.register_chain_2(0, 64, 0);
+
+        let write_u32_shared = |off: usize, val: u32| {
+            let ptr = mem0.data().as_ptr().cast::<u8>().cast_mut();
+            unsafe {
+                ptr::write_unaligned(ptr.add(off) as *mut u32, val.to_le());
+            }
+        };
+        let insert_xfer = |pc: u64, tidx: u32, pool_slot_word: u64, target_ninsn: u32| {
+            let xs = (((pc >> 2) ^ (pc >> 13)) as usize) & 2047;
+            let base = cpu_off + xfer_off + xs * 32;
+            let info = (u64::from(tidx) << 48)
+                | (pool_slot_word << 32)
+                | (u64::from(target_ninsn) << 25)
+                | 1u64;
+            write_u64_shared(&mem0, base, pc);
+            write_u64_shared(&mem0, base + 8, info);
+        };
+
+        let pc_a = 0x7a50_0000u64;
+        let pc_b = 0x7a50_1000u64;
+        let pc_stop = 0x7a50_9000u64;
+
+        // Open v2 region A (n_insn = 3) -> host chains to open v1 block B (n_insn = 5) -> stop.
+        let imms_a = [1u64, pc_b];
+        let insts_a = [
+            wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+            wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
+            wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1),
+        ];
+        let wire_a = encode_kwir_v2(FLAG_RO_SEALED, &[(&imms_a, &insts_a, pc_a, 0x0c, 3)]);
+        let imms_b = [2u64, pc_stop];
+        let wire_b = encode_kwir_v1_exact(&insts_a, &imms_b, pc_b, 0, 0, 0, 5, FLAG_RO_SEALED);
+
+        let comp_a = kwir.compile_and_register_slot(60, &wire_a).unwrap();
+        let _comp_b = kwir.compile_and_register_slot(61, &wire_b).unwrap();
+        // Open v1 target (bit 15 == 0) so A -> B stays as a host-chained hop for every call.
+        insert_xfer(pc_b, 61, 0x003d, 5);
+
+        let f_a = kwir
+            .wrap_slot_func(
+                &mut store,
+                mem0.clone(),
+                None,
+                comp_a.block,
+                comp_a.tail_entry,
+                Arc::clone(&comp_a.lease),
+            )
+            .typed::<(i64, i64, i64, i64), i64>(&store)
+            .unwrap();
+
+        for _ in 0..4 {
+            write_u64_shared(&mem0, x_off, 10);
+            write_u64_shared(&mem0, x_off + 256, pc_a);
+            write_u32_shared(cpu_off + cur_entry_off, 0);
+            write_u32_shared(cpu_off + cur_slot_off, (60u32 << 16) | 0x803c);
+            assert_eq!(
+                f_a.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                    .unwrap(),
+                (95 << 8) | 64
+            );
+            assert_eq!(read_u64_shared(&mem0, x_off), 13);
+        }
+
+        // Call #1 host-chains A (3 insns) -> B (5 insns) and patches the native
+        // TailLink into open `ro_sealed` v1 target B; calls #2..#4 execute A -> B
+        // natively in one hop (3 + 5 = 8 insns attributed to entry A).
+        assert!(KWIR_COUNTERS.total_guest_insns.load(Ordering::Relaxed) >= 32);
+        assert!(KWIR_COUNTERS.compile_ns.load(Ordering::Relaxed) > 0);
+        {
+            let maps = lock_or_recover(kwir_stats_maps());
+            let entry_a = maps
+                .time_sites
+                .get(&(pc_a, 60, true, true, 3))
+                .expect("time_sites must contain v2 entry PC A with resolved n_insn=3");
+            assert_eq!(entry_a.0, 4);
+            assert_eq!(entry_a.2, 27);
+
+            let entry_b = maps
+                .time_sites
+                .get(&(pc_b, 61, false, true, 5))
+                .expect("time_sites must contain host-chained v1 target PC B with n_insn=5");
+            assert_eq!(entry_b.0, 1);
+            assert_eq!(entry_b.2, 5);
+        }
+
+        let summary = format_kwir_stats_summary(Some("timing-test"));
+        assert!(summary.contains("time_breakdown: wall_ms="));
+        assert!(summary.contains("native_jit_ms="));
+        assert!(summary.contains("host_loop_ms="));
+        assert!(summary.contains("compile_ms="));
+        assert!(summary.contains("wasm_kernel_interp_ms="));
+        assert!(summary.contains("total_guest_insns="));
+        assert!(summary.contains("avg_ns_per_insn="));
+        assert!(summary.contains("top-50 hottest PCs by native time:"));
+        assert!(summary.contains("pc=0x000000007a500000 slot=60 is_region=true ro_sealed=true n_insn=3 calls=4 guest_insns=27"));
+        assert!(summary.contains("pc=0x000000007a501000 slot=61 is_region=false ro_sealed=true n_insn=5 calls=1 guest_insns=5"));
+        assert!(summary.contains("ns_per_insn="));
+        assert!(summary.contains("pct_of_process="));
+
+        // Reset must clear time_sites and timing counters while keeping fn_wire_meta.
+        reset_kwir_stats();
+        assert_eq!(KWIR_COUNTERS.total_guest_insns.load(Ordering::Relaxed), 0);
+        assert_eq!(KWIR_COUNTERS.native_jit_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(KWIR_COUNTERS.host_loop_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(KWIR_COUNTERS.compile_ns.load(Ordering::Relaxed), 0);
+        assert!(lock_or_recover(kwir_stats_maps()).time_sites.is_empty());
+    }
+
+    #[test]
+    fn kwir_grow_scale_chain_loop_clamped_to_two() {
+        let mut cfg = Config::new();
+        cfg.shared_memory(true);
+        let engine = Engine::new(&cfg).expect("wasmtime engine");
+        let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).expect("mem0");
+        let mut store = Store::new(&engine, ());
+        let kwir = KwirEngine::new();
+
+        let x_off = 0x1000usize;
+        let cpu_off = 0x2000usize;
+        let cur_entry_off = 0x10usize;
+        let cur_off = 0x18usize;
+        let cur_slot_off = 0x20usize;
+        let grow_thresh_off = 0x24usize;
+        let slot_ref_off = 0x40usize;
+        let xfer_off = 0x1_0000usize;
+        let block_hits_off = 0x08usize;
+
+        kwir.register_chain_1(
+            (xfer_off as u64) | ((cur_slot_off as u64) << 32),
+            (cur_entry_off as u64) | ((cur_off as u64) << 32),
+            (slot_ref_off as u64) | ((grow_thresh_off as u64) << 32),
+        );
+        kwir.register_chain_2((block_hits_off as u64) << 32, 64, 0);
+
+        let write_u32_shared = |off: usize, val: u32| {
+            let ptr = mem0.data().as_ptr().cast::<u8>().cast_mut();
+            unsafe {
+                ptr::write_unaligned(ptr.add(off) as *mut u32, val.to_le());
+            }
+        };
+
+        // Build an 8-member v2 region (`wire_len > 2 KiB` or `n_members >= 6`) whose raw
+        // `kwir_grow_scale` is >= 4, and verify the chain loop clamps `eff_grow_scale` to `<= 2`!
+        let pc_target = 0x7a60_5000u64;
+        let pc_stop = 0x7a60_9000u64;
+        let mut step_imms = Vec::new();
+        let mut step_insts = Vec::new();
+        for m in 0..8u64 {
+            let next = if m == 7 {
+                pc_target
+            } else {
+                0x7a60_0000 + (m + 1) * 0x10
+            };
+            step_imms.push([1u64, next]);
+            step_insts.push([
+                wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+                wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
+                wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1),
+            ]);
+        }
+        let members: Vec<TestV2Member<'_>> = (0..8usize)
+            .map(|m| {
+                (
+                    step_imms[m].as_slice(),
+                    step_insts[m].as_slice(),
+                    0x7a60_0000 + (m as u64) * 0x10,
+                    0x10u16,
+                    2u16,
+                )
+            })
+            .collect();
+        let open_wire = encode_kwir_v2(FLAG_RO_SEALED, &members);
+        let raw_scale = kwir_grow_scale(open_wire.len(), 8);
+        assert!(raw_scale >= 2);
+        // Simulate a large `grow_scale = 8` on the open slot to test clamping to `2`.
+        let comp_open = kwir.compile_and_register_slot(65, &open_wire).unwrap();
+        let mut comp_open_lease = KwirBlockLease {
+            engine: Arc::clone(&kwir),
+            func: comp_open.lease.func,
+            slot: comp_open.lease.slot,
+            slot_gen: comp_open.lease.slot_gen,
+            grow_scale: 8,
+        };
+        {
+            let mut st = lock_or_recover(&kwir.compiler);
+            st.retain_native_block(comp_open.block.func as usize, comp_open.block.code_len);
+        }
+        comp_open_lease.grow_scale = 8;
+        let lease_arc = Arc::new(comp_open_lease);
+
+        let tgt_imms = [99u64, pc_stop];
+        let tgt_wire = encode_kwir_v2(
+            FLAG_RO_SEALED,
+            &[(&tgt_imms, &step_insts[0], pc_target, 0x10, 2)],
+        );
+        let _comp_tgt = kwir.compile_and_register_slot(66, &tgt_wire).unwrap();
+
+        let xs = (((pc_target >> 2) ^ (pc_target >> 13)) as usize) & 2047;
+        let xbase = cpu_off + xfer_off + xs * 32;
+        let info = (66u64 << 48) | (0x8042u64 << 32) | (2u64 << 25) | 0x20u64;
+        write_u64_shared(&mem0, xbase, pc_target);
+        write_u64_shared(&mem0, xbase + 8, info);
+
+        let f_open = kwir
+            .wrap_slot_func(
+                &mut store,
+                mem0.clone(),
+                None,
+                comp_open.block,
+                comp_open.tail_entry,
+                lease_arc,
+            )
+            .typed::<(i64, i64, i64, i64), i64>(&store)
+            .unwrap();
+
+        // With `gth = 10` and `chain_grow_shift = 0`:
+        // - Clamped `eff_grow_scale = 2` -> `need = 10 * 2 = 20` (unclamped would be 80!).
+        // - Start `hits = 19`: next hit increments to `20 >= 20`, so chain loop MUST break out
+        //   at `pc_target` instead of chaining into slot 66!
+        write_u32_shared(cpu_off + grow_thresh_off, 10);
+        write_u32_shared(cpu_off + (0x20 * 8) + block_hits_off, 19);
+        write_u64_shared(&mem0, x_off, 0);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (65u32 << 16) | 0x0001); // open slot 1
+        let ret = f_open
+            .call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+            .unwrap();
+        assert_eq!(ret, (86 << 8) | 64); // 7 internal hops * 2 = 14 consumed; did NOT chain to slot 66
+        assert_eq!(read_u64_shared(&mem0, x_off), 8); // 8 * 1, did NOT add 99 from slot 66
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), pc_target);
+    }
+
+    #[test]
+    fn kwir_prelink_range_populates_v2_and_cross_region_ras_ret_link() {
+        // Verify Wave-8 defaults: `DEFAULT_TIER1_HOT_THRESHOLD == 128` (DAGs 4× = 512) and
+        // `kwir_grow_scale` no longer forces a `.max(2)` floor on small `<= 1 KiB` regions.
+        assert_eq!(DEFAULT_TIER1_HOT_THRESHOLD, 128);
+        assert_eq!(kwir_grow_scale(512, 1), 1);
+        assert_eq!(kwir_grow_scale(1024, 5), 1);
+        assert_eq!(kwir_grow_scale(512, 6), 2);
+        assert_eq!(kwir_grow_scale(512, 16), 4);
+
+        const FL_W32: u8 = 1 << 3;
+        const FL_SIGNED: u8 = 1 << 4;
+
+        let mut cfg = Config::new();
+        cfg.shared_memory(true);
+        let engine = Engine::new(&cfg).expect("wasmtime engine");
+        let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).expect("mem0");
+        let mut store = Store::new(&engine, ());
+        let kwir = KwirEngine::new();
+        kwir.set_no_grow(true);
+
+        let x_off = 0x1000usize;
+        let cpu_off = 0x2000usize;
+        let cur_entry_off = 0x10usize;
+        let cur_off = 0x18usize;
+        let cur_slot_off = 0x20usize;
+        let grow_thresh_off = 0x24usize;
+        let slot_ref_off = 0x40usize;
+        let xfer_off = 0x1_0000usize;
+        kwir.register_chain_1(
+            (xfer_off as u64) | ((cur_slot_off as u64) << 32),
+            (cur_entry_off as u64) | ((cur_off as u64) << 32),
+            (slot_ref_off as u64) | ((grow_thresh_off as u64) << 32),
+        );
+        kwir.register_chain_2(0, 64, 0);
+
+        let write_u32_shared = |off: usize, val: u32| {
+            let ptr = mem0.data().as_ptr().cast::<u8>().cast_mut();
+            unsafe {
+                ptr::write_unaligned(ptr.add(off) as *mut u32, val.to_le());
+            }
+        };
+        let read_u32_shared = |off: usize| -> u32 {
+            let ptr = mem0.data().as_ptr().cast::<u8>();
+            unsafe { u32::from_le(ptr::read_unaligned(ptr.add(off) as *const u32)) }
+        };
+
+        let pc_caller_m0 = 0x7b10_0000u64;
+        let pc_caller_m1 = 0x7b10_0010u64;
+        let pc_cont = 0x7b10_0020u64; // ret_pc = pc_caller_m1 + end_pc_off (0x10)
+        let pc_callee = 0x7b10_2000u64;
+        let pc_done = 0x7b10_9999u64;
+
+        // 1. Continuation v2 region at `pc_cont` (slot 71): X0 += 100; goto pc_done
+        let cont_imms = [100u64, pc_done];
+        let cont_insts = [
+            wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+            wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
+            wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1),
+        ];
+        let cont_wire = encode_kwir_v2(FLAG_RO_SEALED, &[(&cont_imms, &cont_insts, pc_cont, 0x10, 2)]);
+        let comp_cont = kwir.compile_and_register_slot(71, &cont_wire).unwrap();
+
+        // 2. Callee v2 region at `pc_callee` (slot 72): X0 += 7; RET X30 (`FL_SIGNED` -> pops RAS!)
+        let callee_imms = [7u64];
+        let mut ret_inst = wi(IrOp::TermIndirect, IrTy::Void, 0, 4, NO_VAL, NO_VAL, 0);
+        ret_inst.fl = FL_SIGNED;
+        let callee_insts = [
+            wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+            wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
+            wi(IrOp::GetX, IrTy::I64, 30, NO_VAL, NO_VAL, NO_VAL, 0),
+            ret_inst,
+        ];
+        let callee_wire = encode_kwir_v2(
+            FLAG_RO_SEALED,
+            &[(&callee_imms, &callee_insts, pc_callee, 0x10, 3)],
+        );
+        let comp_callee = kwir.compile_and_register_slot(72, &callee_wire).unwrap();
+
+        // Populate `known_targets` for both `pc_cont` and `pc_callee` BEFORE compiling `caller`.
+        kwir.record_links_and_known(
+            &[],
+            &[
+                (
+                    pc_cont,
+                    71,
+                    comp_cont.block.func as usize,
+                    0,
+                    2,
+                    (71u32 << 16) | 0x8047,
+                ),
+                (
+                    pc_callee,
+                    72,
+                    comp_callee.block.func as usize,
+                    0,
+                    3,
+                    (72u32 << 16) | 0x8048,
+                ),
+            ],
+        );
+
+        // 3. Compile a closed 2-member `v2` caller (`n_members == 2 < 32`) with `no_grow = true`:
+        //    M0 (`pc_caller_m0`): X0 += 1; goto M1 (`pc_caller_m1`)
+        //    M1 (`pc_caller_m1`): X30 = pc_cont; BL pc_callee (`TermGoto` with `FL_W32` ->
+        //      allocates a static cross-region RAS `ret_link` for `pc_cont` AND a static
+        //      `TailLink` for `pc_callee`!)
+        let m0_imms = [1u64, pc_caller_m1];
+        let m0_insts = [
+            wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+            wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
+            wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1),
+        ];
+        let m1_imms = [pc_cont, pc_callee];
+        let mut bl_goto = wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1);
+        bl_goto.fl = FL_W32;
+        let m1_insts = [
+            wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::SetX, IrTy::Void, 30, 0, NO_VAL, NO_VAL, 0),
+            bl_goto,
+        ];
+        let caller_wire = encode_kwir_v2(
+            FLAG_RO_SEALED,
+            &[
+                (&m0_imms, &m0_insts, pc_caller_m0, 0x10, 2),
+                (&m1_imms, &m1_insts, pc_caller_m1, 0x10, 2),
+            ],
+        );
+        let comp_caller = kwir.compile_and_register_slot(70, &caller_wire).unwrap();
+        assert!(comp_caller.block.is_region && comp_caller.block.n_members == 2);
+
+        // Verify compile-time `prelink_range` populated BOTH outgoing links:
+        // slot 70 -> slot 72 (`pc_callee`) AND slot 70 -> slot 71 (cross-region RAS `ret_link` for `pc_cont`)!
+        {
+            let st = lock_or_recover(&kwir.compiler);
+            let outgoing = st
+                .slot_outgoing_targets
+                .get(&70)
+                .expect("slot 70 must have prelinked outgoing targets");
+            assert!(
+                outgoing.iter().any(|&(tidx, _)| tidx == 72),
+                "prelink_range must populate outgoing TailLink to callee slot 72"
+            );
+            assert!(
+                outgoing.iter().any(|&(tidx, _)| tidx == 71),
+                "prelink_range must populate cross-region RAS ret_link to continuation slot 71"
+            );
+        }
+
+        // Execute with guest `xfer` completely EMPTY (never written!):
+        // caller (+1) -> prelinked TailLink -> callee (+7) -> RET X30 via prelinked RAS ret_link
+        // -> continuation (+100) -> stop at `pc_done`!
+        let f_caller = kwir
+            .wrap_slot_func(
+                &mut store,
+                mem0.clone(),
+                None,
+                comp_caller.block,
+                comp_caller.tail_entry,
+                Arc::clone(&comp_caller.lease),
+            )
+            .typed::<(i64, i64, i64, i64), i64>(&store)
+            .unwrap();
+        write_u64_shared(&mem0, x_off, 10);
+        write_u64_shared(&mem0, x_off + 256, pc_caller_m0);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (70u32 << 16) | 0x8046);
+        let ret = f_caller
+            .call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+            .unwrap();
+        // Consumed: M1 (2) + callee (3) + cont (2) = 7 -> jl_left = 93.
+        assert_eq!(ret, (93 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 118); // 10 + 1 + 7 + 100
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), pc_done);
+        assert_eq!(read_u32_shared(cpu_off + cur_slot_off), (71u32 << 16) | 0x8047);
+
+        // 4. With `no_grow = false`:
+        //    - An open 2-member `v2` region (`n_members < 16`) MUST NOT prelink (preserves
+        //      open-slot `source_open_slot` growth accounting).
+        //    - A full 16-member `v2` region (`n_members >= 16`) IS closed and MUST prelink!
+        kwir.set_no_grow(false);
+        let _comp_open2 = kwir.compile_and_register_slot(73, &caller_wire).unwrap();
+        {
+            let st = lock_or_recover(&kwir.compiler);
+            assert!(
+                !st.slot_outgoing_targets.contains_key(&73),
+                "open 2-member v2 region with no_grow=false must not prelink outgoing TailLinks"
+            );
+        }
+
+        let mut imms16 = Vec::with_capacity(16);
+        let mut insts16 = Vec::with_capacity(16);
+        for m in 0..16u64 {
+            let next = if m == 15 {
+                pc_cont
+            } else {
+                0x7b20_0000 + (m + 1) * 0x10
+            };
+            imms16.push([1u64, next]);
+            insts16.push([
+                wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+                wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
+                wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1),
+            ]);
+        }
+        let members16: Vec<TestV2Member<'_>> = (0..16usize)
+            .map(|m| {
+                (
+                    imms16[m].as_slice(),
+                    insts16[m].as_slice(),
+                    0x7b20_0000 + (m as u64) * 0x10,
+                    0x10u16,
+                    2u16,
+                )
+            })
+            .collect();
+        let wire16 = encode_kwir_v2(FLAG_RO_SEALED, &members16);
+        let comp16 = kwir.compile_and_register_slot(74, &wire16).unwrap();
+        assert_eq!(comp16.block.n_members, 16);
+        {
+            let st = lock_or_recover(&kwir.compiler);
+            let outgoing = st
+                .slot_outgoing_targets
+                .get(&74)
+                .expect("closed 16-member v2 region must prelink even with no_grow=false");
+            assert!(outgoing.iter().any(|&(tidx, _)| tidx == 71));
+        }
+
+        // 5. Verify batched `drain_ready_tier1` (`with_write_batch`) installs multiple ready
+        //    Tier-1 blocks in a single drain call!
+        if tier1_enabled() {
+            let make_4m_wire = |base_pc: u64, delta: u64| {
+                let im0 = [delta, base_pc + 0x10];
+                let im1 = [delta, base_pc + 0x20];
+                let im2 = [delta, base_pc + 0x30];
+                let im3 = [delta, pc_done];
+                let mk = || {
+                    [
+                        wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                        wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                        wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+                        wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
+                        wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1),
+                    ]
+                };
+                let ins = mk();
+                encode_kwir_v2(
+                    FLAG_RO_SEALED,
+                    &[
+                        (&im0, &ins, base_pc, 0x10, 2),
+                        (&im1, &ins, base_pc + 0x10, 0x10, 2),
+                        (&im2, &ins, base_pc + 0x20, 0x10, 2),
+                        (&im3, &ins, base_pc + 0x30, 0x10, 2),
+                    ],
+                )
+            };
+            let w_b1 = make_4m_wire(0x7b30_0000, 3);
+            let w_b2 = make_4m_wire(0x7b40_0000, 5);
+            let c_b1 = kwir.compile_and_register_slot(75, &w_b1).unwrap();
+            let c_b2 = kwir.compile_and_register_slot(76, &w_b2).unwrap();
+            let old1 = c_b1.block.func as usize;
+            let old2 = c_b2.block.func as usize;
+            kwir.try_enqueue_tier1_for_slot(75, old1);
+            kwir.try_enqueue_tier1_for_slot(76, old2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while lock_or_recover(&kwir.ready_queue).len() < 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for 2 batched Tier-1 compiles"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            kwir.drain_ready_tier1();
+            let new1 = kwir.slot_func_ptr(75);
+            let new2 = kwir.slot_func_ptr(76);
+            assert_ne!(new1, 0);
+            assert_ne!(new1, old1);
+            assert_ne!(new2, 0);
+            assert_ne!(new2, old2);
+        }
+    }
+
+    #[test]
+    fn native_xfer_miss_streak_victim_eviction_and_safe_free() {
+        let _guard = KwirStatsTestGuard::new(true);
+
+        let mut cfg = Config::new();
+        cfg.shared_memory(true);
+        let engine = Engine::new(&cfg).expect("wasmtime engine");
+        let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).expect("mem0");
+        let mut store = Store::new(&engine, ());
+        let kwir = KwirEngine::new();
+
+        let x_off = 0x1000usize;
+        let cpu_off = 0x2000usize;
+        let cur_entry_off = 0x10usize;
+        let cur_off = 0x18usize;
+        let cur_slot_off = 0x20usize;
+        let grow_thresh_off = 0x24usize;
+        let slot_ref_off = 0x40usize;
+        let xfer_off = 0x1_0000usize;
+
+        kwir.register_chain_1(
+            (xfer_off as u64) | ((cur_slot_off as u64) << 32),
+            (cur_entry_off as u64) | ((cur_off as u64) << 32),
+            (slot_ref_off as u64) | ((grow_thresh_off as u64) << 32),
+        );
+        kwir.register_chain_2(0, 64, 0);
+
+        let write_u32_shared = |off: usize, val: u32| {
+            let ptr = mem0.data().as_ptr().cast::<u8>().cast_mut();
+            unsafe {
+                ptr::write_unaligned(ptr.add(off) as *mut u32, val.to_le());
+            }
+        };
+        let insert_xfer = |pc: u64, tidx: u32| {
+            let xs = (((pc >> 2) ^ (pc >> 13)) as usize) & 2047;
+            let base = cpu_off + xfer_off + xs * 32;
+            let pool_slot_word = 0x8000u64 | u64::from(tidx);
+            let info = (u64::from(tidx) << 48) | (pool_slot_word << 32) | (2u64 << 25) | 1u64;
+            let way0_pc = read_u64_shared(&mem0, base);
+            if way0_pc == 0 || way0_pc == pc {
+                write_u64_shared(&mem0, base, pc);
+                write_u64_shared(&mem0, base + 8, info);
+            } else {
+                write_u64_shared(&mem0, base + 16, pc);
+                write_u64_shared(&mem0, base + 24, info);
+            }
+        };
+        let clear_xfer = |pc: u64| {
+            let xs = (((pc >> 2) ^ (pc >> 13)) as usize) & 2047;
+            let base = cpu_off + xfer_off + xs * 32;
+            if read_u64_shared(&mem0, base) == pc {
+                write_u64_shared(&mem0, base, 0);
+                write_u64_shared(&mem0, base + 8, 0);
+            }
+            if read_u64_shared(&mem0, base + 16) == pc {
+                write_u64_shared(&mem0, base + 16, 0);
+                write_u64_shared(&mem0, base + 24, 0);
+            }
+        };
+        let make_single = |start_pc: u64, delta: u64, stop_pc: u64| {
+            let imms = [delta, stop_pc];
+            let insts = [
+                wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+                wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
+                wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1),
+            ];
+            encode_kwir_v2(FLAG_RO_SEALED, &[(&imms, &insts, start_pc, 0x10, 2)])
+        };
+
+        let rd_insts = [
+            wi(IrOp::GetX, IrTy::I64, 2, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::TermIndirect, IrTy::Void, 0, 0, NO_VAL, NO_VAL, 0),
+        ];
+        let rd_wire = encode_kwir_v2(FLAG_RO_SEALED, &[(&[], &rd_insts, 0x7e00_0000, 0x04, 1)]);
+
+        let pc_t0 = 0x7e00_1000u64;
+        let pc_t1 = 0x7e00_2000u64;
+        let pc_a = 0x7e00_3000u64;
+        let set_a = native_xfer_set_idx(pc_a);
+        let base_a = set_a * NATIVE_XFER_WAYS;
+        let same_set = (0u64..131_072)
+            .map(|k| 0x7e01_0000u64 + k * 4)
+            .filter(|&pc| native_xfer_set_idx(pc) == set_a);
+        let mut pcs = Vec::with_capacity(NATIVE_XFER_WAYS + 1);
+        pcs.push(pc_a);
+        pcs.extend(same_set.take(NATIVE_XFER_WAYS));
+        assert_eq!(pcs.len(), NATIVE_XFER_WAYS + 1);
+
+        let comp_d = kwir.compile_and_register_slot(80, &rd_wire).unwrap();
+        let _c81 = kwir
+            .compile_and_register_slot(81, &make_single(pc_t0, 1, 0x7e00_9001))
+            .unwrap();
+        let _c82 = kwir
+            .compile_and_register_slot(82, &make_single(pc_t1, 2, 0x7e00_9002))
+            .unwrap();
+        let mut compiled_targets = Vec::with_capacity(NATIVE_XFER_WAYS + 1);
+        for (i, &pc) in pcs.iter().enumerate() {
+            assert_eq!(native_xfer_set_idx(pc), set_a);
+            let slot = 83 + i as u32;
+            let delta = (i as u64 + 1) * 10;
+            let stop_pc = 0x7e00_9003 + i as u64;
+            let comp = kwir
+                .compile_and_register_slot(slot, &make_single(pc, delta, stop_pc))
+                .unwrap();
+            compiled_targets.push(comp);
+            insert_xfer(pc, slot);
+        }
+        insert_xfer(pc_t0, 81);
+        insert_xfer(pc_t1, 82);
+
+        let f_d = kwir
+            .wrap_slot_func(
+                &mut store,
+                mem0.clone(),
+                None,
+                comp_d.block,
+                comp_d.tail_entry,
+                Arc::clone(&comp_d.lease),
+            )
+            .typed::<(i64, i64, i64, i64), i64>(&store)
+            .unwrap();
+
+        let mut call_d = |target_pc: u64, init_x0: u64| -> i64 {
+            write_u64_shared(&mem0, x_off, init_x0);
+            write_u64_shared(&mem0, x_off + 16, target_pc);
+            write_u64_shared(&mem0, x_off + 256, 0x7e00_0000);
+            write_u32_shared(cpu_off + cur_entry_off, 0);
+            write_u32_shared(cpu_off + cur_slot_off, (80u32 << 16) | 0x8050);
+            f_d.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap()
+        };
+        let read_nx = |idx: usize| -> TailLink { unsafe { ptr::read(kwir.native_xfer_ptr().add(idx)) } };
+
+        // Fill 2-way inline PIC with T0 and T1, then fill all `NATIVE_XFER_WAYS` ways cleanly.
+        assert_eq!(call_d(pc_t0, 0), (98 << 8) | 64);
+        assert_eq!(call_d(pc_t1, 0), (98 << 8) | 64);
+        for &pc in pcs.iter().take(NATIVE_XFER_WAYS) {
+            assert_eq!(call_d(pc, 0), (98 << 8) | 64);
+        }
+        assert_eq!(
+            KWIR_COUNTERS.native_xfer_collision_skip.load(Ordering::Relaxed),
+            0
+        );
+
+        let pc_hot = pcs[NATIVE_XFER_WAYS];
+        let slot_hot = 83 + NATIVE_XFER_WAYS as u32;
+        let fn_hot = compiled_targets[NATIVE_XFER_WAYS].block.func as usize;
+        let delta_hot = (NATIVE_XFER_WAYS as u64 + 1) * 10;
+
+        // 1. Misses 1..=7 on `pc_hot` MUST NOT thrash/evict any occupied way!
+        for miss in 1..NATIVE_XFER_EVICT_STREAK {
+            assert_eq!(call_d(pc_hot, 5), (98 << 8) | 64);
+            assert_eq!(read_u64_shared(&mem0, x_off), 5 + delta_hot);
+            for (w, (&w_pc, w_comp)) in pcs
+                .iter()
+                .zip(compiled_targets.iter())
+                .take(NATIVE_XFER_WAYS)
+                .enumerate()
+            {
+                assert_eq!(read_nx(base_a + w).target_pc, w_pc);
+                assert_eq!(read_nx(base_a + w).target_fn, w_comp.block.func as usize);
+            }
+            assert_eq!(
+                KWIR_COUNTERS.native_xfer_collision_skip.load(Ordering::Relaxed),
+                u64::from(miss)
+            );
+        }
+
+        // 2. On the 8th miss (`NATIVE_XFER_EVICT_STREAK`), `pc_hot` evicts way 0 (round-robin)
+        //    while preserving ways `1..NATIVE_XFER_WAYS`!
+        let nx_patched_before = KWIR_COUNTERS.native_xfer_patched.load(Ordering::Relaxed);
+        assert_eq!(call_d(pc_hot, 6), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 6 + delta_hot);
+        assert_eq!(read_nx(base_a).target_pc, pc_hot);
+        assert_eq!(read_nx(base_a).target_fn, fn_hot);
+        assert_eq!(
+            KWIR_COUNTERS.native_xfer_patched.load(Ordering::Relaxed),
+            nx_patched_before + 1
+        );
+        for (w, (&w_pc, w_comp)) in pcs
+            .iter()
+            .zip(compiled_targets.iter())
+            .take(NATIVE_XFER_WAYS)
+            .enumerate()
+            .skip(1)
+        {
+            assert_eq!(read_nx(base_a + w).target_pc, w_pc);
+            assert_eq!(read_nx(base_a + w).target_fn, w_comp.block.func as usize);
+        }
+
+        // 3. Clear host `xfer` for `pc_hot`: the 9th call hits natively via `native_xfer[base_a]`!
+        clear_xfer(pc_hot);
+        assert_eq!(call_d(pc_hot, 7), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 7 + delta_hot);
+
+        // 4. Freeing the evicted victim slot (slot 83, previously in way 0) MUST NOT clobber
+        //    `pc_hot`'s replacement entry in way 0!
+        kwir.free_slot(83);
+        assert_eq!(read_nx(base_a).target_pc, pc_hot);
+        assert_eq!(read_nx(base_a).target_fn, fn_hot);
+        assert_eq!(call_d(pc_hot, 8), (98 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 8 + delta_hot);
+
+        // 5. Freeing the replacement slot (`slot_hot`) cleanly zeroes way 0 with zero UAF!
+        kwir.free_slot(slot_hot);
+        assert_eq!(read_nx(base_a).target_fn, 0);
+        // Host `xfer` for `pc_hot` is cleared and way 0 is zeroed, so `call_d(pc_hot)` stops at `pc_hot`.
+        assert_eq!(call_d(pc_hot, 9), (100 << 8) | 64);
+        assert_eq!(read_u64_shared(&mem0, x_off), 9);
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), pc_hot);
+    }
+
+    #[test]
+    fn wave6_chain_meta_snapshot_and_hot_hits_dedup() {
+        let mut cfg = Config::new();
+        cfg.shared_memory(true);
+        let engine = Engine::new(&cfg).expect("wasmtime engine");
+        let mem0 = SharedMemory::new(&engine, MemoryType::shared(4, 4).unwrap()).expect("mem0");
+        let mut store = Store::new(&engine, ());
+        let kwir = KwirEngine::new();
+
+        // 1. `AtomicKwirChainMeta` starts empty (`gen == 0`, `load_snapshot() == None`) and
+        //    bumps `chain_meta_gen` on each registration, exposing all metadata via one snapshot.
+        assert_eq!(kwir.chain.meta_gen(), 0);
+        assert!(kwir.chain.load_snapshot().is_none());
+
+        let x_off = 0x1000usize;
+        let cpu_off = 0x2000usize;
+        let cur_entry_off = 0x10usize;
+        let cur_off = 0x18usize;
+        let cur_slot_off = 0x20usize;
+        let grow_thresh_off = 0x24usize;
+        let slot_ref_off = 0x40usize;
+        let xfer_off = 0x1_0000usize;
+
+        kwir.register_chain_1(
+            (xfer_off as u64) | ((cur_slot_off as u64) << 32),
+            (cur_entry_off as u64) | ((cur_off as u64) << 32),
+            (slot_ref_off as u64) | ((grow_thresh_off as u64) << 32),
+        );
+        assert_eq!(kwir.chain.meta_gen(), 1);
+        assert!(kwir.chain.load_snapshot().unwrap().chain.is_none());
+
+        kwir.register_chain_2(0, 64, 0);
+        assert_eq!(kwir.chain.meta_gen(), 2);
+        let snap = kwir.chain.load_snapshot().unwrap();
+        assert!(snap.chain.is_some());
+        assert_eq!(snap.chain_core_max_end, Some(xfer_off + XFER_BYTES));
+
+        let write_u32_shared = |off: usize, val: u32| {
+            let ptr = mem0.data().as_ptr().cast::<u8>().cast_mut();
+            unsafe {
+                ptr::write_unaligned(ptr.add(off) as *mut u32, val.to_le());
+            }
+        };
+
+        // 2. Verify `bump_hot_hits` is deduplicated across a single hop that both misses L1
+        //    AND patches a `TailLink` (slot B's `hot_hits` advances by 1, NOT 2!).
+        let pc_a = 0x7f10_0000u64;
+        let pc_b = 0x7f10_1000u64;
+        let pc_stop = 0x7f10_9000u64;
+        let a_imms = [1u64, pc_b];
+        let b_imms = [2u64, pc_stop];
+        let mk_insts = || {
+            [
+                wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+                wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
+                wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1),
+            ]
+        };
+        let insts = mk_insts();
+        // Make slot B a 4-member `v2` region so it is Tier-1-eligible (`hot_hits` starts at 0).
+        let b_imms0 = [2u64, pc_b + 0x10];
+        let b_imms1 = [2u64, pc_b + 0x20];
+        let b_imms2 = [2u64, pc_b + 0x30];
+        let b_imms3 = [2u64, pc_stop];
+        let wire_a = encode_kwir_v2(FLAG_RO_SEALED, &[(&a_imms, &insts, pc_a, 0x10, 2)]);
+        let wire_b = encode_kwir_v2(
+            FLAG_RO_SEALED,
+            &[
+                (&b_imms0, &insts, pc_b, 0x10, 2),
+                (&b_imms1, &insts, pc_b + 0x10, 0x10, 2),
+                (&b_imms2, &insts, pc_b + 0x20, 0x10, 2),
+                (&b_imms3, &insts, pc_b + 0x30, 0x10, 2),
+            ],
+        );
+        let _ = b_imms;
+        let comp_a = kwir.compile_and_register_slot(90, &wire_a).unwrap();
+        let _comp_b = kwir.compile_and_register_slot(91, &wire_b).unwrap();
+
+        let xs = (((pc_b >> 2) ^ (pc_b >> 13)) as usize) & 2047;
+        let xbase = cpu_off + xfer_off + xs * 32;
+        let info = (91u64 << 48) | (0x805bu64 << 32) | (2u64 << 25) | 1u64;
+        write_u64_shared(&mem0, xbase, pc_b);
+        write_u64_shared(&mem0, xbase + 8, info);
+
+        let f_a = kwir
+            .wrap_slot_func(
+                &mut store,
+                mem0.clone(),
+                None,
+                comp_a.block,
+                comp_a.tail_entry,
+                Arc::clone(&comp_a.lease),
+            )
+            .typed::<(i64, i64, i64, i64), i64>(&store)
+            .unwrap();
+
+        let b_hits_before = kwir.slots.get().unwrap()[91]
+            .hot_hits
+            .load(Ordering::Relaxed);
+        write_u64_shared(&mem0, x_off, 10);
+        write_u64_shared(&mem0, x_off + 256, pc_a);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (90u32 << 16) | 0x805a);
+        assert_eq!(
+            f_a.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap(),
+            (92 << 8) | 64
+        );
+        assert_eq!(read_u64_shared(&mem0, x_off), 19); // 10 + 1 + 4*2
+        if tier1_enabled() && tier1_hot_threshold() > 1 {
+            let b_hits_after = kwir.slots.get().unwrap()[91]
+                .hot_hits
+                .load(Ordering::Relaxed);
+            assert_eq!(
+                b_hits_after,
+                b_hits_before + 1,
+                "single hop (L1 miss + TailLink patch) must bump hot_hits at most once"
+            );
+        }
+    }
+
+    #[test]
+    fn wave8_enter_state_word_and_enter_ctx_cache_invalidation() {
+        let mut cfg = Config::new();
+        cfg.shared_memory(true);
+        let engine = Engine::new(&cfg).expect("wasmtime engine");
+        // Allow `mem0` growth from 6 pages (384 KiB) to 8 pages (512 KiB) so both SW D-TLB
+        // registration and `mem0.grow(1)` invalidation are verified end-to-end.
+        let mem0 = SharedMemory::new(&engine, MemoryType::shared(6, 8).unwrap()).expect("mem0");
+        let mut store = Store::new(&engine, ());
+        let kwir = KwirEngine::new();
+
+        let x_off = 0x1000usize;
+        let cpu_off = 0x2000usize;
+        let cur_entry_off = 0x10usize;
+        let cur_off = 0x18usize;
+        let cur_slot_off = 0x20usize;
+        let grow_thresh_off = 0x24usize;
+        let xfer_epoch_off = 0x28usize;
+        let slot_ref_off = 0x40usize;
+        let xfer_off = 0x1_0000usize;
+
+        let state_before = kwir.enter_state_word().load(Ordering::Acquire);
+        kwir.register_chain_1(
+            (xfer_off as u64) | ((cur_slot_off as u64) << 32),
+            (cur_entry_off as u64) | ((cur_off as u64) << 32),
+            (slot_ref_off as u64) | ((grow_thresh_off as u64) << 32),
+        );
+        kwir.register_chain_2(0, 64, 0);
+        kwir.register_xfer_epoch(xfer_epoch_off as u64);
+        let state_after_chain = kwir.enter_state_word().load(Ordering::Acquire);
+        assert_ne!(
+            state_after_chain, state_before,
+            "register_chain_* / register_xfer_epoch must bump enter_state_word"
+        );
+
+        let write_u32_shared = |off: usize, val: u32| {
+            let ptr = mem0.data().as_ptr().cast::<u8>().cast_mut();
+            unsafe {
+                ptr::write_unaligned(ptr.add(off) as *mut u32, val.to_le());
+            }
+        };
+
+        let pc_a = 0x7f80_0000u64;
+        let pc_b = 0x7f80_1000u64;
+        let pc_stop = 0x7f80_9000u64;
+        let mk_region = |start_pc: u64, delta: u64, next_pc: u64| {
+            let imms = [delta, next_pc];
+            let insts = [
+                wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+                wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
+                wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1),
+            ];
+            encode_kwir_v2(FLAG_RO_SEALED, &[(&imms, &insts, start_pc, 0x10, 2)])
+        };
+        let comp_a = kwir
+            .compile_and_register_slot(95, &mk_region(pc_a, 3, pc_b))
+            .unwrap();
+        let _comp_b = kwir
+            .compile_and_register_slot(96, &mk_region(pc_b, 5, pc_stop))
+            .unwrap();
+        assert_ne!(
+            kwir.enter_state_word().load(Ordering::Acquire) & ENTER_STATE_RUNTIME_READY,
+            0,
+            "compiling a slot must mark ENTER_STATE_RUNTIME_READY"
+        );
+
+        let xs = (((pc_b >> 2) ^ (pc_b >> 13)) as usize) & 2047;
+        let xbase = cpu_off + xfer_off + xs * 32;
+        let info = (96u64 << 48) | (0x8060u64 << 32) | (2u64 << 25) | 1u64;
+        write_u64_shared(&mem0, xbase, pc_b);
+        write_u64_shared(&mem0, xbase + 8, info);
+        write_u64_shared(&mem0, cpu_off + xfer_epoch_off, 0);
+
+        let f_a = kwir
+            .wrap_slot_func(
+                &mut store,
+                mem0.clone(),
+                None,
+                comp_a.block,
+                comp_a.tail_entry,
+                Arc::clone(&comp_a.lease),
+            )
+            .typed::<(i64, i64, i64, i64), i64>(&store)
+            .unwrap();
+
+        // 1. First call populates `ENTER_CTX_CACHE` and patches A -> B TailLink.
+        write_u64_shared(&mem0, x_off, 10);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (95u32 << 16) | 0x805f);
+        assert_eq!(
+            f_a.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap(),
+            (98 << 8) | 64
+        );
+        assert_eq!(read_u64_shared(&mem0, x_off), 18); // 10 + 3 + 5
+
+        // Verify TLS cache was populated for this engine and mem0 size.
+        ENTER_CTX_CACHE.with(|cell| {
+            let c = cell.borrow();
+            assert_eq!(c.engine_id, kwir.engine_id);
+            assert_eq!(c.data_len, 6 * 65536);
+            assert_eq!(c.state_word, kwir.enter_state_word().load(Ordering::Acquire));
+            assert!(c.ctx_template.tlb_r_ptr.is_null());
+        });
+
+        // 2. Clear guest `xfer` and call again: hits `ENTER_CTX_CACHE` AND native TailLink A -> B!
+        write_u64_shared(&mem0, xbase, 0);
+        write_u64_shared(&mem0, xbase + 8, 0);
+        write_u64_shared(&mem0, x_off, 20);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (95u32 << 16) | 0x805f);
+        assert_eq!(
+            f_a.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap(),
+            (98 << 8) | 64
+        );
+        assert_eq!(read_u64_shared(&mem0, x_off), 28); // 20 + 3 + 5
+
+        // 3. Bump guest `xfer_epoch` in `mem0` (including >28-bit value to test saturation):
+        //    even with hot `ENTER_CTX_CACHE`, live `xfer_epoch` check must invalidate TailLink A -> B!
+        let big_epoch = (1u64 << 30) + 7;
+        write_u64_shared(&mem0, cpu_off + xfer_epoch_off, big_epoch);
+        write_u64_shared(&mem0, x_off, 30);
+        write_u32_shared(cpu_off + cur_entry_off, 0);
+        write_u32_shared(cpu_off + cur_slot_off, (95u32 << 16) | 0x805f);
+        assert_eq!(
+            f_a.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap(),
+            (100 << 8) | 64
+        );
+        assert_eq!(read_u64_shared(&mem0, x_off), 33); // Stopped after A (B unlinked!)
+        assert_eq!(read_u64_shared(&mem0, x_off + 256), pc_b);
+        assert_eq!(kwir.last_xfer_epoch.load(Ordering::Acquire), big_epoch);
+        assert_eq!(
+            kwir.enter_state_word().load(Ordering::Acquire) >> ENTER_STATE_XFER_EPOCH_SHIFT,
+            ENTER_STATE_XFER_EPOCH_SATURATED
+        );
+
+        // 4. `direct_fds` register/clear flips bit 3 in `enter_state_word` and updates `ENTER_CTX_CACHE`.
+        assert_eq!(
+            kwir.enter_state_word().load(Ordering::Acquire) & ENTER_STATE_DIRECT_FD_ACTIVE,
+            0
+        );
+        assert!(kwir.direct_fds().register_fd(7, 1, DIRECT_FD_WRITE));
+        assert_ne!(
+            kwir.enter_state_word().load(Ordering::Acquire) & ENTER_STATE_DIRECT_FD_ACTIVE,
+            0
+        );
+        write_u64_shared(&mem0, x_off, 40);
+        assert_eq!(
+            f_a.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap(),
+            (100 << 8) | 64
+        );
+        ENTER_CTX_CACHE.with(|cell| {
+            let c = cell.borrow();
+            assert_ne!(c.ctx_template.syscall_fast_fn, 0);
+            assert!(c.ctx_template.syscall_host_data.is_null());
+        });
+        kwir.direct_fds().clear_all();
+        assert_eq!(
+            kwir.enter_state_word().load(Ordering::Acquire) & ENTER_STATE_DIRECT_FD_ACTIVE,
+            0
+        );
+        write_u64_shared(&mem0, x_off, 50);
+        assert_eq!(
+            f_a.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap(),
+            (100 << 8) | 64
+        );
+        ENTER_CTX_CACHE.with(|cell| {
+            assert_eq!(cell.borrow().ctx_template.syscall_fast_fn, 0);
+        });
+
+        // 5. `register_chain_3` / `set_no_grow` bumps `chain_meta_gen` and refreshes `ENTER_CTX_CACHE`.
+        let sw_before_reg3 = kwir.enter_state_word().load(Ordering::Acquire);
+        kwir.set_no_grow(true);
+        assert_ne!(kwir.enter_state_word().load(Ordering::Acquire), sw_before_reg3);
+        let tlb_r_off = 0x8000usize;
+        let tlb_w_off = 0x8000usize;
+        kwir.register_chain_3(
+            (tlb_r_off as u64) | ((tlb_w_off as u64) << 32),
+            1u64 | ((SW_DTLB_LEN as u64) << 32),
+            0,
+        );
+        write_u64_shared(&mem0, x_off, 55);
+        assert_eq!(
+            f_a.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap(),
+            (100 << 8) | 64
+        );
+        assert_eq!(read_u64_shared(&mem0, x_off), 58);
+        ENTER_CTX_CACHE.with(|cell| {
+            let c = cell.borrow();
+            assert!(!c.ctx_template.tlb_r_ptr.is_null());
+            assert!(!c.ctx_template.tlb_w_ptr.is_null());
+            assert_eq!(c.state_word, kwir.enter_state_word().load(Ordering::Acquire));
+        });
+        // 6. `mem0.grow(1)` updates `data_len` and refreshes `ENTER_CTX_CACHE` `mem0_safe_limit`.
+        mem0.grow(1).expect("grow shared mem0");
+        write_u64_shared(&mem0, x_off, 60);
+        assert_eq!(
+            f_a.call(&mut store, (x_off as i64, cpu_off as i64, 0, 100))
+                .unwrap(),
+            (100 << 8) | 64
+        );
+        assert_eq!(read_u64_shared(&mem0, x_off), 63);
+        ENTER_CTX_CACHE.with(|cell| {
+            let c = cell.borrow();
+            assert_eq!(c.data_len, 7 * 65536);
+            assert_eq!(c.ctx_template.mem0_safe_limit, (7 * 65536 - 16) as u64);
+            assert_eq!(c.state_word, kwir.enter_state_word().load(Ordering::Acquire));
+        });
     }
 }

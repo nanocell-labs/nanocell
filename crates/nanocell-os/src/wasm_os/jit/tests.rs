@@ -2998,18 +2998,37 @@ fn tier3_disk_cwasm_self_healing_bounded_lru_and_caps() {
             "compute_jit_caps(false) must include CAP_NO_WARM (1 << 20)"
         );
     }
-    if no_grow_enabled() {
-        assert_ne!(
-            caps_hw & (CAP_NO_GROW as u32),
-            0,
-            "compute_jit_caps(true) must include CAP_NO_GROW (1 << 21)"
-        );
-        assert_ne!(
-            caps_sw & (CAP_NO_GROW as u32),
-            0,
-            "compute_jit_caps(false) must include CAP_NO_GROW (1 << 21)"
-        );
+    // `CAP_NO_GROW` defaults ON when `CAP_IR_WIRE` is enabled and OFF for legacy non-KWIR
+    // Wasm, while always honoring explicit `NANOCELL_OS_NO_GROW` overrides.
+    assert!(resolve_no_grow(None, true));
+    assert!(!resolve_no_grow(None, false));
+    for off in ["0", "false", "off", "no"] {
+        assert!(!resolve_no_grow(Some(off), true));
+        assert!(!resolve_no_grow(Some(off), false));
     }
+    for on in ["1", "true", "on", "yes"] {
+        assert!(resolve_no_grow(Some(on), true));
+        assert!(resolve_no_grow(Some(on), false));
+    }
+    let hw_ir_wire = (caps_hw & (CAP_IR_WIRE as u32)) != 0;
+    let sw_ir_wire = (caps_sw & (CAP_IR_WIRE as u32)) != 0;
+    assert_eq!(
+        (caps_hw & (CAP_NO_GROW as u32)) != 0,
+        no_grow_enabled_for_ir_wire(hw_ir_wire),
+        "compute_jit_caps(false, true) CAP_NO_GROW mismatch"
+    );
+    assert_eq!(
+        (caps_sw & (CAP_NO_GROW as u32)) != 0,
+        no_grow_enabled_for_ir_wire(sw_ir_wire),
+        "compute_jit_caps(false, false) CAP_NO_GROW mismatch"
+    );
+    let caps_m64 = compute_jit_caps(true, false) as u32;
+    assert_eq!(caps_m64 & (CAP_IR_WIRE as u32), 0);
+    assert_eq!(
+        (caps_m64 & (CAP_NO_GROW as u32)) != 0,
+        no_grow_enabled_for_ir_wire(false),
+        "legacy non-KWIR memory64 CAP_NO_GROW must default OFF when env unset"
+    );
     assert_eq!(
         compute_jit_caps_for_vcpu_mode(false, false, false) & CAP_UP,
         0,

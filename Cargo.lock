@@ -1427,10 +1427,11 @@ dependencies = [
 
 [[package]]
 name = "kwemu-clif"
-version = "0.4.1"
-source = "git+https://github.com/nanocell-labs/kwemu.git?rev=ba74f22a42a5575309945cb4b6598e346c3c3cf6#ba74f22a42a5575309945cb4b6598e346c3c3cf6"
+version = "0.4.4"
+source = "git+https://github.com/nanocell-labs/kwemu.git?tag=v0.4.4#d7bd3b9750201594122f2fa27e7132666b6aecc6"
 dependencies = [
  "cranelift-codegen",
+ "libc",
 ]
 
 [[package]]
