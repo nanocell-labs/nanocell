@@ -3700,11 +3700,10 @@ impl KwirEngine {
                 } else {
                     None
                 };
-                let pc_base = if wire_bytes.len() >= 24 {
-                    u64::from_le_bytes(wire_bytes[16..24].try_into().unwrap())
-                } else {
-                    0
-                };
+                let pc_base = wire_bytes
+                    .get(16..24)
+                    .and_then(|s| s.try_into().ok())
+                    .map_or(0, u64::from_le_bytes);
                 let allow_guard_page = !st.no_guard_page_hashes.contains(&fast_h);
                 st.retain_native_block(fn_addr, blk.code_len);
                 st.tier1_in_flight.insert(fn_addr);
@@ -3874,11 +3873,10 @@ impl KwirEngine {
             } else {
                 None
             };
-            let pc_base = if wire_bytes.len() >= 24 {
-                u64::from_le_bytes(wire_bytes[16..24].try_into().unwrap())
-            } else {
-                0
-            };
+            let pc_base = wire_bytes
+                .get(16..24)
+                .and_then(|s| s.try_into().ok())
+                .map_or(0, u64::from_le_bytes);
             let allow_guard_page = !st.no_guard_page_hashes.contains(&wire_hash);
             st.retain_native_block(expected_fn, template_blk.code_len);
             st.tier1_in_flight.insert(expected_fn);
@@ -3948,11 +3946,10 @@ impl KwirEngine {
             }) else {
                 return;
             };
-            let pc_base = if wire_bytes.len() >= 24 {
-                u64::from_le_bytes(wire_bytes[16..24].try_into().unwrap())
-            } else {
-                0
-            };
+            let pc_base = wire_bytes
+                .get(16..24)
+                .and_then(|s| s.try_into().ok())
+                .map_or(0, u64::from_le_bytes);
             st.retain_native_block(expected_fn, template_blk.code_len);
             st.tier1_in_flight.insert(expected_fn);
             Some(Tier1Job {
