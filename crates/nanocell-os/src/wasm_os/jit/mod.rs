@@ -94,8 +94,8 @@ const CAP_UP: i32 = 1 << 22; // 4194304
 /// (`kwemu` cap `1 << 23`, `kwemu-clif`), bypassing Wasm emission & Wasmtime instantiation.
 const CAP_IR_WIRE: i32 = 1 << 23; // 8388608
 /// Hardware Guard Page + `SIGBUS`/`SIGSEGV` Trap Table zero-check `HwMmu` loads/stores
-/// (`kwemu` cap `1 << 24`, `kwemu-clif`). Enabled by default alongside `CAP_HW_MMU` +
-/// `CAP_IR_WIRE` on supported AArch64 hosts; opt out via `NANOCELL_OS_HW_GUARD_PAGE=0`.
+/// (`kwemu` cap `1 << 24`, `kwemu-clif`). Opt-in via `NANOCELL_OS_HW_GUARD_PAGE=1` on
+/// supported hosts (AArch64 macOS/Linux and Linux `x86_64`).
 const CAP_HW_MMU_GUARD_PAGE: i32 = 1 << 24; // 16777216
 #[cfg(test)]
 const WARM_FLAG: i32 = 1;
@@ -159,24 +159,18 @@ pub(super) fn hw_guard_page_enabled() -> bool {
         if !kwemu_clif::trap_table_supported() {
             return false;
         }
-        // Default ON on exact 4 KiB hosts (e.g. Linux AArch64 4 KiB) where every
-        // 4 KiB guest page maps 1:1 without 16 KiB sub-page fragmentation; on
-        // coarse hosts (e.g. macOS 16 KiB Apple Silicon) default OFF (opt-in via
-        // `NANOCELL_OS_HW_GUARD_PAGE=1`) so partial 16 KiB stack/rodata slots keep
-        // majority-bucket HW MMU mapping without `cold_sw_probe` regression.
-        let default_on = {
-            #[cfg(unix)]
-            {
-                unsafe { libc::sysconf(libc::_SC_PAGESIZE) == 4096 }
-            }
-            #[cfg(not(unix))]
-            {
-                false
-            }
-        };
+        // Opt-in via `NANOCELL_OS_HW_GUARD_PAGE=1`. Default OFF until Tier-1-only
+        // gating + per-slot trap-frame entry eliminate the measured regressions vs
+        // `hw_perm`/`LoopPage`:
+        // - Global `call_with_trap_frame` adds ~65 ns/enter on syscall-heavy loops
+        //   (`getpid`/`clock_gettime`/`pipe2`).
+        // - Cold demand-paging / CoW faults pay ~2 us kernel `SIGSEGV` vs ~5 ns
+        //   user-space `hw_perm` check (`mmap`/startup workloads).
+        // - On 13-GPR `x86_64`, `ValueLabel` trap tables increase register pressure
+        //   and spills in tight loops (`SHA-256`/`awk`).
         parse_env_bool(
             std::env::var("NANOCELL_OS_HW_GUARD_PAGE").ok().as_deref(),
-            default_on,
+            false,
         )
     })
 }
